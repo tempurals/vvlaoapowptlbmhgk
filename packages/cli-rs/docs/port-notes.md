@@ -653,6 +653,82 @@ exists.
 
 Pinned by `wire::generate_and_voice_shapes_match_the_generated_types`.
 
+## Machines, push, spaces and discovery
+
+**Machines** are kept in memory, by name; `POST /api/experimental/machine` registers one and answers its join invite:
+
+```
+POST /api/experimental/machine {"name":"desk","reach":[{"type":"url","url":"https://example.com"}]}
+-> {"data":{"name":"desk","join":"opencode://connect/mch_…","expires":…,
+           "reach":[{"type":"url","url":"https://example.com"}]}}
+GET /api/experimental/machine -> {"data":[{"id":"desk","status":{"type":"unpaired"}}]}
+```
+
+Re-adding an existing name is 409 unless `replace` is true; deleting is 204, and deleting a name that is not there
+is 404.
+
+**Push** keeps device registrations, per-device session bells and server-level bells in memory, in the `PushDevice`
+/ `PushBell` / `PushSettings` shapes:
+
+```
+PUT /api/experimental/push/device/dev1 {"callbackURL":"…","expiresAt":99,"publicKey":"pk1","platform":"android","name":"phone"}
+-> {"data":{"publicKey":"pk1"}}
+PUT /api/experimental/push/device/dev1/session/ses_1 {"level":"attention"}
+-> {"data":{"level":"attention","until":null}}
+PUT /api/experimental/push/settings {"paused":true} -> {"data":{"paused":true,"until":null}}
+GET /api/experimental/push -> {"data":{"settings":…,"devices":[…],"sessions":{…}}}
+```
+
+The registration body is read in its wire casing (`callbackURL`, `expiresAt`, `publicKey`). A bell write on an unknown
+device is 404; the remove calls answer 204.
+
+**Spaces** keep a BTreeMap per name with an epoch, a revision and a cursor of `{epoch}:{revision}`:
+
+```
+POST /api/experimental/space/write {"changes":[{"space":"notes","key":"a","value":"1"},{"space":"notes","key":"b","value":"2"}]}
+-> {"spaces":[{"space":"notes","revision":2,"cursor":"spc_…:2"}]}
+POST /api/experimental/space/sync {"spaces":[{"space":"notes"}]}
+-> {"pages":[{"type":"snapshot","space":"notes","epoch":"spc_…","revision":2,
+              "entries":[{"key":"a","value":"1"},{"key":"b","value":"2"}],"cursor":"spc_…:2"}]}
+```
+
+A change without a `value` deletes the key. Sync creates an empty space on first ask. `subscribe`/`unsubscribe`
+record and drop a stream's space set (204), and `reset` forgets every space.
+
+**Well-known discovery** fetches the manifest and adds the origin as an integration:
+
+```
+POST /api/experimental/integration/wellknown {"url":"http://127.0.0.1:4199/"}
+-> 204
+GET /api/integration
+-> data includes {"id":"http://127.0.0.1:4199","name":"Example MCP",
+                 "metadata":{"source":"wellknown"},
+                 "methods":[{"id":"oauth","type":"oauth","label":"OAuth"}],"connections":[]}
+```
+
+The request reads `{url}/.well-known/opencode` with a 15 s timeout; a failed fetch or manifest is 400 with
+`{"_tag":"BadRequest","message":"Failed to load wellknown manifest: …"}`. Re-adding the same origin replaces its
+entry rather than duplicating it. An `auth` manifest block yields an `oauth` method, otherwise a `key` method.
+
+**MCP client tickets** are single-use tickets scoped to a client name and a directory, minted only when the request
+carries the preflight-forcing header:
+
+```
+POST /api/experimental/client-mcp/token?name=web&location[directory]=/data/gitprobe   (no header) -> 403
+POST …  -H "x-opencode-ticket: 1"
+-> {"location":{"directory":"/data/gitprobe"},"data":{"ticket":"mcp_…","expires_in":60}}
+```
+
+Tickets live in `App::mcp_tickets` with their directory and expiry. This port has no MCP client socket to redeem
+them yet.
+
+**Browser tunnel** is the upgrade a desktop browser attachment streams through. This port runs no desktop browser
+attachments, so a plain GET is 400 ("requires a websocket upgrade") and an upgrade is 403 whatever ticket it carries;
+a ticket in the query string is refused with 403, as in the reference route.
+
+Pinned by `wire::machine_push_and_space_shapes_match_the_generated_types` and
+`wire::wellknown_client_token_and_tunnel_shapes_match_the_generated_types`.
+
 ## Test rig
 
 ```sh

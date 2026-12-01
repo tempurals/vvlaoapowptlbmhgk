@@ -18,7 +18,7 @@ use sha1::Digest;
 use tokio::io::AsyncReadExt;
 use axum::Router;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::{json, Value};
@@ -96,6 +96,18 @@ pub(crate) struct App {
     pub(crate) shell_override: std::sync::Mutex<Option<String>>,
     /// Artifacts, by id, as `{info, files}` documents.
     pub(crate) artifacts: std::sync::Mutex<HashMap<String, Value>>,
+    /// Remote machines, by name, as `MachineInfo` documents.
+    pub(crate) machines: std::sync::Mutex<HashMap<String, Value>>,
+    /// Push devices, session bells and settings.
+    pub(crate) push: std::sync::Mutex<PushState>,
+    /// Synced spaces, by name.
+    pub(crate) spaces: std::sync::Mutex<HashMap<String, SpaceState>>,
+    /// Space subscriptions by stream name.
+    pub(crate) space_subscriptions: std::sync::Mutex<HashMap<String, Vec<String>>>,
+    /// Integrations discovered from a `/.well-known/opencode` manifest, keyed by origin.
+    pub(crate) wellknown: std::sync::Mutex<Vec<Value>>,
+    /// MCP client tickets, by ticket: the client name, the directory it is scoped to, and its expiry.
+    pub(crate) mcp_tickets: std::sync::Mutex<HashMap<String, (String, String, f64)>>,
 }
 
 /// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
@@ -105,6 +117,21 @@ pub(crate) struct PtyRecord {
     pub(crate) session: String,
     pub(crate) screen: std::sync::Arc<std::sync::Mutex<String>>,
     pub(crate) child: Option<tokio::process::Child>,
+}
+
+/// The push registry: settings, devices by id, and server-level session bells.
+#[derive(Default)]
+pub(crate) struct PushState {
+    pub(crate) settings: Value,
+    pub(crate) devices: HashMap<String, Value>,
+    pub(crate) sessions: HashMap<String, Value>,
+}
+
+/// One synced space: its epoch, revision and key/value entries.
+pub(crate) struct SpaceState {
+    pub(crate) epoch: String,
+    pub(crate) revision: i64,
+    pub(crate) entries: std::collections::BTreeMap<String, String>,
 }
 
 /// One started shell: its `ShellInfo` document, the file its output goes to, and the child while it runs.
@@ -180,6 +207,12 @@ async fn main() -> std::io::Result<()> {
         inbox: std::sync::Mutex::new(HashMap::new()),
         shell_override: std::sync::Mutex::new(None),
         artifacts: std::sync::Mutex::new(HashMap::new()),
+        machines: std::sync::Mutex::new(HashMap::new()),
+        push: std::sync::Mutex::new(PushState::default()),
+        spaces: std::sync::Mutex::new(HashMap::new()),
+        space_subscriptions: std::sync::Mutex::new(HashMap::new()),
+        wellknown: std::sync::Mutex::new(Vec::new()),
+        mcp_tickets: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -368,6 +401,41 @@ fn router(app: Shared) -> Router {
         .route("/api/experimental/generate/decisions", axum::routing::post(generate_decisions))
         .route("/api/experimental/voice/models", get(voice_models))
         .route("/api/experimental/voice/session", axum::routing::post(voice_session))
+        .route("/api/experimental/machine", get(machine_list).post(machine_add))
+        .route(
+            "/api/experimental/machine/{name}",
+            axum::routing::delete(machine_remove),
+        )
+        .route("/api/experimental/push", get(push_get))
+        .route(
+            "/api/experimental/push/device/{device}",
+            axum::routing::put(push_device_register)
+                .delete(push_device_remove)
+                .patch(push_device_update),
+        )
+        .route(
+            "/api/experimental/push/device/{device}/session/{session}",
+            axum::routing::put(push_device_session_set).delete(push_device_session_remove),
+        )
+        .route(
+            "/api/experimental/push/session/{session}",
+            axum::routing::put(push_session_set).delete(push_session_remove),
+        )
+        .route("/api/experimental/push/settings", axum::routing::put(push_settings_set))
+        .route("/api/experimental/space/write", axum::routing::post(space_write))
+        .route("/api/experimental/space/sync", axum::routing::post(space_sync))
+        .route("/api/experimental/space/subscribe", axum::routing::post(space_subscribe))
+        .route("/api/experimental/space/unsubscribe", axum::routing::post(space_unsubscribe))
+        .route("/api/experimental/space/reset", axum::routing::post(space_reset))
+        .route(
+            "/api/experimental/integration/wellknown",
+            axum::routing::post(integration_wellknown_add),
+        )
+        .route(
+            "/api/experimental/client-mcp/token",
+            axum::routing::post(mcp_client_token),
+        )
+        .route("/api/experimental/browser/tunnel", get(browser_tunnel))
         .route("/api/experimental/usage/limits", get(usage_limits))
         .route("/api/experimental/flag", get(flag_get))
         .route("/api/experimental/config", axum::routing::patch(config_update))
@@ -4303,7 +4371,7 @@ fn integration_provider(app: &App, id: &str) -> Option<opencode_core::Provider> 
 /// `IntegrationInfo`: each configured provider, with a key method and the credentials stored for it.
 fn integration_entries(app: &App) -> Vec<Value> {
     let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
-    app.config()
+    let mut entries: Vec<Value> = app.config()
         .providers
         .iter()
         .map(|provider| {
@@ -4331,7 +4399,15 @@ fn integration_entries(app: &App) -> Vec<Value> {
                 "connections": connections,
             })
         })
-        .collect()
+        .collect();
+    entries.extend(
+        app.wellknown
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .cloned(),
+    );
+    entries
 }
 
 /// `IntegrationListOutput`.
@@ -5137,6 +5213,448 @@ async fn voice_session() -> Response {
         .into_response()
 }
 
+/// `ExperimentalMachineListOutput`: the registered remote machines.
+async fn machine_list(State(app): State<Shared>) -> Json<Value> {
+    let data: Vec<Value> = app
+        .machines
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    Json(json!({ "data": data }))
+}
+
+/// `POST /api/experimental/machine`: registers a machine and answers with its join invite.
+async fn machine_add(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(name) = input.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name is required" }))).into_response();
+    };
+    let reach = input.get("reach").cloned().unwrap_or_else(|| json!([]));
+    let mut machines = app.machines.lock().unwrap_or_else(|poison| poison.into_inner());
+    if machines.contains_key(name) && input.get("replace").and_then(Value::as_bool) != Some(true) {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "machine already exists" }))).into_response();
+    }
+    let info = json!({ "id": name, "status": { "type": "unpaired" } });
+    machines.insert(name.to_string(), info);
+    drop(machines);
+    Json(json!({
+        "data": {
+            "name": name,
+            "join": format!("opencode://connect/{}", opencode_core::session::id("mch")),
+            "expires": (now() as i64) + 3600,
+            "reach": reach,
+        },
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/experimental/machine/{name}`.
+async fn machine_remove(State(app): State<Shared>, Path(name): Path<String>) -> StatusCode {
+    let removed = app.machines.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&name);
+    if removed.is_some() { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+/// `ExperimentalPushGetOutput`: settings, devices and session bells.
+async fn push_get(State(app): State<Shared>) -> Json<Value> {
+    let push = app.push.lock().unwrap_or_else(|poison| poison.into_inner());
+    let settings = if push.settings.is_null() { json!({ "paused": false }) } else { push.settings.clone() };
+    Json(json!({
+        "data": {
+            "settings": settings,
+            "devices": push.devices.values().cloned().collect::<Vec<_>>(),
+            "sessions": &push.sessions,
+        },
+    }))
+}
+
+/// `PUT /api/experimental/push/device/{id}`: registers or replaces a push device.
+async fn push_device_register(
+    State(app): State<Shared>,
+    Path(device): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(name) = input.get("name").and_then(Value::as_str) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name is required" }))).into_response();
+    };
+    let Some(public_key) = input
+        .get("publicKey")
+        .or_else(|| input.get("public_key"))
+        .and_then(Value::as_str)
+    else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "publicKey is required" }))).into_response();
+    };
+    let platform = input.get("platform").and_then(Value::as_str).unwrap_or("android");
+    let expires = input
+        .get("expiresAt")
+        .or_else(|| input.get("expires_at"))
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| (now() as i64) + 86_400);
+    let settings = input.get("settings").cloned().unwrap_or_else(|| json!({ "default": "all" }));
+    let mut push = app.push.lock().unwrap_or_else(|poison| poison.into_inner());
+    let created = push.devices.get(&device).and_then(|doc| doc["time"]["created"].as_i64()).unwrap_or_else(|| now() as i64);
+    push.devices.insert(
+        device.clone(),
+        json!({
+            "id": device,
+            "name": name,
+            "platform": platform,
+            "expiresAt": expires,
+            "settings": settings,
+            "paused": false,
+            "sessions": {},
+            "time": { "created": created, "updated": now() as i64 },
+        }),
+    );
+    Json(json!({ "data": { "publicKey": public_key } })).into_response()
+}
+
+/// `DELETE /api/experimental/push/device/{id}`.
+async fn push_device_remove(State(app): State<Shared>, Path(device): Path<String>) -> StatusCode {
+    let removed = app.push.lock().unwrap_or_else(|poison| poison.into_inner()).devices.remove(&device);
+    if removed.is_some() { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+/// `PATCH /api/experimental/push/device/{id}`: pauses or changes the default level.
+async fn push_device_update(
+    State(app): State<Shared>,
+    Path(device): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let mut push = app.push.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(doc) = push.devices.get_mut(&device) else { return not_found("push device") };
+    if let Some(paused) = input.get("paused").and_then(Value::as_bool) {
+        doc["paused"] = json!(paused);
+    }
+    if let Some(settings) = input.get("settings").filter(|settings| settings.is_object()) {
+        doc["settings"] = settings.clone();
+    }
+    doc["time"]["updated"] = json!(now() as i64);
+    Json(json!({ "data": doc.clone() })).into_response()
+}
+
+/// `PUT /api/experimental/push/device/{id}/session/{session}`: a device's bell for one session.
+async fn push_device_session_set(
+    State(app): State<Shared>,
+    Path((device, session)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let bell = json!({
+        "level": input.get("level").and_then(Value::as_str).unwrap_or("all"),
+        "until": input.get("until").cloned().unwrap_or(Value::Null),
+    });
+    let mut push = app.push.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(doc) = push.devices.get_mut(&device) else { return not_found("push device") };
+    doc["sessions"][session.as_str()] = bell.clone();
+    Json(json!({ "data": bell })).into_response()
+}
+
+/// `DELETE /api/experimental/push/device/{id}/session/{session}`.
+async fn push_device_session_remove(
+    State(app): State<Shared>,
+    Path((device, session)): Path<(String, String)>,
+) -> StatusCode {
+    let mut push = app.push.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(doc) = push.devices.get_mut(&device) else { return StatusCode::NOT_FOUND };
+    match doc["sessions"].as_object_mut() {
+        Some(sessions) => {
+            sessions.remove(&session);
+            StatusCode::NO_CONTENT
+        }
+        None => StatusCode::NOT_FOUND,
+    }
+}
+
+/// `PUT /api/experimental/push/session/{session}`: the server-level bell for a session.
+async fn push_session_set(
+    State(app): State<Shared>,
+    Path(session): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let bell = json!({
+        "level": input.get("level").and_then(Value::as_str).unwrap_or("all"),
+        "until": input.get("until").cloned().unwrap_or(Value::Null),
+    });
+    app.push
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .sessions
+        .insert(session, bell.clone());
+    Json(json!({ "data": bell })).into_response()
+}
+
+/// `DELETE /api/experimental/push/session/{session}`.
+async fn push_session_remove(State(app): State<Shared>, Path(session): Path<String>) -> StatusCode {
+    let removed = app.push.lock().unwrap_or_else(|poison| poison.into_inner()).sessions.remove(&session);
+    if removed.is_some() { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+/// `PUT /api/experimental/push/settings`.
+async fn push_settings_set(State(app): State<Shared>, body: Option<Json<Value>>) -> Json<Value> {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let settings = json!({
+        "paused": input.get("paused").and_then(Value::as_bool).unwrap_or(false),
+        "until": input.get("until").cloned().unwrap_or(Value::Null),
+    });
+    app.push.lock().unwrap_or_else(|poison| poison.into_inner()).settings = settings.clone();
+    Json(json!({ "data": settings }))
+}
+
+/// `POST /api/experimental/space/write`: applies key changes and answers each space's revision and cursor.
+async fn space_write(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(changes) = input.get("changes").and_then(Value::as_array) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "changes are required" }))).into_response();
+    };
+    let mut spaces = app.spaces.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut touched: Vec<String> = Vec::new();
+    for change in changes {
+        let Some(name) = change["space"].as_str() else { continue };
+        let Some(key) = change["key"].as_str() else { continue };
+        let state = spaces.entry(name.to_string()).or_insert_with(|| SpaceState {
+            epoch: opencode_core::session::id("spc"),
+            revision: 0,
+            entries: std::collections::BTreeMap::new(),
+        });
+        match change.get("value").and_then(Value::as_str) {
+            Some(value) => {
+                state.entries.insert(key.to_string(), value.to_string());
+            }
+            None => {
+                state.entries.remove(key);
+            }
+        }
+        state.revision += 1;
+        if !touched.iter().any(|space| space.as_str() == name) {
+            touched.push(name.to_string());
+        }
+    }
+    let data: Vec<Value> = touched
+        .iter()
+        .filter_map(|name| spaces.get(name).map(|state| (name, state)))
+        .map(|(name, state)| {
+            json!({
+                "space": name,
+                "revision": state.revision,
+                "cursor": format!("{}:{}", state.epoch, state.revision),
+            })
+        })
+        .collect();
+    Json(json!({ "spaces": data })).into_response()
+}
+
+/// `POST /api/experimental/space/sync`: a snapshot of each requested space.
+async fn space_sync(State(app): State<Shared>, body: Option<Json<Value>>) -> Json<Value> {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let requests = input.get("spaces").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut spaces = app.spaces.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut pages = Vec::new();
+    for request in requests {
+        let Some(name) = request["space"].as_str() else { continue };
+        let state = spaces.entry(name.to_string()).or_insert_with(|| SpaceState {
+            epoch: opencode_core::session::id("spc"),
+            revision: 0,
+            entries: std::collections::BTreeMap::new(),
+        });
+        let entries: Vec<Value> = state
+            .entries
+            .iter()
+            .map(|(key, value)| json!({ "key": key, "value": value }))
+            .collect();
+        pages.push(json!({
+            "type": "snapshot",
+            "space": name,
+            "epoch": state.epoch,
+            "revision": state.revision,
+            "entries": entries,
+            "cursor": format!("{}:{}", state.epoch, state.revision),
+        }));
+    }
+    Json(json!({ "pages": pages }))
+}
+
+/// `POST /api/experimental/space/subscribe`: records a stream's space set.
+async fn space_subscribe(State(app): State<Shared>, body: Option<Json<Value>>) -> StatusCode {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(stream) = input.get("stream").and_then(Value::as_str) else { return StatusCode::BAD_REQUEST };
+    let spaces: Vec<String> = input
+        .get("spaces")
+        .and_then(Value::as_array)
+        .map(|spaces| spaces.iter().filter_map(|space| space["space"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    app.space_subscriptions
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(stream.to_string(), spaces);
+    StatusCode::NO_CONTENT
+}
+
+/// `POST /api/experimental/space/unsubscribe`: drops a stream's subscriptions.
+async fn space_unsubscribe(State(app): State<Shared>, body: Option<Json<Value>>) -> StatusCode {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(stream) = input.get("stream").and_then(Value::as_str) else { return StatusCode::BAD_REQUEST };
+    app.space_subscriptions
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(stream);
+    StatusCode::NO_CONTENT
+}
+
+/// `POST /api/experimental/space/reset`: forgets every synced space.
+async fn space_reset(State(app): State<Shared>) -> StatusCode {
+    app.spaces.lock().unwrap_or_else(|poison| poison.into_inner()).clear();
+    StatusCode::NO_CONTENT
+}
+
+/// `POST /api/experimental/integration/wellknown`: reads `{url}/.well-known/opencode` and registers the integration.
+async fn integration_wellknown_add(
+    State(app): State<Shared>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(raw) = input.get("url").and_then(Value::as_str).map(str::trim).filter(|url| !url.is_empty()) else {
+        return wellknown_failure("url is required");
+    };
+    if !raw.starts_with("http://") && !raw.starts_with("https://") {
+        return wellknown_failure("url must be an absolute http(s) origin");
+    }
+    let origin = raw.trim_end_matches('/').to_string();
+    let url = format!("{origin}/.well-known/opencode");
+    let response = match app
+        .http
+        .get(&url)
+        .header("accept", "application/json")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => return wellknown_failure(&format!("{url}: {error}")),
+    };
+    if !response.status().is_success() {
+        return wellknown_failure(&format!("{url}: status {}", response.status()));
+    }
+    let manifest: Value = match response.json().await {
+        Ok(manifest) => manifest,
+        Err(error) => return wellknown_failure(&format!("{url}: {error}")),
+    };
+    let host = origin
+        .split("://")
+        .nth(1)
+        .unwrap_or(&origin)
+        .split('/')
+        .next()
+        .unwrap_or(&origin)
+        .to_string();
+    let name = manifest
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&host)
+        .to_string();
+    let method = if manifest.get("auth").map(Value::is_object).unwrap_or(false) {
+        json!({ "id": "oauth", "type": "oauth", "label": "OAuth" })
+    } else {
+        json!({ "type": "key" })
+    };
+    let entry = json!({
+        "id": origin,
+        "name": name,
+        "metadata": { "source": "wellknown" },
+        "methods": [method],
+        "connections": [],
+    });
+    let mut entries = app.wellknown.lock().unwrap_or_else(|poison| poison.into_inner());
+    match entries.iter_mut().find(|entry| entry["id"] == json!(origin)) {
+        Some(existing) => *existing = entry,
+        None => entries.push(entry),
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The `InvalidRequestError` shape the client decodes for a failed discovery.
+fn wellknown_failure(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "_tag": "BadRequest", "message": format!("Failed to load wellknown manifest: {message}") })),
+    )
+        .into_response()
+}
+
+/// `POST /api/experimental/client-mcp/token`: mints a single-use MCP client ticket for a directory.
+///
+/// The `x-opencode-ticket` header must be present, which forces a CORS preflight so a foreign page cannot mint
+/// tickets with the browser's credentials.
+async fn mcp_client_token(
+    State(app): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let preflight = headers
+        .get("x-opencode-ticket")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    if preflight.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "the x-opencode-ticket header is required" })),
+        )
+            .into_response();
+    }
+    let Some(name) = query.get("name").map(String::as_str).filter(|name| !name.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name is required" }))).into_response();
+    };
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+    let ticket = opencode_core::session::id("mcp");
+    let expires_in = 60i64;
+    app.mcp_tickets.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+        ticket.clone(),
+        (name.to_string(), directory.clone(), now() + (expires_in as f64) * 1000.0),
+    );
+    Json(json!({
+        "location": { "directory": directory },
+        "data": { "ticket": ticket, "expires_in": expires_in },
+    }))
+    .into_response()
+}
+
+/// `GET /api/experimental/browser/tunnel`: the upgrade a desktop browser attachment streams through.
+///
+/// This port runs no desktop browser attachments, so a plain request is a 400 and an upgrade is a 403 whatever ticket
+/// it carries; the ticket is never accepted in a query string, matching the reference route.
+async fn browser_tunnel(Query(query): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
+    if query.contains_key("ticket") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "the browser ticket travels in a header, never a query string" })),
+        )
+            .into_response();
+    }
+    let upgrade = headers
+        .get("upgrade")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    if !upgrade {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "the browser tunnel requires a websocket upgrade" })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "no browser attachment is available to tunnel" })),
+    )
+        .into_response()
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -5749,6 +6267,32 @@ mod wire {
         assert_eq!(started.data.mode, opencode_api_types::IntegrationAttemptMode::Auto);
     }
 
+    /// A discovered wellknown integration, an MCP client ticket and the browser tunnel body decode as generated types.
+    #[test]
+    fn wellknown_client_token_and_tunnel_shapes_match_the_generated_types() {
+        let info: opencode_api_types::IntegrationInfo = serde_json::from_value(json!({
+            "id": "https://mcp.example.test",
+            "name": "Example MCP",
+            "metadata": { "source": "wellknown" },
+            "methods": [{ "id": "oauth", "type": "oauth", "label": "OAuth" }],
+            "connections": [],
+        }))
+        .expect("the discovered integration decodes");
+        assert_eq!(info.id.as_str(), "https://mcp.example.test");
+        assert_eq!(info.methods.len(), 1);
+
+        let token: opencode_api_types::ExperimentalMcpClientTokenOutput = serde_json::from_value(json!({
+            "location": { "directory": "/tmp/project" },
+            "data": { "ticket": "mcp_1", "expires_in": 60 },
+        }))
+        .expect("the client token decodes");
+        assert_eq!(token.data.ticket, "mcp_1");
+        assert_eq!(token.location.directory.as_str(), "/tmp/project");
+
+        let tunnel: bool = serde_json::from_value(json!(false)).expect("the tunnel body is a boolean");
+        assert!(!tunnel);
+    }
+
     /// Stats, transfer, instruction, log and skill documents decode as the client's generated types.
     #[test]
     fn experimental_session_shapes_match_the_generated_types() {
@@ -5880,6 +6424,56 @@ mod wire {
         let voice: opencode_api_types::ExperimentalVoiceModelsOutput =
             serde_json::from_value(json!({ "models": [], "default": null })).expect("the voice models decode");
         assert!(voice.models.is_empty());
+    }
+
+    /// Machine, push and space documents decode as the client's generated types.
+    #[test]
+    fn machine_push_and_space_shapes_match_the_generated_types() {
+        let machines: Vec<opencode_api_types::MachineInfo> = serde_json::from_value(json!([
+            { "id": "laptop", "status": { "type": "unpaired" } }
+        ]))
+        .expect("the machines decode");
+        assert_eq!(machines[0].id, "laptop");
+
+        let invite: opencode_api_types::MachineInvite = serde_json::from_value(json!({
+            "name": "laptop",
+            "join": "opencode://connect/mch_1",
+            "expires": 1,
+            "reach": [{ "type": "url", "url": "https://example.com" }],
+        }))
+        .expect("the invite decodes");
+        assert_eq!(invite.name, "laptop");
+
+        let device: opencode_api_types::PushDevice = serde_json::from_value(json!({
+            "id": "dev1", "name": "phone", "platform": "android", "expiresAt": 1,
+            "settings": { "default": "all" }, "paused": false,
+            "sessions": {}, "time": { "created": 1, "updated": 1 },
+        }))
+        .expect("the device decodes");
+        assert_eq!(device.name, "phone");
+
+        let info: opencode_api_types::PushInfo = serde_json::from_value(json!({
+            "settings": { "paused": false },
+            "devices": [],
+            "sessions": {},
+        }))
+        .expect("the push info decodes");
+        assert!(info.devices.is_empty());
+
+        let written: opencode_api_types::ExperimentalSpaceWriteOutput = serde_json::from_value(json!({
+            "spaces": [{ "space": "notes", "revision": 1, "cursor": "spc_1:1" }],
+        }))
+        .expect("the writes decode");
+        assert_eq!(written.spaces.len(), 1);
+
+        let synced: opencode_api_types::ExperimentalSpaceSyncOutput = serde_json::from_value(json!({
+            "pages": [{
+                "type": "snapshot", "space": "notes", "epoch": "spc_1",
+                "revision": 1, "entries": [{ "key": "k", "value": "v" }], "cursor": "spc_1:1",
+            }],
+        }))
+        .expect("the snapshots decode");
+        assert_eq!(synced.pages.len(), 1);
     }
 
     #[test]

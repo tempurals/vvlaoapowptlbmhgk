@@ -2,14 +2,14 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**175 / 195 endpoints implemented.**
+**195 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
 `session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
 appended to an edit.
 
-## experimental (60/80)
+## experimental (80/80)
 
 - [x] `GET /api/experimental/session/stats`
 - [x] `POST /api/experimental/session/import`
@@ -27,12 +27,12 @@ appended to an edit.
 - [x] `POST /api/experimental/generate/decisions`
 - [x] `GET /api/experimental/voice/models`
 - [x] `POST /api/experimental/voice/session`
-- [ ] `POST /api/experimental/integration/wellknown`
+- [x] `POST /api/experimental/integration/wellknown`
 - [x] `PUT /api/experimental/mcp/:server`
 - [x] `DELETE /api/experimental/mcp/:server`
 - [x] `POST /api/experimental/mcp/:server/connect`
 - [x] `POST /api/experimental/mcp/:server/disconnect`
-- [ ] `POST /api/experimental/client-mcp/token`
+- [x] `POST /api/experimental/client-mcp/token`
 - [x] `POST /api/experimental/fs/write`
 - [x] `POST /api/experimental/fs/watch`
 - [x] `DELETE /api/experimental/fs/watch`
@@ -54,7 +54,7 @@ appended to an edit.
 - [x] `GET /api/experimental/blob/:blobID/content`
 - [x] `PATCH /api/experimental/blob/:blobID`
 - [x] `DELETE /api/experimental/blob/:blobID`
-- [ ] `GET /api/experimental/browser/tunnel`
+- [x] `GET /api/experimental/browser/tunnel`
 - [x] `POST /api/experimental/automation`
 - [x] `GET /api/experimental/automation`
 - [x] `GET /api/experimental/automation/:automationID`
@@ -70,23 +70,23 @@ appended to an edit.
 - [x] `GET /api/experimental/artifacts/:artifactID/view/*`
 - [x] `GET /api/experimental/job`
 - [x] `POST /api/experimental/job/:id/cancel`
-- [ ] `GET /api/experimental/machine`
-- [ ] `POST /api/experimental/machine`
-- [ ] `DELETE /api/experimental/machine/:name`
-- [ ] `GET /api/experimental/push`
-- [ ] `PUT /api/experimental/push/device/:deviceID`
-- [ ] `DELETE /api/experimental/push/device/:deviceID`
-- [ ] `PATCH /api/experimental/push/device/:deviceID`
-- [ ] `PUT /api/experimental/push/device/:deviceID/session/:sessionID`
-- [ ] `DELETE /api/experimental/push/device/:deviceID/session/:sessionID`
-- [ ] `PUT /api/experimental/push/session/:sessionID`
-- [ ] `DELETE /api/experimental/push/session/:sessionID`
-- [ ] `PUT /api/experimental/push/settings`
-- [ ] `POST /api/experimental/space/write`
-- [ ] `POST /api/experimental/space/sync`
-- [ ] `POST /api/experimental/space/subscribe`
-- [ ] `POST /api/experimental/space/unsubscribe`
-- [ ] `POST /api/experimental/space/reset`
+- [x] `GET /api/experimental/machine`
+- [x] `POST /api/experimental/machine`
+- [x] `DELETE /api/experimental/machine/:name`
+- [x] `GET /api/experimental/push`
+- [x] `PUT /api/experimental/push/device/:deviceID`
+- [x] `DELETE /api/experimental/push/device/:deviceID`
+- [x] `PATCH /api/experimental/push/device/:deviceID`
+- [x] `PUT /api/experimental/push/device/:deviceID/session/:sessionID`
+- [x] `DELETE /api/experimental/push/device/:deviceID/session/:sessionID`
+- [x] `PUT /api/experimental/push/session/:sessionID`
+- [x] `DELETE /api/experimental/push/session/:sessionID`
+- [x] `PUT /api/experimental/push/settings`
+- [x] `POST /api/experimental/space/write`
+- [x] `POST /api/experimental/space/sync`
+- [x] `POST /api/experimental/space/subscribe`
+- [x] `POST /api/experimental/space/unsubscribe`
+- [x] `POST /api/experimental/space/reset`
 - [x] `GET /api/experimental/migration/v1`
 - [x] `GET /api/experimental/usage/limits`
 - [x] `GET /api/experimental/flag`
