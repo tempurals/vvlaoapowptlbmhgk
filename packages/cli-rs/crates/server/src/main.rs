@@ -1,0 +1,666 @@
+//! The Rust OpenCode server: the HTTP surface of `packages/server` over the Rust core.
+//!
+//! It registers itself where the TypeScript server does (`<state>/opencode/service.json`, mode 0600), so the existing
+//! clients — including `opencode-native` — find it through the same discovery. Unimplemented routes answer 404 and are
+//! logged with their method and path, which is how the endpoint backlog stays honest.
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde_json::{json, Value};
+
+use opencode_core::Store;
+use opencode_core::session::{Session, now};
+
+mod turn;
+
+const VERSION: &str = "2.4.3";
+
+pub(crate) struct App {
+    pub(crate) store: Store,
+    pub(crate) config: opencode_core::Config,
+    pub(crate) directory: String,
+    pub(crate) port: u16,
+    /// Every event published to `/api/event`. A subscriber that falls behind misses events but never blocks a turn.
+    pub(crate) bus: tokio::sync::broadcast::Sender<Value>,
+    pub(crate) sequencer: std::sync::Arc<opencode_core::event::Sequencer>,
+    /// The running turn of each session, so `interrupt` can stop it between chunks.
+    pub(crate) turns: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    /// Permission requests waiting for a reply, by request id.
+    pub(crate) permissions: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
+    /// Tool names the user allowed for the rest of the session.
+    pub(crate) allowed: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The provider connection, shared so its TLS sessions are reused across turns.
+    pub(crate) http: reqwest::Client,
+}
+
+pub(crate) type Shared = Arc<App>;
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let mut port: u16 = 0;
+    let mut directory = std::env::current_dir()?.to_string_lossy().into_owned();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--port" => port = args.next().and_then(|value| value.parse().ok()).unwrap_or(0),
+            "--directory" | "-d" => directory = args.next().unwrap_or(directory),
+            "--version" => {
+                println!("{VERSION}");
+                return Ok(());
+            }
+            other => eprintln!("opencode-server: unknown argument {other}"),
+        }
+    }
+
+    let paths = opencode_local::paths::Paths::from_env()?;
+    let store = Store::open(paths.data.join("rust").join("sessions.db"))?;
+    let config = read_config(&paths.config);
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let address = listener.local_addr()?;
+    let url = format!("http://127.0.0.1:{}", address.port());
+
+    let (bus, _) = tokio::sync::broadcast::channel(512);
+    let app = Arc::new(App {
+        store,
+        config,
+        directory,
+        port: address.port(),
+        bus,
+        sequencer: std::sync::Arc::new(opencode_core::event::Sequencer::default()),
+        turns: std::sync::Mutex::new(HashMap::new()),
+        permissions: std::sync::Mutex::new(HashMap::new()),
+        allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
+        http: opencode_core::provider::client(),
+    });
+
+    let registration = paths.state.join(opencode_local::channel::filename("latest"));
+    write_registration(&registration, &url)?;
+    println!("opencode-server listening on {url} (registration: {})", registration.display());
+
+    let served = axum::serve(listener, router(app)).with_graceful_shutdown(shutdown());
+    let result = served.await;
+    let _ = std::fs::remove_file(&registration);
+    result
+}
+
+async fn shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Writes the service registration the way the TypeScript server does: JSON, mode 0600, replaced through a rename.
+fn write_registration(file: &std::path::Path, url: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = json!({ "version": VERSION, "url": url, "pid": std::process::id() });
+    let temporary = file.with_extension("json.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        options.open(&temporary)?.write_all(body.to_string().as_bytes())?;
+    }
+    std::fs::rename(&temporary, file)
+}
+
+fn router(app: Shared) -> Router {
+    Router::new()
+        .route("/api/info", get(info))
+        .route("/api/config", get(config_get))
+        .route("/api/project", get(projects))
+        .route("/api/location", get(location))
+        .route("/api/agent", get(empty_list))
+        .route("/api/provider", get(provider_list))
+        .route("/api/model", get(model_list))
+        .route("/api/model/default", get(model_default))
+        .route("/api/integration", get(located_list))
+        .route("/api/plugin", get(located_list))
+        .route("/api/command", get(located_list))
+        .route("/api/form", get(located_list))
+        .route("/api/mcp", get(located_list))
+        .route("/api/vcs", get(vcs))
+        .route("/api/fs/list", get(fs_list))
+        .route("/api/fs/find", get(fs_find))
+        .route("/api/fs/read/{*path}", get(fs_read))
+        .route("/api/session", get(session_list).post(session_create))
+        .route("/api/session/{id}", get(session_get).patch(session_update).delete(session_delete))
+        .route("/api/session/{id}/message", get(message_list))
+        .route("/api/session/{id}/prompt", axum::routing::post(prompt))
+        .route("/api/session/{id}/interrupt", axum::routing::post(interrupt))
+        .route("/api/session/{id}/permission", get(permission_list))
+        .route("/api/session/{id}/permission/{request}/reply", axum::routing::post(permission_reply))
+        .route("/api/event", get(event_stream))
+        .layer(axum::middleware::from_fn(log_requests))
+        .fallback(unimplemented)
+        .with_state(app)
+}
+
+async fn info(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({
+        "version": VERSION,
+        "pid": std::process::id(),
+        "hostname": hostname(),
+        "urls": [format!("http://127.0.0.1:{}", app.port)],
+        "paths": { "tmp": std::env::temp_dir().join("opencode").to_string_lossy().into_owned() },
+    }))
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/etc/hostname").map(|text| text.trim().to_string()).unwrap_or_default()
+}
+
+async fn config_get() -> Json<Value> {
+    Json(json!({}))
+}
+
+async fn empty_list() -> Json<Value> {
+    Json(json!([]))
+}
+
+async fn located_list(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({ "location": { "directory": app.directory }, "data": [] }))
+}
+
+async fn projects(State(app): State<Shared>) -> Json<Value> {
+    Json(json!([{ "id": opencode_core::session::project_id(&app.directory), "worktree": app.directory }]))
+}
+
+async fn location(State(app): State<Shared>) -> Json<Value> {
+    let project_id = opencode_core::session::project_id(&app.directory);
+    Json(json!({
+        "directory": app.directory,
+        "project": { "id": project_id, "directory": app.directory, "canonical": app.directory },
+    }))
+}
+
+async fn vcs(State(app): State<Shared>) -> Json<Value> {
+    let branch = tokio::process::Command::new("git")
+        .args(["-C", &app.directory, "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .await
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|branch| !branch.is_empty() && branch != "HEAD");
+    Json(json!({
+        "location": { "directory": app.directory },
+        "data": { "provider": "git", "branch": { "current": branch, "default": Value::Null } },
+    }))
+}
+
+/// Reads `opencode.jsonc` from the client's config directory; a missing file is an empty config.
+fn read_config(directory: &std::path::Path) -> opencode_core::Config {
+    for name in ["opencode.jsonc", "opencode.json"] {
+        if let Ok(text) = std::fs::read_to_string(directory.join(name)) {
+            return opencode_core::Config::parse(&text);
+        }
+    }
+    opencode_core::Config::default()
+}
+
+/// `ProviderInfo`. Credentials never leave the server: `settings` carries the endpoint only.
+fn provider_json(config: &opencode_core::Config, directory: &str) -> Value {
+    let data: Vec<Value> = config
+        .providers
+        .iter()
+        .map(|provider| {
+            json!({
+                "id": provider.id,
+                "name": provider.name,
+                "package": provider.package,
+                "activation": "active",
+                "settings": { "baseURL": provider.base_url },
+            })
+        })
+        .collect();
+    json!({ "location": { "directory": directory }, "data": data })
+}
+
+fn model_json(config: &opencode_core::Config, directory: &str) -> Value {
+    let mut data = Vec::new();
+    for provider in &config.providers {
+        for model in &provider.models {
+            data.push(model_info(provider, model));
+        }
+    }
+    json!({ "location": { "directory": directory }, "data": data })
+}
+
+fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config::Model) -> Value {
+    json!({
+        "id": format!("{}/{}", provider.id, model.id),
+        "modelID": model.id,
+        "providerID": provider.id,
+        "name": model.name,
+        "capabilities": {
+            "tools": model.tools,
+            "input": model.input,
+            "output": model.output_modalities,
+            "temperature": model.temperature,
+        },
+        "variants": [],
+        "time": { "released": 0 },
+        "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }],
+        "status": "active",
+        "enabled": true,
+        "limit": { "context": model.context, "output": model.output },
+    })
+}
+
+async fn provider_list(State(app): State<Shared>) -> Json<Value> {
+    Json(provider_json(&app.config, &app.directory))
+}
+
+async fn model_list(State(app): State<Shared>) -> Json<Value> {
+    Json(model_json(&app.config, &app.directory))
+}
+
+async fn model_default(State(app): State<Shared>) -> Json<Value> {
+    let data = app.config.default_model().map(|(provider, model)| model_info(provider, model));
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+async fn session_list(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({ "data": app.store.list().await, "cursor": {} }))
+}
+
+async fn session_create(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let directory = input
+        .get("location")
+        .and_then(|location| location.get("directory"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| app.directory.clone());
+
+    let mut session = Session::new(directory);
+    if let Some(id) = input.get("id").and_then(Value::as_str) {
+        session.id = id.to_string();
+    }
+    session.parent_id = input.get("parentID").and_then(Value::as_str).map(str::to_string);
+    session.title = input.get("title").and_then(Value::as_str).map(str::to_string);
+    session.agent = input.get("agent").and_then(Value::as_str).map(str::to_string);
+    session.model = input.get("model").filter(|model| !model.is_null()).cloned();
+
+    match app.store.create(session).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+async fn session_get(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    match app.store.get(&id).await {
+        Some(value) => Json(value).into_response(),
+        None => not_found("session"),
+    }
+}
+
+async fn session_update(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let edit = move |session: &mut Session| {
+        if let Some(title) = input.get("title").and_then(Value::as_str) {
+            session.title = Some(title.to_string());
+        }
+        if let Some(archived) = input.get("time").and_then(|time| time.get("archived")) {
+            session.archived = archived.as_f64().or(Some(now()));
+        }
+        if let Some(agent) = input.get("agent").and_then(Value::as_str) {
+            session.agent = Some(agent.to_string());
+        }
+        if let Some(model) = input.get("model").filter(|model| !model.is_null()) {
+            session.model = Some(model.clone());
+        }
+    };
+    match app.store.update(&id, edit).await {
+        Ok(Some(value)) => Json(value).into_response(),
+        Ok(None) => not_found("session"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+async fn session_delete(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    match app.store.delete(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found("session"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `MessageListOutput`: one keyset page of the transcript. `order` defaults to `desc`, as the client's head read asks.
+async fn message_list(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    let limit = query.get("limit").and_then(|value| value.parse::<i64>().ok());
+    let (data, next) = app
+        .store
+        .message_page(&id, limit, query.get("order").map(String::as_str), query.get("cursor").map(String::as_str), query.get("type").map(String::as_str))
+        .await;
+    Json(json!({ "data": data, "cursor": { "next": next } })).into_response()
+}
+
+/// `POST /api/session/{id}/prompt`. The turn runs beside the reply, so the client is answered at once.
+async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(text) = input.get("text").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "text is required" }))).into_response();
+    };
+    let text = text.to_string();
+
+    let Some((provider, model)) = pick_model(&app, &input) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
+    };
+
+    let user = opencode_core::message::Message::user(text.clone());
+    let user_id = user.id().to_string();
+    let created = now();
+    if let Err(error) = app.store.append(&id, user).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+
+    let (cancel, receiver) = tokio::sync::watch::channel(false);
+    app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), cancel);
+    tokio::spawn(turn::run(app.clone(), id.clone(), provider, model, receiver));
+
+    Json(json!({
+        "id": user_id,
+        "sessionID": id,
+        "time": { "created": created },
+        "type": "user",
+        "payload": { "text": text },
+        "delivery": "steer",
+    }))
+    .into_response()
+}
+
+/// The provider and model a turn uses: the request's `model`, else the configured default.
+fn pick_model(
+    app: &App,
+    input: &Value,
+) -> Option<(opencode_core::Provider, opencode_core::config::Model)> {
+    let named = input
+        .get("model")
+        .and_then(|model| {
+            let provider = model.get("providerID").and_then(Value::as_str)?;
+            let id = model.get("modelID").and_then(Value::as_str)?;
+            Some((provider.to_string(), id.to_string()))
+        })
+        .or_else(|| app.config.default.clone());
+    match named {
+        Some((provider, model)) => {
+            let (provider, model) = app.config.model(&provider, &model)?;
+            Some((provider.clone(), model.clone()))
+        }
+        None => app.config.default_model().map(|(provider, model)| (provider.clone(), model.clone())),
+    }
+}
+
+/// `POST /api/session/{id}/interrupt`.
+async fn interrupt(State(app): State<Shared>, Path(id): Path<String>) -> Json<Value> {
+    let mut turns = app.turns.lock().unwrap_or_else(|poison| poison.into_inner());
+    let interrupted = match turns.remove(&id) {
+        Some(cancel) => {
+            let _ = cancel.send(true);
+            true
+        }
+        None => false,
+    };
+    Json(json!({ "interrupted": interrupted }))
+}
+
+async fn permission_list(State(app): State<Shared>, Path(_id): Path<String>) -> Json<Value> {
+    let pending = app.permissions.lock().unwrap_or_else(|poison| poison.into_inner()).len();
+    Json(json!({ "data": [], "pending": pending }))
+}
+
+async fn permission_reply(
+    State(app): State<Shared>,
+    Path((id, request)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let decision = input
+        .get("decision")
+        .or_else(|| input.get("reply"))
+        .and_then(Value::as_str)
+        .unwrap_or("reject")
+        .to_string();
+    let sender = app.permissions.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&request);
+    let Some(sender) = sender else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "permission request not found" }))).into_response();
+    };
+    let _ = app.bus.send(opencode_core::event::permission_replied(&app.sequencer, &id, &request, &decision));
+    let _ = sender.send(decision);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `FileListOutput`: one directory's entries. The walk runs on the blocking pool.
+async fn fs_list(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let relative = query.get("path").cloned().unwrap_or_default();
+    let directory = app.directory.clone();
+    match tokio::task::spawn_blocking(move || list_directory(&directory, &relative)).await {
+        Ok(Ok(entries)) => Json(json!({ "location": { "directory": app.directory }, "data": entries })).into_response(),
+        Ok(Err(error)) => (StatusCode::NOT_FOUND, Json(json!({ "error": error }))).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+fn list_directory(directory: &str, relative: &str) -> Result<Vec<Value>, String> {
+    let base = std::path::Path::new(directory).join(relative);
+    let entries = std::fs::read_dir(&base).map_err(|error| error.to_string())?;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => "directory",
+            Ok(_) => "file",
+            Err(_) => continue,
+        };
+        let path = if relative.is_empty() || relative == "." { name } else { format!("{}/{name}", relative.trim_end_matches('/')) };
+        out.push(json!({ "path": path, "type": kind }));
+    }
+    out.sort_by(|a, b| {
+        let key = |value: &Value| (value["type"] != "directory", value["path"].as_str().unwrap_or("").to_lowercase());
+        key(a).cmp(&key(b))
+    });
+    Ok(out)
+}
+
+/// `FileFindOutput`: a bounded substring search over the tree.
+async fn fs_find(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let needle = query.get("query").cloned().unwrap_or_default().to_lowercase();
+    let limit = query.get("limit").and_then(|value| value.parse::<usize>().ok()).unwrap_or(50).min(500);
+    let directory = app.directory.clone();
+    match tokio::task::spawn_blocking(move || find_entries(&directory, &needle, limit)).await {
+        Ok(entries) => Json(json!({ "location": { "directory": app.directory }, "data": entries })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+const SKIPPED: [&str; 6] = [".git", "node_modules", "target", "dist", ".venv", "__pycache__"];
+const MAX_DEPTH: usize = 8;
+const MAX_VISITED: usize = 50_000;
+
+fn find_entries(directory: &str, needle: &str, limit: usize) -> Vec<Value> {
+    let mut found = Vec::new();
+    let mut visited = 0usize;
+    let mut queue = std::collections::VecDeque::from([(String::new(), 0usize)]);
+    while let Some((relative, depth)) = queue.pop_front() {
+        if found.len() >= limit || visited >= MAX_VISITED || depth > MAX_DEPTH {
+            break;
+        }
+        let Ok(read) = std::fs::read_dir(std::path::Path::new(directory).join(&relative)) else { continue };
+        for entry in read.flatten() {
+            visited += 1;
+            if visited >= MAX_VISITED {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if SKIPPED.contains(&name.as_str()) {
+                continue;
+            }
+            let path = if relative.is_empty() { name.clone() } else { format!("{relative}/{name}") };
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if needle.is_empty() || path.to_lowercase().contains(needle) {
+                found.push(json!({ "path": path, "type": if is_dir { "directory" } else { "file" } }));
+                if found.len() >= limit {
+                    break;
+                }
+            }
+            if is_dir {
+                queue.push_back((path, depth + 1));
+            }
+        }
+    }
+    found
+}
+
+/// `GET /api/fs/read/*`: a file's bytes.
+async fn fs_read(State(app): State<Shared>, Path(path): Path<String>) -> Response {
+    let path = path.trim_start_matches('/').to_string();
+    let directory = app.directory.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let resolved = opencode_core::tool::resolve(std::path::Path::new(&directory), &path).map_err(|error| error.to_string())?;
+        std::fs::read(&resolved).map_err(|error| error.to_string())
+    })
+    .await;
+    match read {
+        Ok(Ok(bytes)) => ([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+        Ok(Err(error)) => (StatusCode::NOT_FOUND, Json(json!({ "error": error }))).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// Server-sent events: `server.connected` first, then everything published on the bus.
+async fn event_stream(State(app): State<Shared>) -> impl IntoResponse {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures_util::stream;
+    use futures_util::StreamExt;
+
+    let bus = app.bus.subscribe();
+    let connected = json!({
+        "id": opencode_core::session::id("evt"),
+        "created": opencode_core::session::now(),
+        "type": "server.connected",
+        "data": { "stream": "main" },
+    });
+    let first = stream::once(async move { Ok::<_, std::convert::Infallible>(Event::default().data(connected.to_string())) });
+    let rest = stream::unfold(bus, |mut receiver| async move {
+        loop {
+            match receiver.recv().await {
+                Ok(value) => return Some((Ok::<_, std::convert::Infallible>(Event::default().data(value.to_string())), receiver)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(first.chain(rest)).keep_alive(KeepAlive::default())
+}
+
+async fn log_requests(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let response = next.run(request).await;
+    eprintln!("{method} {uri} -> {}", response.status().as_u16());
+    response
+}
+
+async fn unimplemented(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    let path = uri.path();
+    eprintln!("unimplemented: {method} {path}");
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not implemented", "method": method.as_str(), "path": path })))
+        .into_response()
+}
+
+fn not_found(what: &str) -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
+}
+
+#[cfg(test)]
+mod wire {
+    //! Responses are decoded by the client's own generated types, so a shape that compiles here is a shape the client
+    //! accepts.
+
+    use opencode_api_types::{ModelListOutput, ProviderListOutput};
+
+    use crate::{model_json, provider_json};
+
+    const CONFIG: &str = r#"{
+      "providers": {
+        "flama": {
+          "name": "Flama AI",
+          "package": "@opencode/ai/providers/openai-compatible",
+          "settings": { "baseURL": "https://ai.tryflama.com/v1", "apiKey": "secret" },
+          "models": {
+            "deepseek-v4.1-flash-1017": {
+              "name": "DeepSeek V4.1 Flash",
+              "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"],
+                                "reasoning": { "supported": true } },
+              "limit": { "context": 1000000, "output": 65000 }
+            }
+          }
+        }
+      }
+    }"#;
+
+    #[test]
+    fn providers_match_the_generated_type() {
+        let config = opencode_core::Config::parse(CONFIG);
+        let value = provider_json(&config, "/tmp");
+        let decoded: ProviderListOutput = serde_json::from_value(value.clone()).expect("decodes");
+        assert_eq!(decoded.data.len(), 1);
+        assert_eq!(decoded.data[0].id.as_str(), "flama");
+        assert_eq!(value.to_string().find("secret"), None, "the api key never reaches a client");
+    }
+
+    #[test]
+    fn models_match_the_generated_type() {
+        let config = opencode_core::Config::parse(CONFIG);
+        let value = model_json(&config, "/tmp");
+        let decoded: ModelListOutput = serde_json::from_value(value).expect("decodes");
+        assert_eq!(decoded.data.len(), 1);
+        assert_eq!(decoded.data[0].model_id, "deepseek-v4.1-flash-1017");
+        assert_eq!(decoded.data[0].limit.context, 1_000_000);
+    }
+
+    #[test]
+    fn a_transcript_matches_the_generated_type() {
+        let transcript = r#"{"data":[
+            {"id":"msg_1","time":{"created":1796117665916.9692},"type":"user","text":"Say hello."},
+            {"id":"msg_2","time":{"created":1796117665917.588,"completed":1796117666783.4253},"type":"assistant","agent":"build","model":{"id":"m","providerID":"flama"},"content":[{"type":"text","text":"Hello!"}]}
+        ],"cursor":{}}"#;
+        let decoded: opencode_api_types::MessageListOutput = serde_json::from_str(transcript).expect("decodes");
+        assert_eq!(decoded.data.len(), 2);
+        assert!(matches!(decoded.data[1], opencode_api_types::SessionMessageInfo::Assistant(_)));
+    }
+
+    #[test]
+    fn a_tool_part_matches_the_generated_type() {
+        let transcript = r#"{"data":[{"id":"msg_2","time":{"created":1.0,"completed":2.0},"type":"assistant","agent":"build","model":{"id":"m","providerID":"flama"},"content":[
+            {"type":"tool","id":"call_1","name":"read","state":{"status":"completed","input":{"path":"a.rs"},"content":[{"type":"text","text":"fn main(){}"}]},"time":{"created":1.0,"completed":2.0}}
+        ]}],"cursor":{}}"#;
+        let decoded: opencode_api_types::MessageListOutput = serde_json::from_str(transcript).expect("decodes");
+        let opencode_api_types::SessionMessageInfo::Assistant(assistant) = &decoded.data[0] else { panic!("assistant") };
+        assert!(matches!(assistant.content[0], opencode_api_types::SessionMessageAssistantContentItem::Tool(_)));
+    }
+}

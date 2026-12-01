@@ -1,0 +1,477 @@
+//! Sessions and their transcripts in SQLite.
+//!
+//! One `sessions` row and one `messages` row per record, the transcript ordered by `rowid`. A mutation rewrites the
+//! one row it touches instead of the whole document, which is what the JSON store could not do: appending a message
+//! there cost a rewrite of every message in the session.
+//!
+//! Every query runs on the blocking pool. The connection is shared behind a mutex and opened with WAL, so a reader
+//! never waits for a writer and a crashed process leaves a recoverable database.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+
+use crate::message::{Message, Part, ToolPart};
+use crate::session::Session;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    updated REAL NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    created REAL NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_by_session ON messages (session_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS messages_by_id ON messages (session_id, id);
+";
+
+fn other(error: rusqlite::Error) -> std::io::Error {
+    std::io::Error::other(error.to_string())
+}
+
+pub struct Store {
+    db: Arc<Mutex<Connection>>,
+    path: PathBuf,
+}
+
+impl Store {
+    /// Opens (or creates) the database at `path`, applies the schema, and imports a neighbouring JSON store once.
+    pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let connection = Connection::open(&path).map_err(other)?;
+        connection.pragma_update(None, "journal_mode", "WAL").map_err(other)?;
+        connection.pragma_update(None, "synchronous", "NORMAL").map_err(other)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5)).map_err(other)?;
+        connection.execute_batch(SCHEMA).map_err(other)?;
+
+        let store = Self { db: Arc::new(Mutex::new(connection)), path };
+        store.import_legacy();
+        Ok(store)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Runs `query` with the connection on the blocking pool.
+    async fn query<T, F>(&self, query: F) -> std::io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let held = db.lock().unwrap_or_else(|poison| poison.into_inner());
+            query(&held).map_err(|error| std::io::Error::other(error.to_string()))
+        })
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?
+    }
+
+    /// Newest first, archived included: the client filters them.
+    pub async fn list(&self) -> Vec<Value> {
+        self.query(|db| {
+            let mut statement = db.prepare("SELECT data FROM sessions ORDER BY updated DESC")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(rows.flatten().filter_map(|text| serde_json::from_str::<Value>(&text).ok()).collect())
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub async fn get(&self, id: &str) -> Option<Value> {
+        let id = id.to_string();
+        self.query(move |db| {
+            let text: Option<String> =
+                db.query_row("SELECT data FROM sessions WHERE id = ?1", params![id], |row| row.get(0)).optional()?;
+            Ok(text.and_then(|text| serde_json::from_str::<Value>(&text).ok()))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub async fn create(&self, session: Session) -> std::io::Result<Value> {
+        let value = session.to_value();
+        let text = value.to_string();
+        let updated = session.updated;
+        let id = session.id.clone();
+        self.query(move |db| {
+            db.execute("INSERT INTO sessions (id, updated, data) VALUES (?1, ?2, ?3)", params![id, updated, text])?;
+            Ok(())
+        })
+        .await?;
+        Ok(value)
+    }
+
+    /// Applies `edit` to one session in place; `None` when no session has that id.
+    pub async fn update(&self, id: &str, edit: impl FnOnce(&mut Session) + Send + 'static) -> std::io::Result<Option<Value>> {
+        let id = id.to_string();
+        self.query(move |db| {
+            let text: Option<String> =
+                db.query_row("SELECT data FROM sessions WHERE id = ?1", params![id], |row| row.get(0)).optional()?;
+            let Some(text) = text else { return Ok(None) };
+            let Some(mut session) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Session::from_value) else {
+                return Ok(None);
+            };
+            edit(&mut session);
+            session.updated = crate::session::now();
+            let value = session.to_value();
+            db.execute("UPDATE sessions SET updated = ?1, data = ?2 WHERE id = ?3", params![session.updated, value.to_string(), id])?;
+            Ok(Some(value))
+        })
+        .await
+    }
+
+    pub async fn delete(&self, id: &str) -> std::io::Result<bool> {
+        let key = id.to_string();
+        self.query(move |db| {
+            db.execute("DELETE FROM messages WHERE session_id = ?1", params![key])?;
+            let removed = db.execute("DELETE FROM sessions WHERE id = ?1", params![key])?;
+            Ok(removed > 0)
+        })
+        .await
+    }
+
+    /// Oldest first, as a transcript reads.
+    pub async fn messages(&self, session: &str) -> Vec<Value> {
+        let key = session.to_string();
+        self.query(move |db| {
+            let mut statement = db.prepare("SELECT data FROM messages WHERE session_id = ?1 ORDER BY seq")?;
+            let rows = statement.query_map(params![key], |row| row.get::<_, String>(0))?;
+            Ok(rows.flatten().filter_map(|text| serde_json::from_str::<Value>(&text).ok()).collect())
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// One page of a transcript, keyset-paged by row sequence.
+    ///
+    /// `order` defaults to `desc`, as the client's head read sends; `cursor` is `<direction>:<seq>`, opaque to the
+    /// client and produced here. The page carries one row more than asked for, which is how `next` knows whether
+    /// another page exists without a second query.
+    pub async fn message_page(
+        &self,
+        session: &str,
+        limit: Option<i64>,
+        order: Option<&str>,
+        cursor: Option<&str>,
+        kind: Option<&str>,
+    ) -> (Vec<Value>, Option<String>) {
+        let limit = limit.unwrap_or(50).clamp(1, 500);
+        let requested = order.unwrap_or("desc").to_string();
+        let (direction, boundary) = match cursor.and_then(|cursor| cursor.split_once(':')) {
+            Some((direction, seq)) => (direction.to_string(), seq.parse::<i64>().ok()),
+            None => ("next".to_string(), None),
+        };
+        let descending = if direction == "previous" {
+            requested == "asc"
+        } else {
+            requested != "asc"
+        };
+
+        let key = session.to_string();
+        let kind = kind.map(str::to_string);
+        let page = self
+            .query(move |db| {
+                let mut sql = String::from("SELECT seq, data FROM messages WHERE session_id = ?1");
+                let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(key.clone())];
+                if let Some(boundary) = boundary {
+                    sql.push_str(if descending { " AND seq < ?" } else { " AND seq > ?" });
+                    values.push(Box::new(boundary));
+                }
+                if let Some(kind) = &kind {
+                    sql.push_str(" AND json_extract(data, '$.type') = ?");
+                    values.push(Box::new(kind.clone()));
+                }
+                sql.push_str(if descending { " ORDER BY seq DESC" } else { " ORDER BY seq ASC" });
+                sql.push_str(&format!(" LIMIT {}", limit + 1));
+
+                let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
+                let mut statement = db.prepare(&sql)?;
+                let rows = statement.query_map(params.as_slice(), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut collected: Vec<(i64, String)> = rows.flatten().collect();
+                let more = collected.len() as i64 > limit;
+                collected.truncate(limit as usize);
+
+                let mut next = more.then(|| {
+                    let seq = collected.last().map(|(seq, _)| *seq).unwrap_or_default();
+                    format!("{direction}:{seq}")
+                });
+                let mut items: Vec<Value> =
+                    collected.into_iter().filter_map(|(_, text)| serde_json::from_str(&text).ok()).collect();
+                if direction == "previous" {
+                    items.reverse();
+                    next = next.filter(|_| false);
+                }
+                Ok((items, next))
+            })
+            .await;
+        page.unwrap_or_default()
+    }
+
+    /// The transcript in provider form, for building the next request.
+    pub async fn conversation(&self, session: &str) -> Vec<(String, String)> {
+        self.messages(session)
+            .await
+            .iter()
+            .filter_map(Message::from_value)
+            .map(|message| (message.role().to_string(), message.text()))
+            .collect()
+    }
+
+    pub async fn append(&self, session: &str, message: Message) -> std::io::Result<()> {
+        let key = session.to_string();
+        let id = message.id().to_string();
+        let created = crate::session::now();
+        let text = message.to_value().to_string();
+        self.query(move |db| {
+            db.execute(
+                "INSERT INTO messages (session_id, id, created, data) VALUES (?1, ?2, ?3, ?4)",
+                params![key, id, created, text],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// One stored message, in the wire shape.
+    pub async fn message_value(&self, session: &str, id: &str) -> Option<Value> {
+        let key = session.to_string();
+        let message = id.to_string();
+        self.query(move |db| {
+            let text: Option<String> = db
+                .query_row(
+                    "SELECT data FROM messages WHERE session_id = ?1 AND id = ?2",
+                    params![key, message],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(text.and_then(|text| serde_json::from_str::<Value>(&text).ok()))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Loads one message, applies `edit`, and writes the row back.
+    async fn mutate<F>(&self, session: &str, id: &str, edit: F) -> std::io::Result<Option<Value>>
+    where
+        F: FnOnce(&mut Message) + Send + 'static,
+    {
+        let key = session.to_string();
+        let message = id.to_string();
+        self.query(move |db| {
+            let text: Option<String> = db
+                .query_row(
+                    "SELECT data FROM messages WHERE session_id = ?1 AND id = ?2",
+                    params![key, message],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(text) = text else { return Ok(None) };
+            let Some(mut stored) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Message::from_value) else {
+                return Ok(None);
+            };
+            edit(&mut stored);
+            let value = stored.to_value();
+            db.execute(
+                "UPDATE messages SET data = ?1 WHERE session_id = ?2 AND id = ?3",
+                params![value.to_string(), key, message],
+            )?;
+            Ok(Some(value))
+        })
+        .await
+    }
+
+    /// Replaces the assistant's text with everything streamed so far.
+    pub async fn set_text(&self, session: &str, message: &str, text: &str) {
+        let text = text.to_string();
+        let _ = self
+            .mutate(session, message, move |stored| {
+                let Some(parts) = stored.parts_mut() else { return };
+                match parts.iter_mut().find(|part| matches!(part, Part::Text(_))) {
+                    Some(Part::Text(body)) => *body = text,
+                    _ => parts.insert(0, Part::Text(text)),
+                }
+            })
+            .await;
+    }
+
+    /// Adds a tool part to an assistant message.
+    pub async fn push_tool(&self, session: &str, message: &str, tool: ToolPart) -> std::io::Result<()> {
+        self.mutate(session, message, move |stored| {
+            if let Some(parts) = stored.parts_mut() {
+                parts.push(Part::Tool(tool));
+            }
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Settles a tool part with its output or error.
+    pub async fn finish_tool(&self, session: &str, message: &str, tool: &str, result: Result<String, String>) {
+        let tool = tool.to_string();
+        let _ = self
+            .mutate(session, message, move |stored| {
+                let Some(parts) = stored.parts_mut() else { return };
+                if let Some(Part::Tool(part)) = parts.iter_mut().find(|part| matches!(part, Part::Tool(part) if part.id == tool)) {
+                    match result {
+                        Ok(output) => part.output = Some(output),
+                        Err(error) => part.error = Some(error),
+                    }
+                    part.completed = Some(crate::session::now());
+                }
+            })
+            .await;
+    }
+
+    /// Marks the assistant message finished.
+    pub async fn complete(&self, session: &str, message: &str) -> std::io::Result<Option<Value>> {
+        self.mutate(session, message, |stored| {
+            if let Message::Assistant { completed, .. } = stored {
+                *completed = Some(crate::session::now());
+            }
+        })
+        .await
+    }
+
+    /// Imports `<dir>/sessions.json` and `<dir>/messages.json` when the database is empty, then renames them so a
+    /// second open does not read them again.
+    fn import_legacy(&self) {
+        let Ok(db) = self.db.lock() else { return };
+        let empty: bool = db.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0)).map(|n| n == 0).unwrap_or(false);
+        if !empty {
+            return;
+        }
+        let Some(directory) = self.path.parent() else { return };
+        let sessions = directory.join("sessions.json");
+        let messages = directory.join("messages.json");
+        if let Ok(text) = std::fs::read_to_string(&sessions) {
+            if let Ok(values) = serde_json::from_str::<Vec<Value>>(&text) {
+                for value in values.iter().filter_map(Session::from_value) {
+                    let json = value.to_value().to_string();
+                    let _ = db.execute(
+                        "INSERT OR REPLACE INTO sessions (id, updated, data) VALUES (?1, ?2, ?3)",
+                        params![value.id, value.updated, json],
+                    );
+                }
+                let _ = std::fs::rename(&sessions, directory.join("sessions.json.imported"));
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(&messages) {
+            if let Ok(values) = serde_json::from_str::<std::collections::HashMap<String, Vec<Value>>>(&text) {
+                for (session, items) in values {
+                    for item in items {
+                        let _ = db.execute(
+                            "INSERT OR IGNORE INTO messages (session_id, id, created, data) VALUES (?1, ?2, ?3, ?4)",
+                            params![session, item["id"].as_str().unwrap_or_default(), item["time"]["created"].as_f64().unwrap_or_default(), item.to_string()],
+                        );
+                    }
+                }
+                let _ = std::fs::rename(&messages, directory.join("messages.json.imported"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{Message, Part};
+
+    fn store() -> (Store, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "oc-store-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        (Store::open(path.join("db.sqlite")).unwrap(), path)
+    }
+
+    #[tokio::test]
+    async fn keeps_sessions_and_transcripts() {
+        let (store, _dir) = store();
+        let session = Session::new("/tmp/project");
+        let id = session.id.clone();
+        store.create(session).await.unwrap();
+        assert_eq!(store.list().await.len(), 1);
+
+        let user = Message::user("hello");
+        let user_id = user.id().to_string();
+        store.append(&id, user).await.unwrap();
+        let assistant = Message::assistant(serde_json::json!({"id": "m", "providerID": "p"}));
+        let assistant_id = assistant.id().to_string();
+        store.append(&id, assistant).await.unwrap();
+        store.set_text(&id, &assistant_id, "hi there").await;
+        store.complete(&id, &assistant_id).await.unwrap();
+
+        let transcript = store.messages(&id).await;
+        assert_eq!(transcript.len(), 2);
+        assert_eq!(transcript[0]["text"], "hello");
+        assert_eq!(transcript[1]["content"][0]["text"], "hi there");
+        assert!(transcript[1]["time"]["completed"].is_number());
+
+        let conversation = store.conversation(&id).await;
+        assert_eq!(conversation, vec![("user".to_string(), "hello".to_string()), ("assistant".to_string(), "hi there".to_string())]);
+        assert!(store.get(&user_id).await.is_none(), "only sessions are addressable as sessions");
+    }
+
+    #[tokio::test]
+    async fn mutates_one_message_without_rewriting_the_rest() {
+        let (store, _dir) = store();
+        let session = Session::new("/tmp/project");
+        let id = session.id.clone();
+        store.create(session).await.unwrap();
+        let assistant = Message::assistant(serde_json::json!({}));
+        let message_id = assistant.id().to_string();
+        store.append(&id, assistant).await.unwrap();
+
+        let tool = ToolPart::running("call_1".into(), "read".into(), serde_json::json!({"path": "a.rs"}));
+        store.push_tool(&id, &message_id, tool).await.unwrap();
+        store.finish_tool(&id, &message_id, "call_1", Ok("contents".into())).await;
+
+        let value = store.message_value(&id, &message_id).await.unwrap();
+        let tools: Vec<&Value> = value["content"].as_array().unwrap().iter().filter(|part| part["type"] == "tool").collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["state"]["status"], "completed");
+        assert_eq!(tools[0]["state"]["content"][0]["text"], "contents");
+    }
+
+    #[tokio::test]
+    async fn imports_the_json_store_once() {
+        let dir = std::env::temp_dir().join(format!("oc-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = Session::new("/tmp/project");
+        let id = session.id.clone();
+        std::fs::write(dir.join("sessions.json"), serde_json::json!([session.to_value()]).to_string()).unwrap();
+        std::fs::write(
+            dir.join("messages.json"),
+            serde_json::json!({ id.clone(): [Message::user("migrated").to_value()] }).to_string(),
+        )
+        .unwrap();
+
+        let store = Store::open(dir.join("db.sqlite")).unwrap();
+        assert_eq!(store.list().await.len(), 1);
+        assert_eq!(store.messages(&id).await.len(), 1);
+        assert!(dir.join("sessions.json.imported").exists(), "the old file is set aside");
+        drop(store);
+
+        let reopened = Store::open(dir.join("db.sqlite")).unwrap();
+        assert_eq!(reopened.messages(&id).await.len(), 1, "a second open does not import twice");
+    }
+}

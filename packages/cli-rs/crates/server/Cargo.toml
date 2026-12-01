@@ -1,0 +1,22 @@
+[package]
+name = "opencode-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "opencode-server"
+path = "src/main.rs"
+
+[dev-dependencies]
+opencode-api-types = { path = "../api-types" }
+
+[dependencies]
+opencode-core = { path = "../core" }
+opencode-local = { path = "../local" }
+axum = { version = "0.8", features = ["json"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "signal", "process", "io-util"] }
+serde_json = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
