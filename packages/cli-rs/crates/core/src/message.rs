@@ -80,7 +80,9 @@ impl Message {
             completed: None,
             agent: "build".to_string(),
             model,
-            parts: Vec::new(),
+            // The client appends a streaming delta to an existing text part; a message with no part would swallow
+            // every delta of its turn.
+            parts: vec![Part::Text(String::new())],
         }
     }
 

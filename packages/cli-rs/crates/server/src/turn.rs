@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use opencode_core::event;
-use opencode_core::message::{Message, ToolPart};
+use opencode_core::message::ToolPart;
 use opencode_core::provider::{self, Chunk};
 use opencode_core::tool::{self, Call};
 
@@ -31,7 +31,6 @@ pub async fn run(
     mut cancel: tokio::sync::watch::Receiver<bool>,
     message_id: String,
 ) {
-    let reference = json!({ "id": model.id, "providerID": provider.id });
     let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": provider::SYSTEM })];
     for (role, text) in app.store.conversation(&session).await {
         if text.is_empty() {

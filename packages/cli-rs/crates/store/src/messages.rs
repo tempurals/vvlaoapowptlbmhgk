@@ -603,7 +603,9 @@ impl State {
         message: &(impl AsRef<str> + ?Sized),
         f: impl FnOnce(&mut SessionMessageAssistant),
     ) {
-        let Some((key, position)) = self.edited(session.as_ref(), message.as_ref()) else { return };
+        let Some((key, position)) = self.edited(session.as_ref(), message.as_ref()) else {
+            return;
+        };
         let Some(transcript) = &mut self.sessions[key].transcript else { return };
         let SessionMessageInfo::Assistant(assistant) = &mut transcript.items_mut()[position] else { return };
         f(assistant);
@@ -1029,6 +1031,8 @@ impl State {
 
     /// Applies a streaming delta: it appends to the part it names.
     pub(crate) fn apply_delta(&mut self, delta: Delta<'_>) {
+        if let Delta::Text { session, message, delta } = &delta {
+        }
         self.event_seq = None;
         match delta {
             Delta::Text { session, message, delta } => {

@@ -854,7 +854,11 @@ async fn event_stream(State(app): State<Shared>) -> impl IntoResponse {
     let rest = stream::unfold(bus, |mut receiver| async move {
         loop {
             match receiver.recv().await {
-                Ok(value) => return Some((Ok::<_, std::convert::Infallible>(Event::default().data(value.to_string())), receiver)),
+                Ok(value) => {
+                    // SSE `id:` carries the event id, as the TypeScript server sends it.
+                    let id = value.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                    return Some((Ok::<_, std::convert::Infallible>(Event::default().id(id).data(value.to_string())), receiver));
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
