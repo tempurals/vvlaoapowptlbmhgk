@@ -630,6 +630,29 @@ DELETE …/artifacts/{id} -> 204; GET -> 404
 
 Pinned by `wire::usage_flag_and_artifact_shapes_match_the_generated_types`.
 
+## Generate and voice
+
+`POST /api/experimental/generate/text` is a real completion through the configured (or named) model:
+
+```
+{"prompt":"Say hello in two words."} -> {"data":{"text":"Hello there."}}
+```
+
+`generate/decisions` asks the model for JSON and maps the answers onto the question types:
+
+```
+{"input":[{"type":"text","text":"Rust is a programming language."}],
+ "questions":[{"type":"predicate","name":"is_about_rust","instructions":"Is this text about Rust?"}]}
+-> {"data":{"answers":[{"type":"predicate","name":"is_about_rust","probability":0.99}],
+            "cost":0.0,"tokens":{"input":0.0,"output":1.0}}}
+```
+
+Image and video generation answer 400 because this port's config carries no image/video model; a video job lookup is
+404. Voice reports no engines (`{"models":[],"default":null}`) and a voice session is 400, since no voice transport
+exists.
+
+Pinned by `wire::generate_and_voice_shapes_match_the_generated_types`.
+
 ## Test rig
 
 ```sh

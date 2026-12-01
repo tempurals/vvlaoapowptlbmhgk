@@ -361,6 +361,13 @@ fn router(app: Shared) -> Router {
         )
         .route("/api/pair", axum::routing::post(server_pair))
         .route("/auth/connect/{code}", get(server_connect))
+        .route("/api/experimental/generate/text", axum::routing::post(generate_text))
+        .route("/api/experimental/generate/image", axum::routing::post(generate_image))
+        .route("/api/experimental/generate/video", axum::routing::post(generate_video))
+        .route("/api/experimental/generate/video/{id}", get(generate_video_get))
+        .route("/api/experimental/generate/decisions", axum::routing::post(generate_decisions))
+        .route("/api/experimental/voice/models", get(voice_models))
+        .route("/api/experimental/voice/session", axum::routing::post(voice_session))
         .route("/api/experimental/usage/limits", get(usage_limits))
         .route("/api/experimental/flag", get(flag_get))
         .route("/api/experimental/config", axum::routing::patch(config_update))
@@ -4978,6 +4985,158 @@ async fn artifacts_view(
     ([(axum::http::header::CONTENT_TYPE, mime)], content.as_bytes().to_vec()).into_response()
 }
 
+/// The model a generate request names, else the configured default.
+fn generate_model(app: &App, input: &Value) -> Option<(opencode_core::Provider, opencode_core::config::Model)> {
+    if let Some(model) = input.get("model").filter(|model| model.is_object()) {
+        let provider = model.get("providerID").and_then(Value::as_str)?;
+        let id = model.get("id").or_else(|| model.get("modelID")).and_then(Value::as_str)?;
+        let config = app.config();
+        let (provider, model) = config.model(provider, id)?;
+        return Some((provider.clone(), model.clone()));
+    }
+    app.config().default_model().map(|(provider, model)| (provider.clone(), model.clone()))
+}
+
+/// Runs one text generation through the configured model.
+async fn stream_text(
+    app: &App,
+    provider: &opencode_core::Provider,
+    model: &opencode_core::config::Model,
+    messages: Vec<Value>,
+) -> Result<opencode_core::provider::Streamed, String> {
+    let (_cancel, mut receiver) = tokio::sync::watch::channel(false);
+    opencode_core::provider::stream(&app.http, provider, model, &messages, None, &mut receiver, |_| {})
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// `ExperimentalGenerateTextOutput`: one completion from the configured model.
+async fn generate_text(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(prompt) = input.get("prompt").and_then(Value::as_str).filter(|prompt| !prompt.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "prompt is required" }))).into_response();
+    };
+    let Some((provider, model)) = generate_model(&app, &input) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
+    };
+    let messages = vec![
+        json!({ "role": "system", "content": "You are a text generation service. Reply with the text only." }),
+        json!({ "role": "user", "content": prompt }),
+    ];
+    match stream_text(&app, &provider, &model, messages).await {
+        Ok(streamed) => Json(json!({ "data": { "text": streamed.text } })).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+/// Image generation needs an image model, which this port's config does not carry.
+async fn generate_image() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "image generation is not supported by this port" })),
+    )
+        .into_response()
+}
+
+/// Video generation needs a video model, which this port's config does not carry.
+async fn generate_video() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "video generation is not supported by this port" })),
+    )
+        .into_response()
+}
+
+/// No video job was ever created.
+async fn generate_video_get() -> Response {
+    not_found("video job")
+}
+
+/// `ExperimentalGenerateDecisionsOutput`: answers the questions through the text model.
+async fn generate_decisions(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(questions) = input.get("questions").and_then(Value::as_array) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "questions are required" }))).into_response();
+    };
+    let Some((provider, model)) = generate_model(&app, &input) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
+    };
+    let payload = json!({ "input": input.get("input").cloned().unwrap_or(Value::Null), "questions": questions });
+    let messages = vec![
+        json!({
+            "role": "system",
+            "content": "You answer structured decision questions. Reply with JSON only: {\"answers\":[{\"name\":\"…\",\"type\":\"predicate\",\"probability\":0.0} | {\"type\":\"choice\",\"choice\":…,\"probabilities\":[],\"confidence\":0.5} | {\"type\":\"score\",\"score\":0.5,\"probabilities\":[],\"confidence\":0.5}]}",
+        }),
+        json!({ "role": "user", "content": payload.to_string() }),
+    ];
+    let streamed = match stream_text(&app, &provider, &model, messages).await {
+        Ok(streamed) => streamed,
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+    };
+    let text = streamed.text.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```");
+    let parsed: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({ "answers": [] }));
+    let answers = decision_answers(questions, &parsed);
+    Json(json!({
+        "data": {
+            "answers": answers,
+            "cost": 0.0,
+            "tokens": { "input": streamed.input as f64, "output": streamed.output as f64 },
+        },
+    }))
+    .into_response()
+}
+
+/// The answers for `questions`, from the model's JSON (an error answer when one is missing).
+fn decision_answers(questions: &[Value], parsed: &Value) -> Vec<Value> {
+    let mut answers = Vec::new();
+    for question in questions {
+        let name = question["name"].as_str().unwrap_or_default();
+        let answer = parsed["answers"]
+            .as_array()
+            .and_then(|answers| answers.iter().find(|answer| answer["name"] == json!(name)));
+        let Some(answer) = answer else {
+            answers.push(json!({ "type": "error", "name": name, "reason": "missing" }));
+            continue;
+        };
+        let value = match question["type"].as_str() {
+            Some("predicate") => json!({
+                "type": "predicate", "name": name,
+                "probability": answer["probability"].as_f64().unwrap_or(0.5),
+            }),
+            Some("choice") => json!({
+                "type": "choice", "name": name,
+                "choice": answer["choice"].clone(),
+                "probabilities": answer.get("probabilities").cloned().unwrap_or_else(|| json!([])),
+                "confidence": answer["confidence"].as_f64().unwrap_or(0.5),
+            }),
+            Some("score") => json!({
+                "type": "score", "name": name,
+                "score": answer["score"].as_f64().unwrap_or(0.5),
+                "probabilities": answer.get("probabilities").cloned().unwrap_or_else(|| json!([])),
+                "confidence": answer["confidence"].as_f64().unwrap_or(0.5),
+            }),
+            _ => json!({ "type": "error", "name": name, "reason": "unknown" }),
+        };
+        answers.push(value);
+    }
+    answers
+}
+
+/// `ExperimentalVoiceModelsOutput`: no voice engine is configured.
+async fn voice_models(State(app): State<Shared>) -> Json<Value> {
+    let _ = app;
+    Json(json!({ "data": { "models": [], "default": Value::Null } }))
+}
+
+/// Voice sessions need a voice transport, which this server does not run.
+async fn voice_session() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "voice sessions are not supported by this port" })),
+    )
+        .into_response()
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -5697,6 +5856,30 @@ mod wire {
             serde_json::from_value(json!({ "info": info, "files": { "index.html": "<h1>hi</h1>" } }))
                 .expect("the artifact content decodes");
         assert_eq!(content.files.get("index.html").map(String::as_str), Some("<h1>hi</h1>"));
+    }
+
+    /// Generate and voice documents decode as the client's generated types.
+    #[test]
+    fn generate_and_voice_shapes_match_the_generated_types() {
+        let text: opencode_api_types::ExperimentalGenerateTextOutput =
+            serde_json::from_value(json!({ "text": "Hello there." })).expect("the text decodes");
+        assert_eq!(text.text, "Hello there.");
+
+        let decisions: opencode_api_types::GenerateDecisionResult = serde_json::from_value(json!({
+            "answers": [{ "type": "predicate", "name": "is_about_rust", "probability": 0.99 }],
+            "cost": 0.0,
+            "tokens": { "input": 0.0, "output": 1.0 },
+        }))
+        .expect("the decisions decode");
+        assert_eq!(decisions.answers.len(), 1);
+
+        let video: opencode_api_types::GenerateVideoJob =
+            serde_json::from_value(json!({ "id": "vid_1", "status": "running" })).expect("the video job decodes");
+        assert!(matches!(video, opencode_api_types::GenerateVideoJob::Running(_)));
+
+        let voice: opencode_api_types::ExperimentalVoiceModelsOutput =
+            serde_json::from_value(json!({ "models": [], "default": null })).expect("the voice models decode");
+        assert!(voice.models.is_empty());
     }
 
     #[test]
