@@ -285,6 +285,43 @@ pub fn tool_failed(sequencer: &Sequencer, session: &str, message: &str, id: &str
     )
 }
 
+
+/// `shell.created`: a shell command started. `info` is the `ShellInfo` document; the client lists it under the
+/// location in `location`.
+pub fn shell_created(sequencer: &Sequencer, location: &str, info: &Value) -> Value {
+    let mut event = envelope(sequencer, "shell.created", location, json!({ "info": info }));
+    event.as_object_mut().map(|object| {
+        object.remove("durable");
+        object.insert("location".into(), json!({ "directory": location }));
+    });
+    event
+}
+
+/// `shell.exited`: the process ended, with its code and one of `exited` | `timeout` | `killed`.
+pub fn shell_exited(sequencer: &Sequencer, location: &str, shell: &str, exit: Option<f64>, status: &str) -> Value {
+    let mut event = envelope(
+        sequencer,
+        "shell.exited",
+        location,
+        json!({ "id": shell, "exit": exit, "status": status }),
+    );
+    event.as_object_mut().map(|object| {
+        object.remove("durable");
+        object.insert("location".into(), json!({ "directory": location }));
+    });
+    event
+}
+
+/// `shell.deleted`: the shell was removed.
+pub fn shell_deleted(sequencer: &Sequencer, location: &str, shell: &str) -> Value {
+    let mut event = envelope(sequencer, "shell.deleted", location, json!({ "id": shell }));
+    event.as_object_mut().map(|object| {
+        object.remove("durable");
+        object.insert("location".into(), json!({ "directory": location }));
+    });
+    event
+}
+
 /// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
 /// prompt submitted before it arrives waits.
 pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {

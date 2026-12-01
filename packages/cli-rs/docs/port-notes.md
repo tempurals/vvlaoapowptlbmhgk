@@ -103,6 +103,48 @@ GET /api/session/{id} -> "title": "Three Word Greeting Request"
 tab: Three-Word Greeting Reques…
 ```
 
+## Diff and terminal panes
+
+`GET /api/vcs/base` reports the repository's default branch at its merge base with HEAD. `/api/vcs/diff` serves
+`working` (HEAD against the worktree, plus untracked files), `branch` (the base against the worktree, untracked
+included) and `committed` (`base..HEAD`). `/api/vcs/status` is the same file list without patches, and
+`/api/session/{id}/diff` answers the viewer's "Last turn" source with the working tree, since no per-turn snapshots are
+kept yet.
+
+```
+curl ".../api/vcs/diff?mode=working"
+  modified tracked.txt +2 -1
+  added    new.txt     +2 -0
+curl ".../api/vcs/diff?mode=branch&base=<merge-base>"
+  added    feature.txt +1 -0
+  modified tracked.txt +2 -1
+  added    new.txt     +2 -0
+```
+
+The viewer itself (`/diff` in the composer):
+
+```
+  All · vs master        0/3   feature.txt   +1 -0
+  ≡ new.txt                A   untracked line
+  ≡ tracked.txt            M   one / two / TWO / three / four
+```
+
+Shells: `POST /api/shell` starts `$SHELL -c <command>` with stdout and stderr redirected to a file, emits
+`shell.created`, polls for the exit (killing at `timeout`), and emits `shell.exited`. `GET /api/shell/{id}/output`
+reads by byte cursor, `GET /api/shell/{id}` keeps working after the exit, and `DELETE` kills and emits `shell.deleted`.
+In the TUI, `session.child.first` (Down) opens the composer's Shell tab and Enter opens the output dialog:
+
+```
+  Shell output                                              Running  esc
+  for i in 1 2 3; do echo tick; sleep 1; done; echo still-running; sleep 60
+  tick
+  tick
+  tick
+  still-running
+```
+
+Pinned by `wire::shell_events_match_the_generated_types` and `wire::patches_match_the_generated_file_diff`.
+
 ## Test rig
 
 ```sh

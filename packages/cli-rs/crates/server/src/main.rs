@@ -56,6 +56,15 @@ pub(crate) struct App {
     pub(crate) http: reqwest::Client,
     /// The MCP servers that started, and the tools each one offers.
     pub(crate) mcp: tokio::sync::Mutex<McpState>,
+    /// The shells this server started, by id, for the terminal panes and the composer.
+    pub(crate) shells: std::sync::Mutex<HashMap<String, ShellRecord>>,
+}
+
+/// One started shell: its `ShellInfo` document, the file its output goes to, and the child while it runs.
+pub(crate) struct ShellRecord {
+    pub(crate) info: Value,
+    pub(crate) file: std::path::PathBuf,
+    pub(crate) child: Option<tokio::process::Child>,
 }
 
 pub(crate) type Shared = Arc<App>;
@@ -101,6 +110,7 @@ async fn main() -> std::io::Result<()> {
         allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
         http: opencode_core::provider::client(),
         mcp: tokio::sync::Mutex::new(mcp),
+        shells: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -217,7 +227,13 @@ fn router(app: Shared) -> Router {
         .route("/api/mcp/resource", get(mcp_resources))
         .route("/api/skill", get(located_list))
         .route("/api/reference", get(located_list))
-        .route("/api/shell", get(located_list))
+        .route("/api/shell", get(shell_list).post(shell_create))
+        .route("/api/shell/{id}", get(shell_get).delete(shell_remove))
+        .route("/api/shell/{id}/output", get(shell_output))
+        .route("/api/vcs/diff", get(vcs_diff))
+        .route("/api/vcs/base", get(vcs_base))
+        .route("/api/vcs/status", get(vcs_status))
+        .route("/api/session/{id}/diff", get(session_diff))
         .route("/api/vcs", get(vcs))
         .route("/api/vcs/branch", get(vcs_branch_list))
         .route("/api/fs/list", get(fs_list))
@@ -445,6 +461,139 @@ async fn git_lines(directory: &str, args: &[&str]) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+
+/// The repository's default branch: `origin/HEAD` when set, else the first of `main` and `master` that exists.
+async fn default_branch(directory: &str) -> String {
+    if let Some(branch) = git_lines(directory, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).await.first() {
+        return branch.trim_start_matches("origin/").to_string();
+    }
+    for candidate in ["main", "master"] {
+        if !git_lines(directory, &["rev-parse", "--verify", "--quiet", candidate]).await.is_empty() {
+            return candidate.to_string();
+        }
+    }
+    "HEAD".to_string()
+}
+
+/// `git diff <range>` split per file into `FileDiffInfo` documents.
+async fn diff_range(directory: &str, range: &str, context: u32) -> Vec<Value> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(["diff", "--no-color", "-M", &format!("--unified={context}"), range])
+        .output()
+        .await;
+    let Ok(output) = output else { return Vec::new() };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_patch(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Splits one `git diff` into a `FileDiffInfo` per file: path, patch, line counts, and whether it was added or deleted.
+fn parse_patch(text: &str) -> Vec<Value> {
+    let mut files = Vec::new();
+    let mut patch = String::new();
+    let mut push = |patch: &mut String| {
+        if let Some(document) = file_diff(patch) {
+            files.push(document);
+        }
+        patch.clear();
+    };
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("diff --git ") && !patch.is_empty() {
+            push(&mut patch);
+        }
+        if !patch.is_empty() || line.starts_with("diff --git ") {
+            patch.push_str(line);
+        }
+    }
+    if !patch.is_empty() {
+        push(&mut patch);
+    }
+    files
+}
+
+/// One file's part of a patch.
+fn file_diff(patch: &str) -> Option<Value> {
+    let header = patch.lines().next()?;
+    let rest = header.strip_prefix("diff --git ")?;
+    let file = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
+    let mut additions = 0i64;
+    let mut deletions = 0i64;
+    for line in patch.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            additions += 1;
+        } else if line.starts_with('-') {
+            deletions += 1;
+        }
+    }
+    let status = if patch.contains("new file mode") {
+        "added"
+    } else if patch.contains("deleted file mode") {
+        "deleted"
+    } else {
+        "modified"
+    };
+    Some(json!({
+        "file": file,
+        "patch": patch,
+        "additions": additions,
+        "deletions": deletions,
+        "status": status,
+    }))
+}
+
+/// The untracked files as added patches, or their top-level folders when `folders`.
+async fn untracked_files(directory: &str, folders: bool) -> Vec<Value> {
+    let paths = git_lines(directory, &["ls-files", "--others", "--exclude-standard"]).await;
+    if folders {
+        let mut tops: Vec<String> = Vec::new();
+        for path in paths {
+            let top = path.split('/').next().unwrap_or(&path).to_string();
+            if !tops.contains(&top) {
+                tops.push(top);
+            }
+        }
+        return tops
+            .into_iter()
+            .map(|top| {
+                json!({ "file": top, "patch": "", "additions": 0, "deletions": 0, "status": "added" })
+            })
+            .collect();
+    }
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(bytes) = tokio::fs::read(std::path::Path::new(directory).join(&path)).await else { continue };
+        if bytes.len() > 1024 * 1024 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let mut patch = format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n");
+        patch.push_str(&format!("@@ -0,0 +1,{} @@\n", text.lines().count().max(1)));
+        for line in text.lines() {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        if !text.ends_with('\n') {
+            patch.push_str("\\ No newline at end of file\n");
+        }
+        let additions = text.lines().count() as i64;
+        out.push(json!({
+            "file": path,
+            "patch": patch,
+            "additions": additions,
+            "deletions": 0,
+            "status": "added",
+        }));
+    }
+    out
 }
 
 async fn vcs(State(app): State<Shared>) -> Json<Value> {
@@ -1120,6 +1269,270 @@ async fn unimplemented(method: axum::http::Method, uri: axum::http::Uri) -> Resp
         .into_response()
 }
 
+/// `ShellListOutput`: the shells still running, for the location.
+async fn shell_list(State(app): State<Shared>) -> Json<Value> {
+    let data: Vec<Value> = app
+        .shells
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .filter(|record| record.info["status"] == json!("running"))
+        .map(|record| record.info.clone())
+        .collect();
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+/// `POST /api/shell`: starts `command` through the user's shell, with its output going to a file that
+/// `GET /api/shell/{id}/output` reads. The reply is the shell as it starts; `shell.created` tells other clients.
+async fn shell_create(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(command) = input.get("command").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "command is required" }))).into_response();
+    };
+    let cwd = input.get("cwd").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.directory.clone());
+    let timeout = input.get("timeout").and_then(Value::as_i64).filter(|ms| *ms > 0);
+    let metadata = input.get("metadata").cloned().unwrap_or_else(|| json!({}));
+
+    let id = opencode_core::session::id("sh");
+    let directory = std::env::temp_dir().join("opencode").join("shells");
+    if let Err(error) = tokio::fs::create_dir_all(&directory).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+    let file = directory.join(format!("{id}.log"));
+    let log = match std::fs::File::create(&file) {
+        Ok(log) => log,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response()
+        }
+    };
+    let errors = match log.try_clone() {
+        Ok(errors) => errors,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response()
+        }
+    };
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let child = match tokio::process::Command::new(&shell)
+        .arg("-c")
+        .arg(command)
+        .current_dir(&cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(errors))
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&file).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+        }
+    };
+    let pid = child.id().map(i64::from);
+    let info = json!({
+        "id": id,
+        "status": "running",
+        "command": command,
+        "cwd": cwd,
+        "shell": shell,
+        "file": file.to_string_lossy(),
+        "pid": pid,
+        "metadata": metadata,
+        "time": { "started": now() },
+    });
+
+    app.shells
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(id.clone(), ShellRecord { info: info.clone(), file: file.clone(), child: Some(child) });
+    let _ = app.bus.send(opencode_core::event::shell_created(&app.sequencer, &app.directory, &info));
+
+    let app2 = app.clone();
+    let started = id.clone();
+    tokio::spawn(async move {
+        wait_shell(app2, started, timeout).await;
+    });
+
+    Json(json!({ "location": { "directory": app.directory }, "data": info })).into_response()
+}
+
+/// Polls a shell until it exits, killing it when its timeout passes. The record stays for `shell_output` to read.
+async fn wait_shell(app: Shared, id: String, timeout: Option<i64>) {
+    let deadline = timeout.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms as u64));
+    let mut timed_out = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut shells = app.shells.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(record) = shells.get_mut(&id) else { return };
+        let Some(child) = record.child.as_mut() else { return };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let code = status.code().map(f64::from);
+                let status = if timed_out {
+                    "timeout"
+                } else if code.is_some() {
+                    "exited"
+                } else {
+                    "killed"
+                };
+                record.info["status"] = json!(status);
+                record.info["exit"] = code.map_or(Value::Null, |code| json!(code));
+                record.info["time"]["completed"] = json!(now());
+                record.child = None;
+                let event =
+                    opencode_core::event::shell_exited(&app.sequencer, &app.directory, &id, code, status);
+                drop(shells);
+                let _ = app.bus.send(event);
+                return;
+            }
+            Ok(None) => {
+                if let Some(deadline) = deadline
+                    && !timed_out
+                    && tokio::time::Instant::now() >= deadline
+                {
+                    timed_out = true;
+                    let _ = child.start_kill();
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// `GET /api/shell/{id}`: the shell's current record, including after it exited.
+async fn shell_get(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    let info = app
+        .shells
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&id)
+        .map(|record| record.info.clone());
+    match info {
+        Some(info) => Json(json!({ "location": { "directory": app.directory }, "data": info })).into_response(),
+        None => not_found("shell"),
+    }
+}
+
+/// `GET /api/shell/{id}/output`: the bytes after `cursor`, up to `limit` (64 KiB by default).
+async fn shell_output(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let file = app
+        .shells
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&id)
+        .map(|record| record.file.clone());
+    let Some(file) = file else { return not_found("shell") };
+    let bytes = tokio::fs::read(&file).await.unwrap_or_default();
+    let size = bytes.len() as i64;
+    let cursor = query.get("cursor").and_then(|value| value.parse::<i64>().ok()).unwrap_or(0).max(0);
+    let start = (cursor as usize).min(bytes.len());
+    let limit = query
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(64 * 1024)
+        .clamp(1, 4 * 1024 * 1024);
+    let end = (start + limit).min(bytes.len());
+    let output = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+    Json(json!({
+        "location": { "directory": app.directory },
+        "data": { "output": output, "cursor": end as i64, "size": size, "truncated": end < bytes.len() },
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/shell/{id}`: stops the process if it runs, forgets it, and drops its output file.
+async fn shell_remove(State(app): State<Shared>, Path(id): Path<String>) -> StatusCode {
+    let record = app.shells.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&id);
+    let Some(mut record) = record else { return StatusCode::NOT_FOUND };
+    if let Some(child) = record.child.as_mut() {
+        let _ = child.start_kill();
+    }
+    let _ = tokio::fs::remove_file(&record.file).await;
+    let _ = app.bus.send(opencode_core::event::shell_deleted(&app.sequencer, &app.directory, &id));
+    StatusCode::NO_CONTENT
+}
+
+/// `GET /api/vcs/base`: the reference the branch and committed views compare against: the repository's default
+/// branch, at its merge base with HEAD.
+async fn vcs_base(State(app): State<Shared>) -> Json<Value> {
+    let default = default_branch(&app.directory).await;
+    let mut reference = git_lines(&app.directory, &["merge-base", &default, "HEAD"]).await.into_iter().next();
+    if reference.is_none() {
+        reference = git_lines(&app.directory, &["rev-parse", "HEAD"]).await.into_iter().next();
+    }
+    let data = reference.map(|reference| {
+        json!({ "name": default, "ref": reference, "source": "default" })
+    });
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+/// `GET /api/vcs/status`: the changed files of the working tree, with line counts and no patches.
+async fn vcs_status(State(app): State<Shared>) -> Json<Value> {
+    let mut files = diff_range(&app.directory, "HEAD", 0).await;
+    files.extend(untracked_files(&app.directory, false).await);
+    let data: Vec<Value> = files
+        .into_iter()
+        .map(|file| {
+            json!({
+                "file": file["file"],
+                "additions": file["additions"],
+                "deletions": file["deletions"],
+                "status": file["status"],
+            })
+        })
+        .collect();
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+/// `GET /api/session/{id}/diff`: the diff view's "last turn" source. The server keeps no per-turn snapshots yet, so
+/// this is the working tree's diff, the same files `GET /api/vcs/diff?mode=working` reports.
+async fn session_diff(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    let mut files = diff_range(&app.directory, "HEAD", 3).await;
+    files.extend(untracked_files(&app.directory, false).await);
+    Json(json!({ "data": files })).into_response()
+}
+
+/// `GET /api/vcs/diff`: the changed files of one mode, each with its unified patch.
+async fn vcs_diff(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let mode = query.get("mode").map(String::as_str).unwrap_or("working");
+    let context = query.get("context").and_then(|value| value.parse::<u32>().ok()).unwrap_or(3);
+    let base = query.get("base").cloned();
+    let untracked = query.get("untracked").map(String::as_str).unwrap_or("files");
+
+    let data = match mode {
+        "branch" => {
+            // The viewer labels this mode "Branch + local changes": the base against the working tree.
+            let base = match base {
+                Some(base) => base,
+                None => default_branch(&app.directory).await,
+            };
+            let mut files = diff_range(&app.directory, &base, context).await;
+            if untracked != "none" {
+                files.extend(untracked_files(&app.directory, untracked == "folders").await);
+            }
+            files
+        }
+        "committed" => {
+            let range = base.map(|base| format!("{base}..HEAD")).unwrap_or_else(|| "HEAD~1..HEAD".to_string());
+            diff_range(&app.directory, &range, context).await
+        }
+        _ => {
+            let mut files = diff_range(&app.directory, "HEAD", context).await;
+            if untracked != "none" {
+                files.extend(untracked_files(&app.directory, untracked == "folders").await);
+            }
+            files
+        }
+    };
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -1249,6 +1662,50 @@ mod wire {
                 .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
             assert_eq!(decoded.tag(), kind);
         }
+    }
+
+    /// Shell events carry the `ShellInfo` document and the location the client lists it under; the exit and delete
+    /// events name the shell alone.
+    #[test]
+    fn shell_events_match_the_generated_types() {
+        use opencode_core::event::*;
+
+        let sequencer = Sequencer::default();
+        let info = json!({
+            "id": "sh_1",
+            "status": "running",
+            "command": "echo hi",
+            "cwd": "/tmp",
+            "shell": "/bin/sh",
+            "file": "/tmp/opencode/shells/sh_1.log",
+            "pid": 42,
+            "metadata": {},
+            "time": { "started": 1.0 },
+        });
+        let decoded: opencode_api_types::ShellInfo = serde_json::from_value(info.clone()).expect("the shell decodes");
+        assert_eq!(decoded.id.as_str(), "sh_1");
+        let events = [
+            (shell_created(&sequencer, "/tmp", &info), "shell.created"),
+            (shell_exited(&sequencer, "/tmp", "sh_1", Some(0.0), "exited"), "shell.exited"),
+            (shell_deleted(&sequencer, "/tmp", "sh_1"), "shell.deleted"),
+        ];
+        for (value, kind) in events {
+            let decoded: opencode_api_types::V2Event = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
+            assert_eq!(decoded.tag(), kind);
+        }
+    }
+
+    /// Every file a patch describes decodes as the diff viewer's own type, counts included.
+    #[test]
+    fn patches_match_the_generated_file_diff() {
+        let patch = "diff --git a/tracked.txt b/tracked.txt\nindex 1..2 100644\n--- a/tracked.txt\n+++ b/tracked.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n";
+        let files = crate::parse_patch(patch);
+        assert_eq!(files.len(), 1);
+        let decoded: opencode_api_types::FileDiffInfo = serde_json::from_value(files[0].clone()).expect("decodes");
+        assert_eq!(decoded.file, "tracked.txt");
+        assert_eq!((decoded.additions, decoded.deletions), (1, 1));
+        assert_eq!(decoded.status, opencode_api_types::FileDiffInfoStatus::Modified);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**57 / 195 endpoints implemented.**
+**65 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
@@ -92,7 +92,7 @@ appended to an edit.
 - [ ] `GET /api/experimental/flag`
 - [ ] `PATCH /api/experimental/config`
 
-## session (23/39)
+## session (24/39)
 
 - [x] `GET /api/session`
 - [x] `POST /api/session`
@@ -113,7 +113,7 @@ appended to an edit.
 - [x] `DELETE /api/session/:sessionID/revert`
 - [x] `POST /api/session/:sessionID/revert/commit`
 - [ ] `GET /api/session/:sessionID/context`
-- [ ] `GET /api/session/:sessionID/diff`
+- [x] `GET /api/session/:sessionID/diff`
 - [x] `GET /api/session/:sessionID/inbox`
 - [ ] `DELETE /api/session/:sessionID/inbox/:inboxID`
 - [ ] `PATCH /api/session/:sessionID/inbox/:inboxID`
@@ -157,14 +157,14 @@ appended to an edit.
 - [ ] `DELETE /api/pty/:ptyID`
 - [ ] `POST /api/pty/:ptyID/connect-token`
 
-## vcs (2/6)
+## vcs (5/6)
 
 - [ ] `POST /api/vcs/init`
 - [x] `GET /api/vcs`
-- [ ] `GET /api/vcs/base`
-- [ ] `GET /api/vcs/status`
+- [x] `GET /api/vcs/base`
+- [x] `GET /api/vcs/status`
 - [x] `GET /api/vcs/branch`
-- [ ] `GET /api/vcs/diff`
+- [x] `GET /api/vcs/diff`
 
 ## credential (0/5)
 
@@ -174,13 +174,13 @@ appended to an edit.
 - [ ] `POST /api/credential/:credentialID/activate`
 - [ ] `DELETE /api/credential/:credentialID`
 
-## shell (1/5)
+## shell (5/5)
 
 - [x] `GET /api/shell`
-- [ ] `POST /api/shell`
-- [ ] `GET /api/shell/:id`
-- [ ] `GET /api/shell/:id/output`
-- [ ] `DELETE /api/shell/:id`
+- [x] `POST /api/shell`
+- [x] `GET /api/shell/:id`
+- [x] `GET /api/shell/:id/output`
+- [x] `DELETE /api/shell/:id`
 
 ## permission (4/4)
 
