@@ -123,6 +123,8 @@ pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {
         "projectID": session["projectID"],
         "location": session["location"],
         "slug": session["id"],
+        // `SessionCreatedData.version` is the session's schema version, a string, not the event's.
+        "version": "1",
     });
     if let Some(parent) = session.get("parentID") {
         data["parentID"] = parent.clone();
@@ -149,5 +151,18 @@ pub fn session_deleted(sequencer: &Sequencer, session: &str) -> Value {
         "type": "session.deleted",
         "durable": { "aggregateID": session, "seq": sequencer.next(session), "version": 1 },
         "data": { "sessionID": session },
+    })
+}
+
+/// `session.status`: whether a turn is running. The client's spinner and its "waiting" state come from this, not from
+/// `session.idle` alone.
+pub fn session_status(sequencer: &Sequencer, session: &str, status: &str) -> Value {
+    json!({
+        "id": id("evt"),
+        "created": sequencer.tick(),
+        "version": 1,
+        "type": "session.status",
+        "durable": { "aggregateID": session, "seq": sequencer.next(session), "version": 1 },
+        "data": { "sessionID": session, "status": { "type": status } },
     })
 }

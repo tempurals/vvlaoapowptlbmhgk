@@ -223,6 +223,9 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/message", get(message_list))
         .route("/api/session/{id}/prompt", axum::routing::post(prompt))
         .route("/api/session/{id}/interrupt", axum::routing::post(interrupt))
+        .route("/api/session/{id}/environment", axum::routing::put(environment))
+        .route("/api/session/{id}/model", axum::routing::post(switch_model))
+        .route("/api/session/{id}/agent", axum::routing::post(switch_agent))
         .route("/api/session/{id}/fork", axum::routing::post(session_fork))
         .route("/api/session/{id}/revert/stage", axum::routing::post(revert_stage))
         .route("/api/session/{id}/revert", axum::routing::delete(revert_clear))
@@ -480,7 +483,7 @@ async fn session_create(State(app): State<Shared>, body: Option<Json<Value>>) ->
     match app.store.create(session).await {
         Ok(value) => {
             let _ = app.bus.send(opencode_core::event::session_created(&app.sequencer, &value));
-            Json(value).into_response()
+            Json(json!({ "data": value })).into_response()
         }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
@@ -488,7 +491,7 @@ async fn session_create(State(app): State<Shared>, body: Option<Json<Value>>) ->
 
 async fn session_get(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     match app.store.get(&id).await {
-        Some(value) => Json(value).into_response(),
+        Some(value) => Json(json!({ "data": value })).into_response(),
         None => not_found("session"),
     }
 }
@@ -570,14 +573,14 @@ async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<
     app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), cancel);
     tokio::spawn(turn::run(app.clone(), id.clone(), provider, model, receiver));
 
-    Json(json!({
+    Json(json!({ "data": {
         "id": user_id,
         "sessionID": id,
         "time": { "created": created },
         "type": "user",
         "payload": { "text": text },
         "delivery": "steer",
-    }))
+    }}))
     .into_response()
 }
 
@@ -610,7 +613,7 @@ async fn session_fork(State(app): State<Shared>, Path(id): Path<String>, body: O
     match app.store.fork(&id, before).await {
         Ok(Some(value)) => {
             let _ = app.bus.send(opencode_core::event::session_created(&app.sequencer, &value));
-            Json(value).into_response()
+            Json(json!({ "data": value })).into_response()
         }
         Ok(None) => not_found("session"),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
@@ -624,7 +627,7 @@ async fn revert_stage(State(app): State<Shared>, Path(id): Path<String>, body: O
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "messageID is required" }))).into_response();
     };
     match app.store.stage_revert(&id, Some(message)).await {
-        Ok(Some(value)) => Json(json!({ "messageID": message, "session": value })).into_response(),
+        Ok(Some(_)) => Json(json!({ "data": { "messageID": message } })).into_response(),
         Ok(None) => not_found("session"),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
@@ -646,6 +649,45 @@ async fn revert_commit(State(app): State<Shared>, Path(id): Path<String>) -> Res
         Ok(None) => not_found("revert"),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
+}
+
+/// `POST /api/session/{id}/model`: the composer pins the model it will send with. The reply is empty; the session row
+/// carries the choice from here on.
+async fn switch_model(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let model = input.get("model").filter(|model| !model.is_null()).cloned();
+    let edit = move |session: &mut Session| {
+        if let Some(model) = model {
+            session.model = Some(model);
+        }
+    };
+    match app.store.update(&id, edit).await {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found("session"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `POST /api/session/{id}/agent`: same, for the agent the next turn runs as.
+async fn switch_agent(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let agent = input.get("agent").and_then(Value::as_str).map(str::to_string);
+    let edit = move |session: &mut Session| {
+        if let Some(agent) = agent {
+            session.agent = Some(agent);
+        }
+    };
+    match app.store.update(&id, edit).await {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found("session"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `PUT /api/session/{id}/environment`: the client uploads the environment a prompt runs in before sending it. The
+/// port runs tools with the server's own environment, so the upload is accepted and dropped.
+async fn environment() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 /// `POST /api/session/{id}/interrupt`.

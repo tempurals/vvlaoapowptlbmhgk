@@ -1,55 +1,55 @@
 # Port notes — TUI integration
 
-The Rust client (`opencode-native`) boots against `opencode-server` and renders its UI. Two gaps remain before a
-prompt sent from the composer reaches the server.
+`opencode-native` (the upstream Rust TUI) runs against `opencode-server` and a prompt typed into its composer reaches
+the server, runs a turn, and is stored:
 
-## Working
+```sh
+POST /api/session/{id}/prompt -> 200
+GET  /api/session/{id}/message?limit=20&order=desc -> 200   # user message + assistant answer
+```
 
-- discovery: `service.json` + `/api/info` version/pid handshake
-- boot surface: `location`, `fs/list`, `config`, `agent`, `provider`, `model`, `session`, `mcp`, `skill`,
-  `reference`, `shell`, `command`, `form`, `job`, `terminal`, `rpc`, `experimental/migration/v1`
-- the composer renders with the configured model (`/api/model` lists the configured default first)
-- `server.connected` reaches the client and no request 404s during boot or a session
+The assistant's text is rendered at least sometimes — one run showed `Hi there, friend!` in the transcript — but the
+render is not reliable yet (see below).
+
+## What it took (all fixed, all pinned)
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `missing field 'canonical'` | `/api/project` lacked it; `ProjectTime` is **i64** ms | full `Project` shape |
+| `UnexpectedStatus: 404` ×4 | `GET /api/session/active` missing | `{data:{}}` |
+| 404s: form, job, terminal, rpc | boot surface gaps | `{data:[]}` / `{output:null}` |
+| `GET /api/mcp/resource` 404 | missing | empty catalog |
+| stream dropped: `missing field 'version'` | `SessionCreatedData.version` is a **schema version string**, not the event's | `data.version: "1"` |
+| refresh: `missing field 'data'` | `session.create/get/fork/prompt` and `revert.stage` reply in **`data` mode** | wrapped in `{"data": …}` |
+| prompt never sent | `PUT /api/session/{id}/environment` 404 aborted the submit | 204 |
+| prompt never sent (next) | `POST /api/session/{id}/model` 404 aborted it again | updates the session, 204 |
+
+`crates/api/tests/all/event_decode.rs` decodes every frame a turn publishes through the client's generated types
+(`server.connected`, `session.created`, `session.text.delta`, `session.idle`, `session.status`) and pins the
+`session.created` schema-version failure.
 
 ## Open
 
-### 1. The event stream drops after ~10 s
+**The assistant's message renders intermittently.** The turn always completes and the transcript read returns both
+messages, but the pane sometimes shows only the user's line. `session.status` (busy/idle) was added to help and then
+removed again: it did not change the outcome, and with the current client it is not required to submit.
 
-```
-event stream disconnected: attempt 1: MalformedResponse: missing field `version`
-```
-
-The client decodes each SSE payload as `V2Event` (`crates/api/src/sse.rs::decode` → `V2Event::from_raw`, tagged by
-`type`). Our payload is the documented envelope:
-
-```json
-{"id":"evt_…","created":1796128224087.7,"version":1,
- "durable":{"aggregateID":"server","seq":0,"version":1},
- "type":"server.connected","data":{"stream":"main"}}
-```
-
-Adding the top-level `version` and a `durable` block did not change the error, so the failing decode is not the
-`server.connected` struct as this port understands it. Next step: decode the exact payload with `V2Event` in a unit
-test inside `crates/api` and read which variant demands `version`. That test does not exist yet; it is the fastest
-path to the answer.
-
-### 2. A submitted prompt never calls `/api/session/{id}/prompt`
-
-Typing into the composer works and Enter clears it, but no `POST /api/session` and no `POST …/prompt` follow.
-`crates/tui/src/prompt/submit.rs` builds `SessionPromptInput` and hands it to the store, which "admits the prompt at
-once and rolls it back if the server rejects it" and waits for the session to exist in its state. Since the store's
-session state is fed by `session.created` events, an event stream that drops on decode (#1) plausibly starves it.
-
-Fix #1 first, then re-test the submit before looking for a second gate.
+Next steps, in order:
+1. Capture the client's transcript state (it logs nothing per-message today) — add temporary logging around the store's
+   head read and diff what it holds against `GET /message`.
+2. Check whether the render depends on the `session.text.delta` → message reconciliation: our deltas name a message the
+   client may not have in its transcript yet, because no V2 event introduces a message (`session.message.content.updated`
+   is a session event, not a `V2Event` member — pinned by a test).
+3. If the client needs the message introduced before deltas, the server must publish whatever event the TypeScript
+   server publishes at message creation; that event is the missing piece.
 
 ## Test rig
 
-`/data/work/upstream` is the grafted tree; `/data/drive_tui.py` drives the TUI through a pty, and `tmux` works for
-keystroke tests:
-
 ```sh
-tmux new-session -d -s oc -x 120 -y 40 "cd /data/proj && exec …/opencode-native"
-sleep 9; tmux send-keys -t oc -l "Say hi in three words."; tmux send-keys -t oc Enter; tmux capture-pane -pt oc
+tmux new-session -d -s oc -x 100 -y 30 "cd /data/proj && exec …/opencode-native"
+sleep 9; tmux send-keys -t oc -l "Say hi in three words."; sleep 1; tmux send-keys -t oc Enter
+sleep 22; tmux capture-pane -pt oc
 ```
 
-The client logs to `$XDG_DATA_HOME/opencode/log/opencode.log`; that log is where both findings above came from.
+`/data/drive_tui.py` is a pty driver for the same thing. The client logs to
+`$XDG_DATA_HOME/opencode/log/opencode.log`; that log produced every row in the table above.

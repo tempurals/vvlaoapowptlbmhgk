@@ -2,6 +2,7 @@
 //! `cargo test -p opencode-api --test all <module>::`.
 
 mod api;
+mod event_decode;
 mod live;
 mod oracle;
 mod review;
