@@ -2,14 +2,14 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**96 / 195 endpoints implemented.**
+**103 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
 `session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
 appended to an edit.
 
-## experimental (12/80)
+## experimental (19/80)
 
 - [ ] `GET /api/experimental/session/stats`
 - [ ] `POST /api/experimental/session/import`
@@ -47,13 +47,13 @@ appended to an edit.
 - [ ] `GET /api/experimental/persistent-pty/:ptyID/snapshot`
 - [x] `DELETE /api/experimental/persistent-pty/:ptyID`
 - [ ] `POST /api/experimental/persistent-pty/:ptyID/connect-token`
-- [ ] `GET /api/experimental/media/:hash`
-- [ ] `GET /api/experimental/blob`
-- [ ] `POST /api/experimental/blob`
-- [ ] `GET /api/experimental/blob/:blobID`
-- [ ] `GET /api/experimental/blob/:blobID/content`
-- [ ] `PATCH /api/experimental/blob/:blobID`
-- [ ] `DELETE /api/experimental/blob/:blobID`
+- [x] `GET /api/experimental/media/:hash`
+- [x] `GET /api/experimental/blob`
+- [x] `POST /api/experimental/blob`
+- [x] `GET /api/experimental/blob/:blobID`
+- [x] `GET /api/experimental/blob/:blobID/content`
+- [x] `PATCH /api/experimental/blob/:blobID`
+- [x] `DELETE /api/experimental/blob/:blobID`
 - [ ] `GET /api/experimental/browser/tunnel`
 - [ ] `POST /api/experimental/automation`
 - [ ] `GET /api/experimental/automation`

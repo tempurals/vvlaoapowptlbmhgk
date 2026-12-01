@@ -13,6 +13,7 @@ use axum::Json;
 mod pty;
 
 use notify::Watcher;
+use sha1::Digest;
 use tokio::io::AsyncReadExt;
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -76,6 +77,8 @@ pub(crate) struct App {
     pub(crate) ptys: std::sync::Mutex<HashMap<String, PtyRecord>>,
     /// The paths a client asked to watch, keyed by resolved path. Dropping the watcher unregisters it.
     pub(crate) watches: std::sync::Mutex<HashMap<String, notify::RecommendedWatcher>>,
+    /// Where blob contents and their metadata live, sharded by hash.
+    pub(crate) blob_dir: std::path::PathBuf,
 }
 
 /// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
@@ -151,6 +154,7 @@ async fn main() -> std::io::Result<()> {
         pairings: std::sync::Mutex::new(HashMap::new()),
         ptys: std::sync::Mutex::new(HashMap::new()),
         watches: std::sync::Mutex::new(HashMap::new()),
+        blob_dir: paths.data.join("blobs"),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -283,6 +287,13 @@ fn router(app: Shared) -> Router {
         .route("/api/mcp/resource", get(mcp_resources))
         .route("/api/skill", get(skill_list))
         .route("/api/experimental/skill/{skill}/file/{*path}", get(skill_file))
+        .route("/api/experimental/blob", get(blob_list).post(blob_create))
+        .route(
+            "/api/experimental/blob/{blob}",
+            get(blob_get).patch(blob_update).delete(blob_remove),
+        )
+        .route("/api/experimental/blob/{blob}/content", get(blob_content))
+        .route("/api/experimental/media/{hash}", get(media_get))
         .route("/api/experimental/fs/write", axum::routing::post(fs_write))
         .route(
             "/api/experimental/fs/watch",
@@ -2648,6 +2659,240 @@ async fn fs_unwatch(State(app): State<Shared>, Query(query): Query<HashMap<Strin
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The `BlobInfo` for one metadata document.
+fn blob_info(meta: &Value) -> Value {
+    let mime = meta["mime"].as_str().unwrap_or("application/octet-stream");
+    let kind = if mime.starts_with("image/") {
+        "image"
+    } else if mime.starts_with("video/") {
+        "video"
+    } else if mime.starts_with("audio/") {
+        "audio"
+    } else {
+        "file"
+    };
+    let mut value = json!({
+        "type": kind,
+        "id": meta["id"],
+        "mime": mime,
+        "bytes": meta["bytes"],
+        "time": { "created": meta["created"], "updated": meta["updated"] },
+    });
+    for key in ["name", "metadata", "sessionID"] {
+        if !meta[key].is_null() {
+            value[key] = meta[key].clone();
+        }
+    }
+    value
+}
+
+/// A blob id is the SHA-1 of its content, so it is safe as a file name.
+fn blob_id(bytes: &[u8]) -> String {
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(bytes);
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn is_blob_id(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The MIME type of an upload: from its name, else from its first bytes.
+fn mime_of(name: Option<&str>, bytes: &[u8]) -> String {
+    let extension = name.and_then(|name| name.rsplit_once('.')).map(|(_, extension)| extension.to_ascii_lowercase());
+    let from_name = match extension.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        Some("svg") => Some("image/svg+xml"),
+        Some("mp4") => Some("video/mp4"),
+        Some("webm") => Some("video/webm"),
+        Some("mp3") => Some("audio/mpeg"),
+        Some("wav") => Some("audio/wav"),
+        Some("ogg") => Some("audio/ogg"),
+        Some("pdf") => Some("application/pdf"),
+        Some("md") => Some("text/markdown"),
+        Some("txt") => Some("text/plain"),
+        Some("json") => Some("application/json"),
+        _ => None,
+    };
+    if let Some(mime) = from_name {
+        return mime.to_string();
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "image/jpeg".to_string();
+    }
+    if bytes.starts_with(b"GIF8") {
+        return "image/gif".to_string();
+    }
+    if bytes.starts_with(b"%PDF") {
+        return "application/pdf".to_string();
+    }
+    "application/octet-stream".to_string()
+}
+
+/// `POST /api/experimental/blob`: stores the body by its hash and returns the `BlobInfo`.
+async fn blob_create(
+    State(app): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "the blob is empty" }))).into_response();
+    }
+    if let Err(error) = tokio::fs::create_dir_all(&app.blob_dir).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+    let id = blob_id(&body);
+    let content = app.blob_dir.join(&id);
+    if !content.exists() {
+        if let Err(error) = tokio::fs::write(&content, &body).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+        }
+    }
+    let meta_path = app.blob_dir.join(format!("{id}.json"));
+    let existing = tokio::fs::read(&meta_path)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let created = existing
+        .as_ref()
+        .and_then(|meta| meta["created"].as_f64())
+        .unwrap_or_else(now);
+    let name = query.get("name").cloned().or_else(|| existing.as_ref().and_then(|meta| meta["name"].as_str().map(str::to_string)));
+    let mime = existing
+        .as_ref()
+        .and_then(|meta| meta["mime"].as_str().map(str::to_string))
+        .unwrap_or_else(|| mime_of(name.as_deref(), &body));
+    let meta = json!({
+        "id": id,
+        "sessionID": query.get("sessionID"),
+        "name": name,
+        "mime": mime,
+        "bytes": body.len() as f64,
+        "created": created,
+        "updated": now(),
+        "metadata": existing.as_ref().and_then(|meta| meta.get("metadata").cloned()).unwrap_or(Value::Null),
+    });
+    if let Err(error) = tokio::fs::write(&meta_path, meta.to_string()).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+    Json(json!({ "data": blob_info(&meta) })).into_response()
+}
+
+/// `GET /api/experimental/blob`: the stored blobs, newest first, keyset-paged by id.
+async fn blob_list(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let mut metas = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(&app.blob_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(bytes) = tokio::fs::read(&path).await {
+                if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
+                    metas.push(meta);
+                }
+            }
+        }
+    }
+    metas.sort_by(|left, right| {
+        right["created"].as_f64().partial_cmp(&left["created"].as_f64()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let start = query
+        .get("cursor")
+        .and_then(|cursor| metas.iter().position(|meta| meta["id"] == json!(cursor)))
+        .map_or(0, |position| position + 1);
+    let limit = query.get("limit").and_then(|limit| limit.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
+    let end = (start + limit).min(metas.len());
+    let data: Vec<Value> = metas[start..end].iter().map(blob_info).collect();
+    let mut cursor = json!({});
+    if start > 0 {
+        if let Some(first) = metas.get(start) {
+            cursor["previous"] = first["id"].clone();
+        }
+    }
+    if end < metas.len() {
+        if let Some(last) = metas.get(end - 1) {
+            cursor["next"] = last["id"].clone();
+        }
+    }
+    Json(json!({ "data": data, "cursor": cursor }))
+}
+
+/// Reads one blob's metadata.
+async fn read_blob_meta(app: &App, id: &str) -> Option<Value> {
+    if !is_blob_id(id) {
+        return None;
+    }
+    let bytes = tokio::fs::read(app.blob_dir.join(format!("{id}.json"))).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// `GET /api/experimental/blob/{id}`.
+async fn blob_get(State(app): State<Shared>, Path(blob): Path<String>) -> Response {
+    match read_blob_meta(&app, &blob).await {
+        Some(meta) => Json(json!({ "data": blob_info(&meta) })).into_response(),
+        None => not_found("blob"),
+    }
+}
+
+/// `GET /api/experimental/blob/{id}/content`: the raw bytes.
+async fn blob_content(State(app): State<Shared>, Path(blob): Path<String>) -> Response {
+    serve_blob(&app, &blob).await
+}
+
+/// `GET /api/experimental/media/{hash}`: the same bytes, addressed by hash.
+async fn media_get(State(app): State<Shared>, Path(hash): Path<String>) -> Response {
+    serve_blob(&app, &hash).await
+}
+
+async fn serve_blob(app: &App, id: &str) -> Response {
+    let Some(meta) = read_blob_meta(app, id).await else { return not_found("blob") };
+    match tokio::fs::read(app.blob_dir.join(id)).await {
+        Ok(bytes) => {
+            let mime = meta["mime"].as_str().unwrap_or("application/octet-stream");
+            ([(axum::http::header::CONTENT_TYPE, mime.to_string())], bytes).into_response()
+        }
+        Err(_) => not_found("blob content"),
+    }
+}
+
+/// `PATCH /api/experimental/blob/{id}`: renames a blob or replaces its metadata.
+async fn blob_update(State(app): State<Shared>, Path(blob): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(mut meta) = read_blob_meta(&app, &blob).await else { return not_found("blob") };
+    if let Some(name) = input.get("name").and_then(Value::as_str) {
+        meta["name"] = json!(name);
+    }
+    if let Some(metadata) = input.get("metadata") {
+        meta["metadata"] = metadata.clone();
+    }
+    meta["updated"] = json!(now());
+    if let Err(error) = tokio::fs::write(app.blob_dir.join(format!("{blob}.json")), meta.to_string()).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+    Json(json!({ "data": blob_info(&meta) })).into_response()
+}
+
+/// `DELETE /api/experimental/blob/{id}`: drops the content and its metadata.
+async fn blob_remove(State(app): State<Shared>, Path(blob): Path<String>) -> StatusCode {
+    if !is_blob_id(&blob) {
+        return StatusCode::NOT_FOUND;
+    }
+    let meta = app.blob_dir.join(format!("{blob}.json"));
+    if !meta.exists() {
+        return StatusCode::NOT_FOUND;
+    }
+    let _ = tokio::fs::remove_file(app.blob_dir.join(&blob)).await;
+    let _ = tokio::fs::remove_file(meta).await;
+    StatusCode::NO_CONTENT
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -3009,6 +3254,41 @@ mod wire {
         let mut query = std::collections::HashMap::new();
         query.insert("location[directory]".to_string(), "/x".to_string());
         assert_eq!(crate::query_directory(&query).as_deref(), Some("/x"));
+    }
+
+    /// Blob documents and lists decode as the client's generated types, and the content address is stable.
+    #[test]
+    fn blob_shapes_match_the_generated_types() {
+        let image: opencode_api_types::BlobInfo = serde_json::from_value(json!({
+            "type": "image", "id": "a3ad97", "mime": "image/png", "bytes": 17.0, "name": "pic.png",
+            "time": { "created": 1.0, "updated": 2.0 },
+        }))
+        .expect("an image blob decodes");
+        assert!(matches!(image, opencode_api_types::BlobInfo::Image(_)));
+
+        let file: opencode_api_types::BlobInfo = serde_json::from_value(json!({
+            "type": "file", "id": "7365d3", "mime": "text/markdown", "bytes": 10.0,
+            "time": { "created": 1.0, "updated": 2.0 },
+        }))
+        .expect("a file blob decodes");
+        assert!(matches!(file, opencode_api_types::BlobInfo::File(_)));
+
+        let list: opencode_api_types::BlobListResponse = serde_json::from_value(json!({
+            "data": [{ "type": "file", "id": "b", "mime": "text/plain", "bytes": 1.0,
+                       "time": { "created": 1.0, "updated": 1.0 } }],
+            "cursor": { "next": "b" },
+        }))
+        .expect("the blob list decodes");
+        assert_eq!(list.data.len(), 1);
+
+        assert_eq!(crate::blob_id(b"hello").len(), 40);
+        assert_eq!(crate::blob_id(b"hello"), crate::blob_id(b"hello"));
+        assert_ne!(crate::blob_id(b"hello"), crate::blob_id(b"world"));
+        assert_eq!(crate::mime_of(Some("a.png"), b""), "image/png");
+        assert_eq!(crate::mime_of(None, &[0x89, b'P', b'N', b'G']), "image/png");
+        assert_eq!(crate::mime_of(Some("a.bin"), b"plain"), "application/octet-stream");
+        assert!(crate::is_blob_id(&crate::blob_id(b"x")));
+        assert!(!crate::is_blob_id("../../etc/passwd"));
     }
 
     #[test]

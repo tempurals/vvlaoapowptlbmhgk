@@ -322,6 +322,28 @@ unwatch            -> 204
 write after-unwatch.txt -> events before=2 after=2
 ```
 
+## Blobs and media
+
+Blobs are content-addressed on disk: `<data>/blobs/<sha1>` holds the bytes and `<sha1>.json` the metadata. `POST`
+takes the raw body (the blob id is the content hash), `GET .../content` and `GET .../media/{hash}` return the bytes
+with the stored MIME type, `PATCH` renames or sets metadata, `DELETE` drops both files, and `GET` lists newest first
+with a keyset cursor.
+
+```
+POST .../blob?name=pic.png --data-binary @/tmp/pic.png
+  -> {"data":{"type":"image","id":"a3ad9759…","mime":"image/png","bytes":17.0,"name":"pic.png",
+              "time":{"created":…,"updated":…}}}
+GET  .../blob/a3ad9759…/content   -> same bytes, content-type image/png
+GET  .../media/a3ad9759…          -> same bytes
+GET  .../blob?limit=1             -> one page + {"cursor":{"next":"5cb138…"}}
+GET  .../blob?limit=1&cursor=…    -> next page + {"cursor":{"previous":…,"next":…}}
+PATCH .../blob/{id} {"name":"renamed.md","metadata":{"tag":"demo"}}
+DELETE .../blob/{id}              -> 204; GET -> 404
+```
+
+MIME comes from the name's extension, else from the first bytes (PNG/JPEG/GIF/PDF signatures). Blob ids are validated
+as 40 hex characters before touching the disk, so an id cannot traverse out of the store.
+
 ## Test rig
 
 ```sh
