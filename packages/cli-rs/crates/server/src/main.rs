@@ -90,6 +90,8 @@ pub(crate) struct App {
     pub(crate) permission_requests: std::sync::Mutex<HashMap<String, Value>>,
     /// Session instruction entries, by session and key.
     pub(crate) instructions: std::sync::Mutex<HashMap<String, HashMap<String, Value>>>,
+    /// Prompts queued behind a running turn, by session, oldest first.
+    pub(crate) inbox: std::sync::Mutex<HashMap<String, Vec<Value>>>,
 }
 
 /// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
@@ -171,6 +173,7 @@ async fn main() -> std::io::Result<()> {
         forms: std::sync::Mutex::new(HashMap::new()),
         permission_requests: std::sync::Mutex::new(HashMap::new()),
         instructions: std::sync::Mutex::new(HashMap::new()),
+        inbox: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -434,6 +437,11 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/form/{form}/reply", axum::routing::post(session_form_reply))
         .route("/api/session/{id}/view", axum::routing::post(session_view))
         .route("/api/session/{id}/inbox", get(session_inbox))
+        .route(
+            "/api/session/{id}/inbox/{inbox}",
+            axum::routing::delete(inbox_cancel).patch(inbox_update),
+        )
+        .route("/api/session/{id}/background", axum::routing::post(session_background))
         .route("/api/permission/request", get(permission_request_list))
         .route("/api/config/shell", get(config_shells))
         .route("/api/permission/saved", get(permission_saved_list))
@@ -1251,9 +1259,46 @@ async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
     };
 
+    let delivery = input.get("delivery").and_then(Value::as_str).unwrap_or("queue").to_string();
     let user = opencode_core::message::Message::user(text.clone());
     let user_id = user.id().to_string();
     let created = now();
+    let mut payload = json!({ "text": text });
+    for key in ["files", "agents", "skills", "metadata"] {
+        if let Some(value) = input.get(key).filter(|value| !value.is_null()) {
+            payload[key] = value.clone();
+        }
+    }
+    let inbox_row = json!({
+        "id": user_id,
+        "sessionID": id,
+        "time": { "created": created },
+        "type": "user",
+        "payload": payload,
+        "delivery": delivery,
+    });
+
+    // A running turn wins: the prompt waits in the inbox (steer interrupts and goes to the front).
+    if app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&id) {
+        let item = json!({ "type": "user", "payload": inbox_row["payload"], "delivery": delivery });
+        if delivery == "steer" {
+            if let Some(cancel) = app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).get(&id) {
+                let _ = cancel.send(true);
+            }
+        }
+        {
+            let mut inbox = app.inbox.lock().unwrap_or_else(|poison| poison.into_inner());
+            let queue = inbox.entry(id.clone()).or_default();
+            if delivery == "steer" {
+                queue.insert(0, inbox_row.clone());
+            } else {
+                queue.push(inbox_row.clone());
+            }
+        }
+        let _ = app.bus.send(opencode_core::event::inbox_enqueued(&app.sequencer, &id, &user_id, &item));
+        return Json(json!({ "data": inbox_row })).into_response();
+    }
+
     if let Err(error) = app.store.append(&id, user).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
     }
@@ -1271,15 +1316,7 @@ async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<
     }
     tokio::spawn(turn::run(app.clone(), id.clone(), provider, model, receiver, assistant_id));
 
-    Json(json!({ "data": {
-        "id": user_id,
-        "sessionID": id,
-        "time": { "created": created },
-        "type": "user",
-        "payload": { "text": text },
-        "delivery": "steer",
-    }}))
-    .into_response()
+    Json(json!({ "data": inbox_row })).into_response()
 }
 
 /// Names a fresh session from its first message, through the same provider as the turn, and publishes
@@ -1479,8 +1516,15 @@ async fn session_view() -> StatusCode {
 }
 
 /// `SessionInboxListOutput`: prompts waiting for the session. This port runs a prompt immediately, so nothing queues.
-async fn session_inbox() -> Json<Value> {
-    Json(json!({ "data": [] }))
+async fn session_inbox(State(app): State<Shared>, Path(id): Path<String>) -> Json<Value> {
+    let data = app
+        .inbox
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    Json(json!({ "data": data }))
 }
 
 /// A list endpoint whose reply is `{data: …}` only.
@@ -4670,6 +4714,99 @@ async fn session_log(
         .into_response()
 }
 
+/// Pops the first queued prompt of `session` and starts its turn. Called when a turn ends and by `background`.
+pub(crate) async fn drain_inbox(app: Shared, session: String) {
+    let item = {
+        let mut inbox = app.inbox.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(queue) = inbox.get_mut(&session) else { return };
+        let item = if queue.is_empty() { None } else { Some(queue.remove(0)) };
+        if queue.is_empty() {
+            inbox.remove(&session);
+        }
+        item
+    };
+    let Some(item) = item else { return };
+    let Some((provider, model)) = pick_model(&app, &Value::Null) else { return };
+    let inbox_id = item["id"].as_str().unwrap_or_default().to_string();
+    let text = item["payload"]["text"].as_str().unwrap_or_default().to_string();
+    let created = item["time"]["created"].as_f64().unwrap_or_else(now);
+    let user = opencode_core::message::Message::User { id: inbox_id.clone(), created, text };
+    let _ = app.store.append(&session, user).await;
+    let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
+    let assistant_id = assistant.id().to_string();
+    let _ = app.store.append(&session, assistant).await;
+    let (cancel, receiver) = tokio::sync::watch::channel(false);
+    app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(session.clone(), cancel);
+    let _ = app.bus.send(opencode_core::event::inbox_delivered(&app.sequencer, &session, &inbox_id));
+    tokio::spawn(crate::start_turn(app.clone(), session, provider, model, receiver, assistant_id));
+}
+
+/// `DELETE /api/session/{id}/inbox/{inboxID}`: withdraws a queued prompt.
+async fn inbox_cancel(State(app): State<Shared>, Path((id, inbox_id)): Path<(String, String)>) -> StatusCode {
+    let mut inbox = app.inbox.lock().unwrap_or_else(|poison| poison.into_inner());
+    let (changed, empty) = {
+        let Some(queue) = inbox.get_mut(&id) else { return StatusCode::NOT_FOUND };
+        let before = queue.len();
+        queue.retain(|item| item["id"] != json!(inbox_id));
+        (queue.len() != before, queue.is_empty())
+    };
+    if empty {
+        inbox.remove(&id);
+    }
+    if !changed {
+        return StatusCode::NOT_FOUND;
+    }
+    drop(inbox);
+    let _ = app.bus.send(opencode_core::event::inbox_cancelled(&app.sequencer, &id, &inbox_id));
+    StatusCode::NO_CONTENT
+}
+
+/// `PATCH /api/session/{id}/inbox/{inboxID}`: changes a queued prompt's delivery.
+async fn inbox_update(
+    State(app): State<Shared>,
+    Path((id, inbox_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(delivery) = input.get("delivery").and_then(Value::as_str) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "delivery is required" }))).into_response();
+    };
+    let mut inbox = app.inbox.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(queue) = inbox.get_mut(&id) else { return not_found("inbox item") };
+    let Some(item) = queue.iter_mut().find(|item| item["id"] == json!(inbox_id)) else {
+        return not_found("inbox item");
+    };
+    item["delivery"] = json!(delivery);
+    drop(inbox);
+    let _ = app.bus.send(opencode_core::event::inbox_delivery_changed(&app.sequencer, &id, &inbox_id, delivery));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /api/session/{id}/background`: starts queued work when no turn is running.
+async fn session_background(State(app): State<Shared>, Path(id): Path<String>) -> StatusCode {
+    if app.store.get(&id).await.is_none() {
+        return StatusCode::NOT_FOUND;
+    }
+    let running = app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&id);
+    if !running {
+        drain_inbox(app, id).await;
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// Starts a turn as a boxed, `Send` future: `turn::run` and `drain_inbox` would otherwise form an opaque-type cycle
+/// through each other.
+pub(crate) fn start_turn(
+    app: Shared,
+    session: String,
+    provider: opencode_core::Provider,
+    model: opencode_core::config::Model,
+    receiver: tokio::sync::watch::Receiver<bool>,
+    assistant: String,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(crate::turn::run(app, session, provider, model, receiver, assistant))
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -5325,6 +5462,36 @@ mod wire {
         let decoded: opencode_api_types::V2Event =
             serde_json::from_value(value).expect("the skill event decodes");
         assert_eq!(decoded.tag(), "session.skill.activated");
+    }
+
+    /// The prompt inbox row and the four inbox events decode as the client's generated types.
+    #[test]
+    fn inbox_shapes_match_the_generated_types() {
+        use opencode_core::event::*;
+
+        let row: opencode_api_types::SessionPromptOutput = serde_json::from_value(json!({
+            "id": "msg_1", "sessionID": "ses_1", "time": { "created": 1.0 }, "type": "user",
+            "payload": { "text": "hi" }, "delivery": "queue",
+        }))
+        .expect("the inbox row decodes");
+        assert_eq!(row.delivery, opencode_api_types::SessionInboxDelivery::Queue);
+        assert_eq!(row.payload.text, "hi");
+
+        let sequencer = Sequencer::default();
+        let item = json!({ "type": "user", "payload": { "text": "hi" }, "delivery": "queue" });
+        for (value, kind) in [
+            (inbox_enqueued(&sequencer, "ses_1", "msg_1", &item), "session.inbox.enqueued"),
+            (inbox_delivered(&sequencer, "ses_1", "msg_1"), "session.inbox.delivered"),
+            (inbox_cancelled(&sequencer, "ses_1", "msg_1"), "session.inbox.cancelled"),
+            (
+                inbox_delivery_changed(&sequencer, "ses_1", "msg_1", "steer"),
+                "session.inbox.delivery.changed",
+            ),
+        ] {
+            let decoded: opencode_api_types::V2Event = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
+            assert_eq!(decoded.tag(), kind);
+        }
     }
 
     #[test]

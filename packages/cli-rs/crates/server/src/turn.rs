@@ -290,6 +290,7 @@ pub async fn run(
     let _ = app.bus.send(event::execution_succeeded(&app.sequencer, &session));
     let _ = app.bus.send(event::session_idle(&app.sequencer, &session));
     app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&session);
+    tokio::spawn(crate::drain_inbox(app.clone(), session.clone()));
 }
 
 /// The wall clock in milliseconds, which is what the event schemas carry.

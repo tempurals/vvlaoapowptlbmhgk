@@ -512,6 +512,47 @@ pub fn session_skill_activated(
     )
 }
 
+
+/// `session.inbox.enqueued`: a prompt waited behind the running turn.
+pub fn inbox_enqueued(sequencer: &Sequencer, session: &str, inbox: &str, item: &Value) -> Value {
+    envelope(
+        sequencer,
+        "session.inbox.enqueued",
+        session,
+        json!({ "sessionID": session, "inboxID": inbox, "item": item }),
+    )
+}
+
+/// `session.inbox.delivered`: a queued prompt started its turn.
+pub fn inbox_delivered(sequencer: &Sequencer, session: &str, inbox: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.inbox.delivered",
+        session,
+        json!({ "sessionID": session, "inboxID": inbox }),
+    )
+}
+
+/// `session.inbox.cancelled`: a queued prompt was withdrawn.
+pub fn inbox_cancelled(sequencer: &Sequencer, session: &str, inbox: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.inbox.cancelled",
+        session,
+        json!({ "sessionID": session, "inboxID": inbox }),
+    )
+}
+
+/// `session.inbox.delivery.changed`: a queued prompt's delivery changed.
+pub fn inbox_delivery_changed(sequencer: &Sequencer, session: &str, inbox: &str, delivery: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.inbox.delivery.changed",
+        session,
+        json!({ "sessionID": session, "inboxID": inbox, "delivery": delivery }),
+    )
+}
+
 /// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
 /// prompt submitted before it arrives waits.
 pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {

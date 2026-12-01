@@ -590,6 +590,24 @@ data: {"type":"session.moved","durable":{"aggregateID":"ses_92b7…","seq":14,�
 
 Pinned by `wire::experimental_session_shapes_match_the_generated_types`.
 
+## Session inbox and background
+
+A prompt is answered as a `SessionInboxUser`; when a turn is already running it is queued instead of starting a
+second turn. `steer` interrupts the running turn and goes to the front of the queue, `queue` goes to the back.
+When a turn ends the next queued prompt starts (`session.inbox.delivered`).
+
+```
+prompt 1 (running)
+prompt 2                          -> {"data":{"id":"msg_187c…","delivery":"queue",…}}; inbox lists it
+PATCH .../inbox/{id} {"delivery":"steer"} -> 204
+prompt 3; DELETE .../inbox/{id}   -> 204 (withdrawn)
+after the first turn: messages show prompt 1 and prompt 2 user/assistant pairs; prompt 3 never runs
+POST .../background               -> 204 (drains when no turn is running)
+```
+
+Events: `session.inbox.enqueued`, `.delivered`, `.cancelled`, `.delivery.changed`, all pinned by
+`wire::inbox_shapes_match_the_generated_types`.
+
 ## Test rig
 
 ```sh
