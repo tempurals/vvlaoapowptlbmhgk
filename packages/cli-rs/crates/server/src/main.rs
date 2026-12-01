@@ -221,6 +221,7 @@ fn router(app: Shared) -> Router {
         .route("/api/session/active", get(active_sessions))
         .route("/api/session/{id}", get(session_get).patch(session_update).delete(session_delete))
         .route("/api/session/{id}/message", get(message_list))
+        .route("/api/session/{id}/message/{message}", get(message_get))
         .route("/api/session/{id}/prompt", axum::routing::post(prompt))
         .route("/api/session/{id}/interrupt", axum::routing::post(interrupt))
         .route("/api/session/{id}/environment", axum::routing::put(environment))
@@ -527,6 +528,17 @@ async fn session_delete(State(app): State<Shared>, Path(id): Path<String>) -> Re
         }
         Ok(false) => not_found("session"),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `GET /api/session/{id}/message/{message}`: one message of the transcript, in `data` mode.
+async fn message_get(State(app): State<Shared>, Path((id, message)): Path<(String, String)>) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    match app.store.message_value(&id, &message).await {
+        Some(value) => Json(json!({ "data": value })).into_response(),
+        None => not_found("message"),
     }
 }
 

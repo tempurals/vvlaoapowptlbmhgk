@@ -28,6 +28,27 @@ render is not reliable yet (see below).
 (`server.connected`, `session.created`, `session.text.delta`, `session.idle`, `session.status`) and pins the
 `session.created` schema-version failure.
 
+## Open — the client's event consumer stalls
+
+Instrumented `crates/store/src/connection.rs::run` and `Payload::read` while a real turn ran against the server:
+
+```
+PORTDBG run started           1
+PORTDBG state online=…        1     (the initial status)
+PORTDBG sent mail …           2     (online transitions only)
+PORTDBG batch …               0     (no batch ever arrived)
+parallel curl, same endpoint  5 × session.text.delta
+```
+
+So `run` starts, polls, and sends status mail — but the batches channel never produces anything, even though the
+server is putting deltas on the socket at the same moment. `Payload::read` itself only ever saw `server.connected`.
+
+`crates/api/src/events.rs` `flush` is what sends a batch (`self.batches.try_send(batch)`), and it is called on the
+reader's own schedule. The next step is to instrument `flush` and the read loop around it: when it is called, how many
+payloads `pending` holds, and whether the reader is waiting on a chunk that never arrives. Our stream sends
+`data: server.connected`, an immediate `: heartbeat` comment, then a 2 s keepalive — a parser that only advances on
+`data:` lines may sit in `pending` until the next real event, which is worth confirming rather than assuming.
+
 ## Open
 
 **The assistant's message renders intermittently.** The turn always completes and the transcript read returns both
