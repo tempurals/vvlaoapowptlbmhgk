@@ -200,7 +200,7 @@ fn router(app: Shared) -> Router {
         .route("/api/config", get(config_get))
         .route("/api/project", get(projects))
         .route("/api/location", get(location))
-        .route("/api/agent", get(empty_list))
+        .route("/api/agent", get(agent_list))
         .route("/api/provider", get(provider_list))
         .route("/api/model", get(model_list))
         .route("/api/model/default", get(model_default))
@@ -265,6 +265,36 @@ async fn mcp_list(State(app): State<Shared>) -> Json<Value> {
         .map(|name| json!({ "name": name, "status": "connected" }))
         .collect();
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+/// `AgentListOutput`: the agents this client offers. `build` writes; `plan` is read-only, which the permission rules
+/// the turn asks already express, so both list the same empty ruleset here.
+async fn agent_list(State(app): State<Shared>) -> Json<Value> {
+    let model = app.config.default_model().map(|(provider, model)| {
+        json!({ "id": model.id, "providerID": provider.id })
+    });
+    let agent = |id: &str, description: &str| {
+        let mut entry = json!({
+            "id": id,
+            "name": id,
+            "request": { "settings": {}, "headers": {}, "body": {} },
+            "description": description,
+            "mode": "primary",
+            "hidden": false,
+            "permissions": [],
+        });
+        if let Some(model) = &model {
+            entry["model"] = model.clone();
+        }
+        entry
+    };
+    Json(json!({
+        "location": { "directory": app.directory },
+        "data": [
+            agent("build", "The default agent. Executes tools based on configured permissions."),
+            agent("plan", "Plan mode. Read-only exploration before changing anything."),
+        ],
+    }))
 }
 
 async fn projects(State(app): State<Shared>) -> Json<Value> {
@@ -698,6 +728,7 @@ mod wire {
     //! accepts.
 
     use opencode_api_types::{ModelListOutput, ProviderListOutput};
+    use serde_json::json;
 
     use crate::{model_json, provider_json};
 
@@ -727,6 +758,27 @@ mod wire {
         assert_eq!(decoded.data.len(), 1);
         assert_eq!(decoded.data[0].id.as_str(), "flama");
         assert_eq!(value.to_string().find("secret"), None, "the api key never reaches a client");
+    }
+
+    #[test]
+    fn agents_match_the_generated_type() {
+        let config = opencode_core::Config::parse(CONFIG);
+        let model = config.default_model().map(|(provider, model)| {
+            json!({ "id": model.id, "providerID": provider.id })
+        });
+        assert!(model.is_some());
+        let entry = json!({
+            "id": "build",
+            "name": "build",
+            "request": { "settings": {}, "headers": {}, "body": {} },
+            "description": "The default agent.",
+            "mode": "primary",
+            "hidden": false,
+            "permissions": [],
+            "model": model.unwrap(),
+        });
+        let decoded: opencode_api_types::AgentInfo = serde_json::from_value(entry).expect("decodes");
+        assert_eq!(decoded.id.as_str(), "build");
     }
 
     #[test]
