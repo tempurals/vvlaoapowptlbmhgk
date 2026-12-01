@@ -2,24 +2,24 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**146 / 195 endpoints implemented.**
+**155 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
 `session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
 appended to an edit.
 
-## experimental (34/80)
+## experimental (43/80)
 
-- [ ] `GET /api/experimental/session/stats`
-- [ ] `POST /api/experimental/session/import`
-- [ ] `GET /api/experimental/session/:sessionID/export`
-- [ ] `POST /api/experimental/session/:sessionID/skill`
-- [ ] `POST /api/experimental/session/:sessionID/wait`
-- [ ] `GET /api/experimental/session/:sessionID/instructions/entries`
-- [ ] `PUT /api/experimental/session/:sessionID/instructions/entries/:key`
-- [ ] `DELETE /api/experimental/session/:sessionID/instructions/entries/:key`
-- [ ] `GET /api/experimental/session/:sessionID/log`
+- [x] `GET /api/experimental/session/stats`
+- [x] `POST /api/experimental/session/import`
+- [x] `GET /api/experimental/session/:sessionID/export`
+- [x] `POST /api/experimental/session/:sessionID/skill`
+- [x] `POST /api/experimental/session/:sessionID/wait`
+- [x] `GET /api/experimental/session/:sessionID/instructions/entries`
+- [x] `PUT /api/experimental/session/:sessionID/instructions/entries/:key`
+- [x] `DELETE /api/experimental/session/:sessionID/instructions/entries/:key`
+- [x] `GET /api/experimental/session/:sessionID/log`
 - [ ] `POST /api/experimental/generate/text`
 - [ ] `POST /api/experimental/generate/image`
 - [ ] `POST /api/experimental/generate/video`

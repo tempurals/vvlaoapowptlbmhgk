@@ -43,6 +43,17 @@ pub async fn run(
         messages.push(json!({ "role": role, "content": text }));
     }
 
+    let instructions = app
+        .instructions
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&session)
+        .cloned()
+        .unwrap_or_default();
+    if !instructions.is_empty() {
+        messages.push(json!({ "role": "system", "content": format!("Session instructions: {}", json!(instructions)) }));
+    }
+
     let definitions = app.definitions().await;
     let mut text = String::new();
     // A text or reasoning part counts the parts before it in the assistant message.

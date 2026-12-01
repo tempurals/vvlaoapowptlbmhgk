@@ -556,6 +556,40 @@ the three POST flows match.
 
 Pinned by `wire::integration_shapes_match_the_generated_types`.
 
+## Experimental session surface
+
+`GET /api/experimental/session/stats` computes the range totals from the stored sessions and messages (sessions,
+prompts, steps, active days, streak, per-day activity, per-model steps); tools report `mode: none` and tokens are
+zero because the store does not keep usage yet.
+
+```
+{"sessions":80,"prompts":55,"steps":56,"activeDays":1,"streak":1,"tools":{"mode":"none"},
+ "activity":[{"date":"2026-12-01","steps":56}],"models":[]}
+```
+
+`GET .../{id}/export` returns `{info, messages}`; `POST /api/experimental/session/import` recreates the session and
+inserts the transcript rows verbatim (`Store::append_raw`).
+
+Instruction entries are session-scoped key/values, injected into the turn as an extra system message:
+
+```
+PUT    .../{id}/instructions/entries/style {"value":{"tone":"brief"}} -> 204
+GET    .../{id}/instructions/entries -> {"data":[{"key":"style","value":{"tone":"brief"}}]}
+DELETE .../{id}/instructions/entries/style -> 204; list is []
+```
+
+`POST .../{id}/skill` emits `session.skill.activated` and appends the skill text as a synthetic message;
+`POST .../{id}/wait` blocks until no turn is running (at most a minute).
+
+`GET .../{id}/log` is SSE: a `log.synced` marker always, and with `follow=true` the session's future events:
+
+```
+data: {"type":"log.synced","aggregateID":"ses_92b7…","seq":0}
+data: {"type":"session.moved","durable":{"aggregateID":"ses_92b7…","seq":14,…},…}
+```
+
+Pinned by `wire::experimental_session_shapes_match_the_generated_types`.
+
 ## Test rig
 
 ```sh

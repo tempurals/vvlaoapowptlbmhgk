@@ -88,6 +88,8 @@ pub(crate) struct App {
     pub(crate) forms: std::sync::Mutex<HashMap<String, Value>>,
     /// Permission requests made through `POST /api/session/{id}/permission`, by id, with their `effect`.
     pub(crate) permission_requests: std::sync::Mutex<HashMap<String, Value>>,
+    /// Session instruction entries, by session and key.
+    pub(crate) instructions: std::sync::Mutex<HashMap<String, HashMap<String, Value>>>,
 }
 
 /// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
@@ -168,6 +170,7 @@ async fn main() -> std::io::Result<()> {
         pty_tickets: std::sync::Mutex::new(HashMap::new()),
         forms: std::sync::Mutex::new(HashMap::new()),
         permission_requests: std::sync::Mutex::new(HashMap::new()),
+        instructions: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -349,6 +352,20 @@ fn router(app: Shared) -> Router {
         )
         .route("/api/pair", axum::routing::post(server_pair))
         .route("/auth/connect/{code}", get(server_connect))
+        .route("/api/experimental/session/stats", get(session_stats))
+        .route("/api/experimental/session/import", axum::routing::post(session_import))
+        .route("/api/experimental/session/{id}/export", get(session_export))
+        .route("/api/experimental/session/{id}/skill", axum::routing::post(session_skill))
+        .route("/api/experimental/session/{id}/wait", axum::routing::post(session_wait))
+        .route(
+            "/api/experimental/session/{id}/instructions/entries",
+            get(instructions_list),
+        )
+        .route(
+            "/api/experimental/session/{id}/instructions/entries/{key}",
+            axum::routing::put(instructions_put).delete(instructions_remove),
+        )
+        .route("/api/experimental/session/{id}/log", get(session_log))
         .route("/api/experimental/session/{id}/terminal", get(pty_list).post(pty_create))
         .route("/api/experimental/session/{id}/terminal/read", get(pty_read))
         .route(
@@ -4358,6 +4375,301 @@ async fn integration_command_cancel() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
+/// The calendar date of an epoch-millisecond instant, as `YYYY-MM-DD`.
+fn date_of(ms: f64) -> String {
+    let days = (ms / 86_400_000.0).floor() as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// `SessionStatsInfo`: what the stored sessions did in a range.
+async fn session_stats(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let now = now();
+    let from = query.get("from").and_then(|value| value.parse::<f64>().ok()).unwrap_or(now - 7.0 * 86_400_000.0);
+    let to = query.get("to").and_then(|value| value.parse::<f64>().ok()).unwrap_or(now);
+    let mut sessions = 0i64;
+    let mut subagents = 0i64;
+    let mut prompts = 0i64;
+    let mut steps = 0i64;
+    let mut activity: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    let mut models: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+
+    for session in app.store.list().await {
+        let created = session["time"]["created"].as_f64().unwrap_or_default();
+        if created < from || created > to {
+            continue;
+        }
+        sessions += 1;
+        if session.get("parentID").is_some_and(Value::is_string) {
+            subagents += 1;
+        }
+        let Some(id) = session["id"].as_str() else { continue };
+        for message in app.store.messages(id).await {
+            match message["type"].as_str() {
+                Some("user") => prompts += 1,
+                Some("assistant") => {
+                    steps += 1;
+                    let created = message["time"]["created"].as_f64().unwrap_or_default();
+                    *activity.entry(date_of(created)).or_default() += 1;
+                    if let Some(model) = message.get("model").filter(|model| model.is_object()) {
+                        let provider = model["providerID"].as_str().unwrap_or_default();
+                        let model_id = model["id"].as_str().unwrap_or_default();
+                        let entry = models.entry(format!("{provider}:{model_id}")).or_insert_with(|| {
+                            json!({
+                                "model": { "id": model_id, "providerID": provider },
+                                "steps": 0,
+                                "tokens": { "input": 0.0, "output": 0.0, "reasoning": 0.0,
+                                            "cache": { "read": 0.0, "write": 0.0 } },
+                                "cost": 0.0,
+                            })
+                        });
+                        entry["steps"] = json!(entry["steps"].as_i64().unwrap_or(0) + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let active_days = activity.len() as i64;
+    let mut streak = 0i64;
+    let mut run = 0i64;
+    let mut previous: Option<String> = None;
+    for date in activity.keys() {
+        run = match &previous {
+            Some(previous) if consecutive(previous, date) => run + 1,
+            _ => 1,
+        };
+        streak = streak.max(run);
+        previous = Some(date.clone());
+    }
+    let activity: Vec<Value> = activity
+        .iter()
+        .map(|(date, steps)| json!({ "date": date, "steps": steps }))
+        .collect();
+    let models: Vec<Value> = models.into_values().collect();
+
+    Json(json!({
+        "data": {
+            "range": { "from": from, "to": to },
+            "sessions": sessions,
+            "subagents": subagents,
+            "prompts": prompts,
+            "steps": steps,
+            "tokens": { "input": 0.0, "output": 0.0, "reasoning": 0.0, "cache": { "read": 0.0, "write": 0.0 } },
+            "cost": 0.0,
+            "tools": { "mode": "none" },
+            "activeDays": active_days,
+            "streak": streak,
+            "activity": activity,
+            "models": models,
+        },
+    }))
+}
+
+/// Whether `date` is the day after `previous` (both `YYYY-MM-DD`).
+fn consecutive(previous: &str, date: &str) -> bool {
+    let parse = |value: &str| {
+        let mut parts = value.split('-');
+        let year: i32 = parts.next()?.parse().ok()?;
+        let month: u32 = parts.next()?.parse().ok()?;
+        let day: u32 = parts.next()?.parse().ok()?;
+        Some((year, month, day))
+    };
+    let (Some((year, month, day)), Some((next_year, next_month, next_day))) = (parse(previous), parse(date)) else {
+        return false;
+    };
+    let days = |y: i32, m: u32, d: u32| {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = m as i32 + if m > 2 { -3 } else { 9 };
+        let doy = (153 * mp + 2) / 5 + i32::try_from(d).unwrap_or(0) - 1;
+        era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy
+    };
+    days(next_year, next_month, next_day) - days(year, month, day) == 1
+}
+
+/// `GET /api/experimental/session/{id}/export`: the session and its whole transcript.
+async fn session_export(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    let Some(info) = app.store.get(&id).await else { return not_found("session") };
+    let messages = app.store.messages(&id).await;
+    Json(json!({ "data": { "info": info, "messages": messages } })).into_response()
+}
+
+/// `POST /api/experimental/session/import`: recreates a session from an export.
+async fn session_import(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(info) = input.get("info").filter(|info| info.is_object()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "info is required" }))).into_response();
+    };
+    let Some(id) = info["id"].as_str() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "info.id is required" }))).into_response();
+    };
+    let directory = info["location"]["directory"].as_str().unwrap_or(&app.directory).to_string();
+    let mut session = Session::new(directory);
+    session.id = id.to_string();
+    session.title = info["title"].as_str().map(str::to_string);
+    session.parent_id = info["parentID"].as_str().map(str::to_string);
+    session.agent = info["agent"].as_str().map(str::to_string);
+    session.model = info.get("model").filter(|model| model.is_object()).cloned();
+    if let Some(created) = info["time"]["created"].as_f64() {
+        session.created = created;
+    }
+    if let Some(updated) = info["time"]["updated"].as_f64() {
+        session.updated = updated;
+    }
+    if let Err(error) = app.store.create(session).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+    if let Some(messages) = input.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            let (Some(message_id), true) = (message["id"].as_str(), message.get("type").is_some()) else { continue };
+            let _ = app.store.append_raw(id, message_id, message).await;
+        }
+    }
+    match app.store.get(id).await {
+        Some(stored) => Json(json!({ "data": stored })).into_response(),
+        None => not_found("session"),
+    }
+}
+
+/// `POST /api/experimental/session/{id}/wait`: waits until the session has no running turn (up to a minute).
+async fn session_wait(State(app): State<Shared>, Path(id): Path<String>) -> StatusCode {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while tokio::time::Instant::now() < deadline {
+        let running = app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&id);
+        if !running {
+            return StatusCode::NO_CONTENT;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// `ExperimentalSessionInstructionsEntryListOutput`: the session's instruction entries.
+async fn instructions_list(State(app): State<Shared>, Path(session): Path<String>) -> Json<Value> {
+    let mut entries: Vec<Value> = app
+        .instructions
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&session)
+        .map(|entries| entries.iter().map(|(key, value)| json!({ "key": key, "value": value })).collect())
+        .unwrap_or_default();
+    entries.sort_by(|left, right| left["key"].as_str().cmp(&right["key"].as_str()));
+    Json(json!({ "data": entries }))
+}
+
+/// `PUT .../instructions/entries/{key}`: sets one instruction value.
+async fn instructions_put(
+    State(app): State<Shared>,
+    Path((session, key)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> StatusCode {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let value = input.get("value").cloned().unwrap_or(Value::Null);
+    app.instructions
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .entry(session)
+        .or_default()
+        .insert(key, value);
+    StatusCode::NO_CONTENT
+}
+
+/// `DELETE .../instructions/entries/{key}`.
+async fn instructions_remove(State(app): State<Shared>, Path((session, key)): Path<(String, String)>) -> StatusCode {
+    app.instructions
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get_mut(&session)
+        .map(|entries| entries.remove(&key));
+    StatusCode::NO_CONTENT
+}
+
+/// `POST /api/experimental/session/{id}/skill`: attaches a skill's text to the session.
+async fn session_skill(State(app): State<Shared>, Path(session): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(id) = input.get("id").and_then(Value::as_str) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "id is required" }))).into_response();
+    };
+    let skills = discover_skills(&app);
+    let Some(skill) = skills.iter().find(|skill| skill["id"] == json!(id)) else {
+        return not_found("skill");
+    };
+    let name = skill["name"].as_str().unwrap_or(id).to_string();
+    let text = skill["content"].as_str().unwrap_or_default().to_string();
+    let _ = app.bus.send(opencode_core::event::session_skill_activated(
+        &app.sequencer,
+        &session,
+        id,
+        &name,
+        &text,
+    ));
+    let message = opencode_core::message::Message::synthetic(
+        opencode_core::session::id("msg"),
+        format!("Skill {name}:\n{text}"),
+        None,
+        None,
+    );
+    let _ = app.store.append(&session, message).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `GET /api/experimental/session/{id}/log`: the session's event log as server-sent events. Without `follow` the
+/// stream carries only the sync marker; with it, the session's future events follow.
+async fn session_log(
+    State(app): State<Shared>,
+    Path(session): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures_util::stream;
+    use futures_util::StreamExt;
+
+    let follow = query.get("follow").map(String::as_str) == Some("true");
+    let synced = json!({ "type": "log.synced", "aggregateID": session, "seq": 0 }).to_string();
+    let first = stream::once(async move { Ok::<_, std::convert::Infallible>(Event::default().data(synced)) });
+    if !follow {
+        return Sse::new(first).into_response();
+    }
+    let bus = app.bus.subscribe();
+    let target = session.clone();
+    let rest = stream::unfold(bus, move |mut bus| {
+        let target = target.clone();
+        async move {
+            loop {
+                match bus.recv().await {
+                    Ok(value) => {
+                        let mine = value["durable"]["aggregateID"] == json!(target)
+                            || value["data"]["sessionID"] == json!(target);
+                        if mine {
+                            return Some((
+                                Ok::<_, std::convert::Infallible>(Event::default().data(value.to_string())),
+                                bus,
+                            ));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return None,
+                }
+            }
+        }
+    });
+    Sse::new(first.chain(rest))
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(2)).text("heartbeat"))
+        .into_response()
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -4968,6 +5280,51 @@ mod wire {
         }))
         .expect("the connect output decodes");
         assert_eq!(started.data.mode, opencode_api_types::IntegrationAttemptMode::Auto);
+    }
+
+    /// Stats, transfer, instruction, log and skill documents decode as the client's generated types.
+    #[test]
+    fn experimental_session_shapes_match_the_generated_types() {
+        use opencode_core::event::*;
+
+        let stats: opencode_api_types::SessionStatsInfo = serde_json::from_value(json!({
+            "range": { "from": 1.0, "to": 2.0 },
+            "sessions": 80, "subagents": 0, "prompts": 55, "steps": 56,
+            "tokens": { "input": 0.0, "output": 0.0, "reasoning": 0.0, "cache": { "read": 0.0, "write": 0.0 } },
+            "cost": 0.0, "tools": { "mode": "none" }, "activeDays": 1, "streak": 1,
+            "activity": [{ "date": "2026-12-01", "steps": 56 }],
+            "models": [],
+        }))
+        .expect("the stats decode");
+        assert_eq!(stats.sessions, 80);
+
+        let transfer: opencode_api_types::SessionTransferData = serde_json::from_value(json!({
+            "info": {
+                "id": "ses_1", "projectID": "prj_1", "cost": 0.0,
+                "tokens": { "input": 0.0, "output": 0.0, "reasoning": 0.0,
+                            "cache": { "read": 0.0, "write": 0.0 } },
+                "time": { "created": 1.0, "updated": 2.0 },
+                "location": { "directory": "/tmp" },
+            },
+            "messages": [{ "type": "user", "id": "msg_1", "time": { "created": 1.0 }, "text": "hi" }],
+        }))
+        .expect("the transfer decodes");
+        assert_eq!(transfer.messages.len(), 1);
+
+        let entry: opencode_api_types::InstructionEntryInfo =
+            serde_json::from_value(json!({ "key": "style", "value": { "tone": "brief" } }))
+                .expect("the instruction decodes");
+        assert_eq!(entry.key.as_str(), "style");
+
+        let log: opencode_api_types::SessionLogItem =
+            serde_json::from_value(json!({ "type": "log.synced", "aggregateID": "ses_1", "seq": 0 }))
+                .expect("the log marker decodes");
+        assert!(matches!(log, opencode_api_types::SessionLogItem::LogSynced(_)));
+
+        let value = session_skill_activated(&Sequencer::default(), "ses_1", "demo", "Demo", "text");
+        let decoded: opencode_api_types::V2Event =
+            serde_json::from_value(value).expect("the skill event decodes");
+        assert_eq!(decoded.tag(), "session.skill.activated");
     }
 
     #[test]

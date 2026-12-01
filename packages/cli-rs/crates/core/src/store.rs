@@ -144,6 +144,22 @@ impl Store {
         .await
     }
 
+    /// Inserts a transcript row exactly as imported, replacing one with the same id.
+    pub async fn append_raw(&self, session: &str, id: &str, data: &Value) -> std::io::Result<()> {
+        let key = session.to_string();
+        let id = id.to_string();
+        let created = data["time"]["created"].as_f64().unwrap_or_else(crate::session::now);
+        let text = data.to_string();
+        self.query(move |db| {
+            db.execute(
+                "INSERT OR REPLACE INTO messages (session_id, id, created, data) VALUES (?1, ?2, ?3, ?4)",
+                params![key, id, created, text],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Oldest first, as a transcript reads.
     pub async fn messages(&self, session: &str) -> Vec<Value> {
         let key = session.to_string();

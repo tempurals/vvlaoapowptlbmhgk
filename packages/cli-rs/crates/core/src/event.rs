@@ -495,6 +495,23 @@ pub fn form_cancelled(sequencer: &Sequencer, session: &str, form: &str) -> Value
     value
 }
 
+
+/// `session.skill.activated`: a skill was attached to the session.
+pub fn session_skill_activated(
+    sequencer: &Sequencer,
+    session: &str,
+    id: &str,
+    name: &str,
+    text: &str,
+) -> Value {
+    envelope(
+        sequencer,
+        "session.skill.activated",
+        session,
+        json!({ "sessionID": session, "id": id, "name": name, "text": text }),
+    )
+}
+
 /// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
 /// prompt submitted before it arrives waits.
 pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {
