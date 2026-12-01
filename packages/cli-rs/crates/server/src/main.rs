@@ -278,7 +278,36 @@ fn router(app: Shared) -> Router {
         .route("/api/provider/{provider}", get(provider_get))
         .route("/api/model", get(model_list))
         .route("/api/model/default", get(model_default))
-        .route("/api/integration", get(located_list))
+        .route("/api/integration", get(integration_list))
+        .route("/api/integration/{integration}", get(integration_get))
+        .route(
+            "/api/integration/{integration}/connect/key",
+            axum::routing::post(integration_connect_key),
+        )
+        .route(
+            "/api/integration/{integration}/connect/external",
+            axum::routing::post(integration_connect_external),
+        )
+        .route(
+            "/api/integration/{integration}/connect/oauth",
+            axum::routing::post(integration_oauth_connect),
+        )
+        .route(
+            "/api/integration/{integration}/connect/oauth/{attempt}",
+            get(integration_oauth_status).delete(integration_oauth_cancel),
+        )
+        .route(
+            "/api/integration/{integration}/connect/oauth/{attempt}/complete",
+            axum::routing::post(integration_oauth_complete),
+        )
+        .route(
+            "/api/integration/{integration}/connect/command",
+            axum::routing::post(integration_command_connect),
+        )
+        .route(
+            "/api/integration/{integration}/connect/command/{attempt}",
+            get(integration_command_status).delete(integration_command_cancel),
+        )
         .route("/api/plugin", get(located_list))
         .route("/api/plugin/gui", get(plugin_gui))
         .route("/api/plugin/check", axum::routing::post(plugin_check))
@@ -4182,6 +4211,153 @@ async fn permission_request_list(State(app): State<Shared>) -> Json<Value> {
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
 
+/// The provider behind an integration id, if one is configured.
+fn integration_provider(app: &App, id: &str) -> Option<opencode_core::Provider> {
+    app.config().providers.into_iter().find(|provider| provider.id == id)
+}
+
+/// `IntegrationInfo`: each configured provider, with a key method and the credentials stored for it.
+fn integration_entries(app: &App) -> Vec<Value> {
+    let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+    app.config()
+        .providers
+        .iter()
+        .map(|provider| {
+            let connections: Vec<Value> = credentials
+                .iter()
+                .filter(|entry| entry["integrationID"] == json!(provider.id))
+                .map(|entry| {
+                    let method = entry["value"]["type"].as_str().unwrap_or("key");
+                    let mut connection = json!({
+                        "type": "credential",
+                        "id": entry["id"],
+                        "label": entry["label"],
+                        "method": method,
+                    });
+                    if entry["active"] == json!(true) {
+                        connection["status"] = json!({ "status": "connected", "message": "" });
+                    }
+                    connection
+                })
+                .collect();
+            json!({
+                "id": provider.id,
+                "name": provider.name,
+                "methods": [{ "type": "key" }],
+                "connections": connections,
+            })
+        })
+        .collect()
+}
+
+/// `IntegrationListOutput`.
+async fn integration_list(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({ "location": { "directory": app.directory }, "data": integration_entries(&app) }))
+}
+
+/// `IntegrationGetOutput`.
+async fn integration_get(State(app): State<Shared>, Path(integration): Path<String>) -> Response {
+    match integration_entries(&app).into_iter().find(|entry| entry["id"] == json!(integration)) {
+        Some(entry) => Json(json!({ "location": { "directory": app.directory }, "data": entry })).into_response(),
+        None => not_found("integration"),
+    }
+}
+
+/// `POST /api/integration/{id}/connect/key`: stores the key as an active credential.
+async fn integration_connect_key(
+    State(app): State<Shared>,
+    Path(integration): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if integration_provider(&app, &integration).is_none() {
+        return not_found("integration");
+    }
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(key) = input.get("key").and_then(Value::as_str).filter(|key| !key.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "key is required" }))).into_response();
+    };
+    let label = input
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{integration} key"));
+    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+    for entry in credentials.iter_mut() {
+        if entry["integrationID"] == json!(integration) {
+            entry["active"] = json!(false);
+        }
+    }
+    credentials.push(json!({
+        "id": opencode_core::session::id("crd"),
+        "integrationID": integration,
+        "label": label,
+        "active": true,
+        "value": { "type": "key", "key": key },
+    }));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The configured provider has no external method to connect with.
+async fn integration_connect_external(State(app): State<Shared>, Path(integration): Path<String>) -> Response {
+    if integration_provider(&app, &integration).is_none() {
+        return not_found("integration");
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "this integration has no external connection method" })),
+    )
+        .into_response()
+}
+
+/// The configured provider has no OAuth method to start.
+async fn integration_oauth_connect(State(app): State<Shared>, Path(integration): Path<String>) -> Response {
+    if integration_provider(&app, &integration).is_none() {
+        return not_found("integration");
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "this integration has no oauth connection method" })),
+    )
+        .into_response()
+}
+
+/// No OAuth attempt exists for this server's providers.
+async fn integration_oauth_status() -> Response {
+    not_found("oauth attempt")
+}
+
+/// No OAuth attempt exists to complete.
+async fn integration_oauth_complete() -> Response {
+    not_found("oauth attempt")
+}
+
+/// No OAuth attempt exists to cancel.
+async fn integration_oauth_cancel() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+/// The configured provider has no command method to start.
+async fn integration_command_connect(State(app): State<Shared>, Path(integration): Path<String>) -> Response {
+    if integration_provider(&app, &integration).is_none() {
+        return not_found("integration");
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "this integration has no command connection method" })),
+    )
+        .into_response()
+}
+
+/// No command attempt exists for this server's providers.
+async fn integration_command_status() -> Response {
+    not_found("command attempt")
+}
+
+/// No command attempt exists to cancel.
+async fn integration_command_cancel() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -4761,6 +4937,37 @@ mod wire {
         }))
         .expect("the request decodes");
         assert_eq!(request.action, "bash");
+    }
+
+    /// Integration documents and OAuth attempts decode as the client's generated types.
+    #[test]
+    fn integration_shapes_match_the_generated_types() {
+        let info: opencode_api_types::IntegrationInfo = serde_json::from_value(json!({
+            "id": "flama",
+            "name": "Flama AI",
+            "methods": [{ "type": "key", "label": "API key" }],
+            "connections": [{
+                "type": "credential", "id": "crd_1", "label": "int key", "method": "key",
+                "status": { "status": "connected", "message": "" },
+            }],
+        }))
+        .expect("the integration decodes");
+        assert_eq!(info.id.as_str(), "flama");
+        assert_eq!(info.methods.len(), 1);
+        assert_eq!(info.connections.len(), 1);
+
+        let attempt: opencode_api_types::IntegrationAttempt = serde_json::from_value(json!({
+            "attemptID": "att_1", "url": "https://example.com/oauth", "instructions": "Paste the code",
+            "mode": "auto", "time": { "created": 1.0, "expires": 2.0 },
+        }))
+        .expect("the attempt decodes");
+        assert_eq!(attempt.attempt_id.as_str(), "att_1");
+
+        let started: opencode_api_types::IntegrationOauthConnectOutput = serde_json::from_value(json!({
+            "location": { "directory": "/tmp" }, "data": attempt,
+        }))
+        .expect("the connect output decodes");
+        assert_eq!(started.data.mode, opencode_api_types::IntegrationAttemptMode::Auto);
     }
 
     #[test]

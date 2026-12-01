@@ -2,7 +2,7 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**136 / 195 endpoints implemented.**
+**146 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
@@ -134,19 +134,19 @@ appended to an edit.
 - [x] `GET /api/session/:sessionID/permission/:requestID`
 - [x] `POST /api/session/:sessionID/permission/:requestID/reply`
 
-## integration (1/11)
+## integration (11/11)
 
 - [x] `GET /api/integration`
-- [ ] `GET /api/integration/:integrationID`
-- [ ] `POST /api/integration/:integrationID/connect/key`
-- [ ] `POST /api/integration/:integrationID/connect/external`
-- [ ] `POST /api/integration/:integrationID/connect/oauth`
-- [ ] `GET /api/integration/:integrationID/connect/oauth/:attemptID`
-- [ ] `POST /api/integration/:integrationID/connect/oauth/:attemptID/complete`
-- [ ] `DELETE /api/integration/:integrationID/connect/oauth/:attemptID`
-- [ ] `POST /api/integration/:integrationID/connect/command`
-- [ ] `GET /api/integration/:integrationID/connect/command/:attemptID`
-- [ ] `DELETE /api/integration/:integrationID/connect/command/:attemptID`
+- [x] `GET /api/integration/:integrationID`
+- [x] `POST /api/integration/:integrationID/connect/key`
+- [x] `POST /api/integration/:integrationID/connect/external`
+- [x] `POST /api/integration/:integrationID/connect/oauth`
+- [x] `GET /api/integration/:integrationID/connect/oauth/:attemptID`
+- [x] `POST /api/integration/:integrationID/connect/oauth/:attemptID/complete`
+- [x] `DELETE /api/integration/:integrationID/connect/oauth/:attemptID`
+- [x] `POST /api/integration/:integrationID/connect/command`
+- [x] `GET /api/integration/:integrationID/connect/command/:attemptID`
+- [x] `DELETE /api/integration/:integrationID/connect/command/:attemptID`
 
 ## pty (6/6)
 

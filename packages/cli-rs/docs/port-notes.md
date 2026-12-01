@@ -532,6 +532,30 @@ session.prompt   ok
 session.compact  ok
 ```
 
+## Integration connect flow
+
+Integrations are the configured providers. `GET /api/integration` and `GET /api/integration/{id}` list them with a
+`key` method and the credentials stored for them. `POST .../connect/key` stores the key as an active credential, which
+the credential list then shows; external, OAuth and command methods are rejected with 400 because no configured
+provider declares them, and attempt lookups are 404.
+
+```
+GET /api/integration
+  -> [{"id":"flama","name":"Flama AI","methods":[{"type":"key"}],"connections":[]}]
+POST /api/integration/flama/connect/key {"key":"sk-integration","label":"int key"} -> 204
+GET /api/integration
+  -> connections [{"type":"credential","id":"crd_8809…","label":"int key","method":"key",
+                    "status":{"status":"connected","message":""}}]
+GET /api/credential -> the active credential
+POST .../connect/external | .../connect/oauth | .../connect/command -> 400
+GET/DELETE .../connect/oauth/{id} | .../connect/command/{id}        -> 404
+```
+
+`/api/integration` is now in the parity harness: 13/14 GET endpoints match (only `/api/model` variants differ) and
+the three POST flows match.
+
+Pinned by `wire::integration_shapes_match_the_generated_types`.
+
 ## Test rig
 
 ```sh

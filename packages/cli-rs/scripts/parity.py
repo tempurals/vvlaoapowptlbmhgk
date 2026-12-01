@@ -26,6 +26,7 @@ ENDPOINTS = [
     "/api/vcs",
     "/api/vcs/branch",
     "/api/mcp",
+    "/api/integration",
     "/api/skill",
     "/api/command",
     "/api/session",
