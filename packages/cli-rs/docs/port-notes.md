@@ -8,8 +8,8 @@ POST /api/session/{id}/prompt -> 200
 GET  /api/session/{id}/message?limit=20&order=desc -> 200   # user message + assistant answer
 ```
 
-The assistant's text is rendered at least sometimes — one run showed `Hi there, friend!` in the transcript — but the
-render is not reliable yet (see below).
+The assistant's text, its reasoning summary, its tool calls and the permission dialog all render. The missing piece
+was the event order (below).
 
 ## What it took (all fixed, all pinned)
 
@@ -28,66 +28,70 @@ render is not reliable yet (see below).
 (`server.connected`, `session.created`, `session.text.delta`, `session.idle`, `session.status`) and pins the
 `session.created` schema-version failure.
 
-## The stream does not stall in the API loop
+## The reader was never the problem
 
-`crates/api/src/events.rs` now has a test that mirrors a turn: `server.connected`, a quiet gap longer than the flush
-interval, then two `session.text.delta` frames.
-
-```
-cargo test -p opencode-api a_delta_after_a_quiet_gap  →  ok
-```
-
-With a 60 s idle timeout the deltas reach the batches, so the runner's flush scheduling is correct. With a 60 ms idle
-timeout the same test fails — a quiet stream is reconnected and the deltas are dropped — which is the mechanism to
-watch in production.
-
-The client log meanwhile shows the real disconnect reason:
+A capture of `/api/event` during a prompt held nine frames, and each decodes through the client's generated `V2Event`:
 
 ```
-level=INFO message="event stream disconnected: attempt 1: MalformedResponse: missing field `sessionID`"
+server.connected | session.created | 5 × session.text.delta
+| session.message.content.updated | session.idle
 ```
 
-So a frame the server sends is rejected for lacking `sessionID`, the stream reconnects, and the delta that belonged to
-the old stream is gone. Every event builder in `crates/core/src/event.rs` carries `sessionID` except `server.connected`,
-which does not need one — so the suspect is a frame produced elsewhere (the SSE `id:`-bearing envelope) or a variant
-whose struct nests `sessionID` differently. Next: capture the server's `/api/event` bytes during a run that logs this
-error and match the offending frame by order.
-
-## Open — the client's event consumer stalls
-
-Instrumented `crates/store/src/connection.rs::run` and `Payload::read` while a real turn ran against the server:
+A paired instrumentation run showed the reader flushing and the store receiving:
 
 ```
-PORTDBG run started           1
-PORTDBG state online=…        1     (the initial status)
-PORTDBG sent mail …           2     (online transitions only)
-PORTDBG batch …               0     (no batch ever arrived)
-parallel curl, same endpoint  5 × session.text.delta
+PORTDBG timer fired        3
+PORTDBG flush entry        pending=1  then pending=7
+PORTDBG batch recv         len=1      then len=7
 ```
 
-So `run` starts, polls, and sends status mail — but the batches channel never produces anything, even though the
-server is putting deltas on the socket at the same moment. `Payload::read` itself only ever saw `server.connected`.
+So batches reach `connection::run`. The TUI still rendered only the user's message because the **store dropped the
+deltas**: `edit_text` appends to a text part of an assistant message that must already exist, and the server never
+announced either the message or the part. The reader, the flush schedule and the SSE framing were correct all along.
+(The older `missing field sessionID` disconnect entries came from a stale build; a fresh capture decodes every frame.)
 
-`crates/api/src/events.rs` `flush` is what sends a batch (`self.batches.try_send(batch)`), and it is called on the
-reader's own schedule. The next step is to instrument `flush` and the read loop around it: when it is called, how many
-payloads `pending` holds, and whether the reader is waiting on a chunk that never arrives. Our stream sends
-`data: server.connected`, an immediate `: heartbeat` comment, then a 2 s keepalive — a parser that only advances on
-`data:` lines may sit in `pending` until the next real event, which is worth confirming rather than assuming.
+## A turn announces the message, then the part, then the deltas
 
-## Open
+The client creates the assistant message from `session.step.started`, the text part from `session.text.started`, and
+only then can `session.text.delta` append. Tools follow the same shape: `session.tool.input.started`,
+`...input.ended`, `...called`, `...success` / `...failed`. `session.execution.started` / `...succeeded` drive the
+busy state and the idle marker.
 
-**The assistant's message renders intermittently.** The turn always completes and the transcript read returns both
-messages, but the pane sometimes shows only the user's line. `session.status` (busy/idle) was added to help and then
-removed again: it did not change the outcome, and with the current client it is not required to submit.
+`crates/server/src/turn.rs` now publishes, per turn:
 
-Next steps, in order:
-1. Capture the client's transcript state (it logs nothing per-message today) — add temporary logging around the store's
-   head read and diff what it holds against `GET /message`.
-2. Check whether the render depends on the `session.text.delta` → message reconciliation: our deltas name a message the
-   client may not have in its transcript yet, because no V2 event introduces a message (`session.message.content.updated`
-   is a session event, not a `V2Event` member — pinned by a test).
-3. If the client needs the message introduced before deltas, the server must publish whatever event the TypeScript
-   server publishes at message creation; that event is the missing piece.
+1. `session.execution.started`
+2. per round: `session.step.started` (agent, `{id, providerID}`, started)
+3. `session.text.started` -> `session.text.delta`* -> `session.text.ended` (the part's whole text)
+4. `session.reasoning.started` -> `session.reasoning.delta`* -> `session.reasoning.ended`
+5. per tool call: `input.started`, `input.ended`, `called`, then `success` or `failed`
+6. `session.step.ended` (finish, tokens)
+7. `session.execution.succeeded`, `session.idle`
+
+Pinned by `crates/server/src/main.rs::wire::a_turn_publishes_the_variants_the_client_applies`, which decodes every event
+through `opencode_api_types::V2Event` in the order above.
+
+Verified in the TUI (tmux capture):
+
+```
+  Say hi in three words.
+     Hi there friend.
+     Build · flama/deepseek-v4.1-flash-1017 · 1.9s
+```
+
+and with a tool round plus a permission approval:
+
+```
+  Use the list tool to list this directory.
+     I'll list the project root directory.
+     + 1 thought, 1 tool
+     The list tool returned no output. Let me verify with another approach.
+     + 1 command, 1 thought
+     The directory is empty.
+     Build · flama/deepseek-v4.1-flash-1017 · 23.4s
+```
+
+`crates/api/src/events.rs::a_delta_after_a_quiet_gap_reaches_the_batches` still pins the reader's flush schedule: with
+a 60 s idle timeout the deltas arrive, with 60 ms the quiet stream is reconnected and they are dropped.
 
 ## Test rig
 

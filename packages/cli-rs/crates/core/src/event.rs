@@ -115,6 +115,176 @@ pub fn permission_replied(sequencer: &Sequencer, session: &str, request: &str, r
     event
 }
 
+
+/// `session.execution.started`: a turn began. The client's spinner and `time.busy` follow this, not the deltas.
+pub fn execution_started(sequencer: &Sequencer, session: &str) -> Value {
+    envelope(sequencer, "session.execution.started", session, json!({ "sessionID": session }))
+}
+
+/// `session.execution.succeeded`: the turn ended without an error.
+pub fn execution_succeeded(sequencer: &Sequencer, session: &str) -> Value {
+    envelope(sequencer, "session.execution.succeeded", session, json!({ "sessionID": session }))
+}
+
+/// `session.step.started`: one model step began, and the assistant message it belongs to. The client creates the
+/// message from this event, so a delta that arrives before it has nowhere to land.
+pub fn step_started(
+    sequencer: &Sequencer,
+    session: &str,
+    message: &str,
+    agent: &str,
+    provider: &str,
+    model: &str,
+    started: i64,
+) -> Value {
+    envelope(
+        sequencer,
+        "session.step.started",
+        session,
+        json!({
+            "sessionID": session,
+            "assistantMessageID": message,
+            "agent": agent,
+            "model": { "id": model, "providerID": provider },
+            "started": started,
+        }),
+    )
+}
+
+/// `session.step.ended`: the step's finish reason and usage.
+pub fn step_ended(
+    sequencer: &Sequencer,
+    session: &str,
+    message: &str,
+    finish: &str,
+    cost: f64,
+    input: f64,
+    output: f64,
+    reasoning: f64,
+) -> Value {
+    envelope(
+        sequencer,
+        "session.step.ended",
+        session,
+        json!({
+            "sessionID": session,
+            "assistantMessageID": message,
+            "finish": finish,
+            "cost": cost,
+            "tokens": {
+                "input": input,
+                "output": output,
+                "reasoning": reasoning,
+                "cache": { "read": 0, "write": 0 },
+            },
+        }),
+    )
+}
+
+/// `session.text.started`: a text part of the assistant message opened. `ordinal` counts the message's text parts.
+pub fn text_started(sequencer: &Sequencer, session: &str, message: &str, ordinal: i64) -> Value {
+    envelope(
+        sequencer,
+        "session.text.started",
+        session,
+        json!({ "sessionID": session, "assistantMessageID": message, "ordinal": ordinal }),
+    )
+}
+
+/// `session.text.ended`: the part's whole text, so a client that missed deltas still has the answer.
+pub fn text_ended(sequencer: &Sequencer, session: &str, message: &str, ordinal: i64, text: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.text.ended",
+        session,
+        json!({ "sessionID": session, "assistantMessageID": message, "ordinal": ordinal, "text": text }),
+    )
+}
+
+/// `session.reasoning.started`: a reasoning part opened.
+pub fn reasoning_started(sequencer: &Sequencer, session: &str, message: &str, ordinal: i64) -> Value {
+    envelope(
+        sequencer,
+        "session.reasoning.started",
+        session,
+        json!({ "sessionID": session, "assistantMessageID": message, "ordinal": ordinal }),
+    )
+}
+
+/// `session.reasoning.ended`: the part's whole reasoning text.
+pub fn reasoning_ended(sequencer: &Sequencer, session: &str, message: &str, ordinal: i64, text: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.reasoning.ended",
+        session,
+        json!({ "sessionID": session, "assistantMessageID": message, "ordinal": ordinal, "text": text }),
+    )
+}
+
+
+/// `session.tool.input.started`: a tool call began, and its part in the assistant message.
+pub fn tool_input_started(sequencer: &Sequencer, session: &str, message: &str, id: &str, name: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.tool.input.started",
+        session,
+        json!({ "sessionID": session, "assistantMessageID": message, "id": id, "name": name }),
+    )
+}
+
+/// `session.tool.input.ended`: the call's whole arguments as text. A provider that hands them over in one piece has no
+/// deltas to send.
+pub fn tool_input_ended(sequencer: &Sequencer, session: &str, message: &str, id: &str, text: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.tool.input.ended",
+        session,
+        json!({ "sessionID": session, "assistantMessageID": message, "id": id, "text": text }),
+    )
+}
+
+/// `session.tool.called`: the call was handed to the tool. `input` is the arguments object.
+pub fn tool_called(sequencer: &Sequencer, session: &str, message: &str, id: &str, input: Value) -> Value {
+    envelope(
+        sequencer,
+        "session.tool.called",
+        session,
+        json!({ "sessionID": session, "assistantMessageID": message, "id": id, "input": input, "executed": true }),
+    )
+}
+
+/// `session.tool.success`: the tool's output, as text content.
+pub fn tool_success(sequencer: &Sequencer, session: &str, message: &str, id: &str, output: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.tool.success",
+        session,
+        json!({
+            "sessionID": session,
+            "assistantMessageID": message,
+            "id": id,
+            "content": [{ "type": "text", "text": output }],
+            "executed": true,
+        }),
+    )
+}
+
+/// `session.tool.failed`: the tool's error.
+pub fn tool_failed(sequencer: &Sequencer, session: &str, message: &str, id: &str, error: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.tool.failed",
+        session,
+        json!({
+            "sessionID": session,
+            "assistantMessageID": message,
+            "id": id,
+            "error": { "type": "unknown", "message": error },
+            "executed": true,
+        }),
+    )
+}
+
 /// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
 /// prompt submitted before it arrives waits.
 pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {

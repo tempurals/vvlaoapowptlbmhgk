@@ -1,10 +1,11 @@
 //! One assistant turn: stream the answer, run the tools it asks for, stream again, until the model stops asking.
 //!
 //! Every step is published as an event and reflected in the stored transcript, so a client that reloads the session
-//! sees the same tool calls the live one watched.
+//! sees the same tool calls the live one watched. The event order matters: a client creates the assistant message from
+//! `session.step.started`, a text part from `session.text.started`, and only then applies `session.text.delta`. A turn
+//! that publishes a delta into a message the client never heard of renders nothing.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +24,9 @@ const MAX_ROUNDS: usize = 12;
 /// How long a permission request waits for a reply before it is refused.
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The agent a turn runs as, until agent selection is stored.
+const AGENT: &str = "build";
+
 pub async fn run(
     app: Arc<App>,
     session: String,
@@ -39,21 +43,38 @@ pub async fn run(
         messages.push(json!({ "role": role, "content": text }));
     }
 
-
     let definitions = app.definitions().await;
-    let ordinal = Arc::new(AtomicI64::new(0));
     let mut text = String::new();
+    // A text or reasoning part counts the parts before it in the assistant message.
+    let mut text_ordinal: i64 = 0;
+    let mut reasoning_ordinal: i64 = 0;
+
+    let _ = app.bus.send(event::execution_started(&app.sequencer, &session));
 
     for _round in 0..MAX_ROUNDS {
         if *cancel.borrow() {
             break;
         }
 
+        let _ = app.bus.send(event::step_started(
+            &app.sequencer,
+            &session,
+            &message_id,
+            AGENT,
+            &provider.id,
+            &model.id,
+            now_ms(),
+        ));
+
         let bus = app.bus.clone();
         let sequencer = app.sequencer.clone();
         let published_session = session.clone();
         let published_message = message_id.clone();
-        let counter = ordinal.clone();
+        let mut started_text = false;
+        let mut part_text = String::new();
+        let mut started_reasoning = false;
+        let mut part_reasoning = String::new();
+
         let streamed = provider::stream(
             &app.http,
             &provider,
@@ -61,31 +82,104 @@ pub async fn run(
             &messages,
             Some(&definitions),
             &mut cancel,
-            move |chunk| match chunk {
+            |chunk| match chunk {
                 Chunk::Text(delta) => {
-                    let index = counter.fetch_add(1, Ordering::Relaxed);
-                    let _ = bus.send(event::text_delta(&sequencer, &published_session, &published_message, index, delta));
+                    if !started_text {
+                        let _ = bus.send(event::text_started(
+                            &sequencer,
+                            &published_session,
+                            &published_message,
+                            text_ordinal,
+                        ));
+                        started_text = true;
+                    }
+                    part_text.push_str(delta);
+                    let _ = bus.send(event::text_delta(
+                        &sequencer,
+                        &published_session,
+                        &published_message,
+                        text_ordinal,
+                        delta,
+                    ));
                 }
                 Chunk::Reasoning(delta) => {
-                    let index = counter.fetch_add(1, Ordering::Relaxed);
-                    let _ = bus.send(event::reasoning_delta(&sequencer, &published_session, &published_message, index, delta));
+                    if !started_reasoning {
+                        let _ = bus.send(event::reasoning_started(
+                            &sequencer,
+                            &published_session,
+                            &published_message,
+                            reasoning_ordinal,
+                        ));
+                        started_reasoning = true;
+                    }
+                    part_reasoning.push_str(delta);
+                    let _ = bus.send(event::reasoning_delta(
+                        &sequencer,
+                        &published_session,
+                        &published_message,
+                        reasoning_ordinal,
+                        delta,
+                    ));
                 }
                 _ => {}
             },
         )
         .await;
 
+        if started_text {
+            let _ = app.bus.send(event::text_ended(
+                &app.sequencer,
+                &session,
+                &message_id,
+                text_ordinal,
+                &part_text,
+            ));
+            text_ordinal += 1;
+        }
+        if started_reasoning {
+            let _ = app.bus.send(event::reasoning_ended(
+                &app.sequencer,
+                &session,
+                &message_id,
+                reasoning_ordinal,
+                &part_reasoning,
+            ));
+            reasoning_ordinal += 1;
+        }
+
         let streamed = match streamed {
             Ok(streamed) => streamed,
             Err(error) => {
                 text.push_str(&format!("\n[provider error] {error}"));
                 app.store.set_text(&session, &message_id, &text).await;
+                let _ = app.bus.send(event::step_ended(
+                    &app.sequencer,
+                    &session,
+                    &message_id,
+                    "error",
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
                 break;
             }
         };
 
         text.push_str(&streamed.text);
         app.store.set_text(&session, &message_id, &text).await;
+
+        let finish = if streamed.tool_calls.is_empty() { "stop" } else { "tool-calls" };
+        let _ = app.bus.send(event::step_ended(
+            &app.sequencer,
+            &session,
+            &message_id,
+            finish,
+            0.0,
+            streamed.input as f64,
+            streamed.output as f64,
+            0.0,
+        ));
 
         if streamed.tool_calls.is_empty() {
             break;
@@ -106,21 +200,45 @@ pub async fn run(
         messages.push(json!({ "role": "assistant", "content": streamed.text, "tool_calls": calls }));
 
         for call in streamed.tool_calls {
+            let input = if call.arguments.is_object() { call.arguments.clone() } else { json!({}) };
+            let _ = app.bus.send(event::tool_input_started(
+                &app.sequencer,
+                &session,
+                &message_id,
+                &call.id,
+                &call.name,
+            ));
+            let _ = app.bus.send(event::tool_input_ended(
+                &app.sequencer,
+                &session,
+                &message_id,
+                &call.id,
+                &call.arguments.to_string(),
+            ));
+
             let _ = app.store
                 .push_tool(&session, &message_id, ToolPart::running(call.id.clone(), call.name.clone(), call.arguments.clone()))
                 .await;
-            publish_snapshot(&app, &session, &message_id).await;
 
             let allowed = tool::read_only(&call.name) || ask_permission(&app, &session, &call).await;
             let outcome = if !allowed {
                 opencode_core::tool::Outcome { output: String::new(), error: Some("rejected by the user".to_string()) }
-            } else if let Some(result) = app.call_mcp(&call.name, call.arguments.clone()).await {
-                match result {
-                    Ok(output) => opencode_core::tool::Outcome { output, error: None },
-                    Err(error) => opencode_core::tool::Outcome { output: String::new(), error: Some(error) },
-                }
             } else {
-                tool::execute(&call, Path::new(&app.directory)).await
+                let _ = app.bus.send(event::tool_called(
+                    &app.sequencer,
+                    &session,
+                    &message_id,
+                    &call.id,
+                    input,
+                ));
+                if let Some(result) = app.call_mcp(&call.name, call.arguments.clone()).await {
+                    match result {
+                        Ok(output) => opencode_core::tool::Outcome { output, error: None },
+                        Err(error) => opencode_core::tool::Outcome { output: String::new(), error: Some(error) },
+                    }
+                } else {
+                    tool::execute(&call, Path::new(&app.directory)).await
+                }
             };
 
             let settled = match (&outcome.error, &outcome.output) {
@@ -128,7 +246,20 @@ pub async fn run(
                 (None, output) => Ok(output.clone()),
             };
             app.store.finish_tool(&session, &message_id, &call.id, settled).await;
-            publish_snapshot(&app, &session, &message_id).await;
+            match &outcome.error {
+                Some(error) => {
+                    let _ = app.bus.send(event::tool_failed(&app.sequencer, &session, &message_id, &call.id, error));
+                }
+                None => {
+                    let _ = app.bus.send(event::tool_success(
+                        &app.sequencer,
+                        &session,
+                        &message_id,
+                        &call.id,
+                        &outcome.output,
+                    ));
+                }
+            }
 
             messages.push(json!({
                 "role": "tool",
@@ -143,16 +274,17 @@ pub async fn run(
     }
 
     let _ = app.store.complete(&session, &message_id).await;
-    publish_snapshot(&app, &session, &message_id).await;
+    let _ = app.bus.send(event::execution_succeeded(&app.sequencer, &session));
     let _ = app.bus.send(event::session_idle(&app.sequencer, &session));
     app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&session);
 }
 
-/// Sends the assistant message as it now stands, so a client that does not stitch deltas still sees the tool states.
-async fn publish_snapshot(app: &Arc<App>, session: &str, message: &str) {
-    let Some(value) = app.store.message_value(session, message).await else { return };
-    let content = value["content"].clone();
-    let _ = app.bus.send(event::message_content_updated(&app.sequencer, session, message, content));
+/// The wall clock in milliseconds, which is what the event schemas carry.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 /// Asks the user, through `permission.asked`, whether a tool may run.

@@ -1036,6 +1036,53 @@ mod wire {
         assert!(matches!(decoded.data[1], opencode_api_types::SessionMessageInfo::Assistant(_)));
     }
 
+    /// A turn's events must decode as the client's own generated types, in the order the client applies them: the
+    /// assistant message comes from `session.step.started`, the text part from `session.text.started`, and only then
+    /// can a `session.text.delta` land. When this loop was written the server sent deltas alone, and the TUI rendered
+    /// the user's message and nothing else.
+    #[test]
+    fn a_turn_publishes_the_variants_the_client_applies() {
+        use opencode_core::event::*;
+
+        let sequencer = Sequencer::default();
+        let (session, message) = ("ses_1", "msg_1");
+        let events = [
+            execution_started(&sequencer, session),
+            step_started(&sequencer, session, message, "build", "flama", "deepseek-v4.1-flash-1017", 1),
+            text_started(&sequencer, session, message, 0),
+            text_delta(&sequencer, session, message, 0, "Hi"),
+            text_ended(&sequencer, session, message, 0, "Hi"),
+            step_ended(&sequencer, session, message, "stop", 0.0, 3.0, 2.0, 0.0),
+            tool_input_started(&sequencer, session, message, "call_1", "list"),
+            tool_input_ended(&sequencer, session, message, "call_1", "{\"path\":\".\"}"),
+            tool_called(&sequencer, session, message, "call_1", serde_json::json!({ "path": "." })),
+            tool_success(&sequencer, session, message, "call_1", "Cargo.toml"),
+            tool_failed(&sequencer, session, message, "call_1", "boom"),
+            execution_succeeded(&sequencer, session),
+            session_idle(&sequencer, session),
+        ];
+        let expected = [
+            "session.execution.started",
+            "session.step.started",
+            "session.text.started",
+            "session.text.delta",
+            "session.text.ended",
+            "session.step.ended",
+            "session.tool.input.started",
+            "session.tool.input.ended",
+            "session.tool.called",
+            "session.tool.success",
+            "session.tool.failed",
+            "session.execution.succeeded",
+            "session.idle",
+        ];
+        for (value, kind) in events.iter().zip(expected) {
+            let decoded: opencode_api_types::V2Event = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
+            assert_eq!(decoded.tag(), kind);
+        }
+    }
+
     #[test]
     fn a_tool_part_matches_the_generated_type() {
         let transcript = r#"{"data":[{"id":"msg_2","time":{"created":1.0,"completed":2.0},"type":"assistant","agent":"build","model":{"id":"m","providerID":"flama"},"content":[
