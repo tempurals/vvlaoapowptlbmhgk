@@ -498,6 +498,40 @@ cargo test --release -p opencode-api sse_decoder_throughput -- --ignored --nocap
 sse decoder: 200000 events in 11.403529ms (17538430 events/s, 411.2 MB/s)
 ```
 
+## Session context, forms and permission requests
+
+`GET /api/session/{id}/context` returns the transcript rows in data mode. Forms are real state machines with
+`pending` / `answered` / `cancelled`, published as `form.created`, `form.replied` and `form.cancelled`:
+
+```
+POST   /api/session/{id}/form {"title":"Continue?","fields":[{"type":"string","key":"answer"}]}
+       -> {"data":{"id":"frm_…","title":"Continue?","fields":[…]}}
+GET    /api/session/{id}/form          -> data[]
+GET    /api/session/{id}/form/{id}     -> state {"status":"pending"}
+POST   /api/session/{id}/form/{id}/reply {"answer":{"answer":"yes"}} -> 204; state answered
+DELETE /api/session/{id}/form/{id} {"message":"no thanks"}          -> 204; state cancelled
+```
+
+Permission requests made through the API are stored with their effect and answered through the existing reply route:
+
+```
+POST /api/session/{id}/permission {"action":"bash","resources":["ls"],"save":["bash"]}
+  -> {"id":"per_…","effect":"ask"}
+GET  /api/session/{id}/permission/{id}  -> the request
+GET  /api/session/{id}/permission       -> data[]
+GET  /api/permission/request            -> location + data[]
+POST /api/session/{id}/permission/{id}/reply {"decision":"once"} -> 204
+```
+
+The parity harness now also runs POST flows:
+
+```
+POST flows
+session.create   ok
+session.prompt   ok
+session.compact  ok
+```
+
 ## Test rig
 
 ```sh

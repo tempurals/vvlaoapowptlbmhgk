@@ -463,6 +463,38 @@ pub fn session_moved(sequencer: &Sequencer, session: &str, directory: &str, proj
     )
 }
 
+
+/// `form.created`: a form the user has to answer.
+pub fn form_created(sequencer: &Sequencer, session: &str, form: &Value) -> Value {
+    let mut value = envelope(sequencer, "form.created", session, json!({ "form": form }));
+    value.as_object_mut().map(|object| object.remove("durable"));
+    value
+}
+
+/// `form.replied`: the answers to a form.
+pub fn form_replied(sequencer: &Sequencer, session: &str, form: &str, answer: &Value) -> Value {
+    let mut value = envelope(
+        sequencer,
+        "form.replied",
+        session,
+        json!({ "id": form, "sessionID": session, "answer": answer }),
+    );
+    value.as_object_mut().map(|object| object.remove("durable"));
+    value
+}
+
+/// `form.cancelled`: a form the user dismissed.
+pub fn form_cancelled(sequencer: &Sequencer, session: &str, form: &str) -> Value {
+    let mut value = envelope(
+        sequencer,
+        "form.cancelled",
+        session,
+        json!({ "id": form, "sessionID": session }),
+    );
+    value.as_object_mut().map(|object| object.remove("durable"));
+    value
+}
+
 /// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
 /// prompt submitted before it arrives waits.
 pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {

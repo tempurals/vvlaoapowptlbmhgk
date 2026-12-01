@@ -37,6 +37,7 @@ ENDPOINTS = [
 OPTIONAL = {
     ".capabilities.persistentPty",
     ".data[].agent", ".data[].model.id", ".data[].model.providerID",
+    ".data.agent", ".data.model.id", ".data.model.providerID",
     ".data[].outcome", ".data[].time.busy", ".data[].time.idle", ".data[].time.viewed",
     ".data[].time.archived", ".data[].title", ".data[].subpath", ".data[].metadata",
     ".data[].fork", ".data[].revert", ".data[].permissions",
@@ -94,6 +95,66 @@ def compare(rust, typescript):
     return only_rust, only_ts, mismatched
 
 
+def post(url, headers, body):
+    """POST a JSON body; returns (status, decoded body) like `fetch`."""
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode(),
+        headers={**headers, "content-type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.loads(response.read() or b"null")
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read() or b"null")
+        except json.JSONDecodeError:
+            return error.code, None
+    except Exception as error:  # noqa: BLE001
+        return 0, str(error)
+
+
+def post_flows(rust, ts, ts_headers):
+    """Create a session on both servers, then compare the prompt and compact responses."""
+    failures = 0
+    print("\nPOST flows")
+    print(f"{'flow':34} {'rust':>5} {'ts':>5}  result")
+
+    rust_status, rust_session = post(rust + "/api/session", {}, {})
+    ts_status, ts_session = post(ts + "/api/session", ts_headers, {})
+    if rust_status != 200 or ts_status != 200:
+        print(f"{'session.create':34} {rust_status:>5} {ts_status:>5}  unreachable")
+        return 1
+    only_rust, only_ts, mismatched = compare(rust_session, ts_session)
+    if only_rust or only_ts or mismatched:
+        failures += 1
+        print(f"{'session.create':34} {rust_status:>5} {ts_status:>5}  rust-only {only_rust[:3]}; ts-only {only_ts[:3]}; types {mismatched[:3]}")
+    else:
+        print(f"{'session.create':34} {rust_status:>5} {ts_status:>5}  ok")
+
+    rust_id = rust_session["data"]["id"]
+    ts_id = ts_session["data"]["id"]
+    flows = [
+        ("session.prompt", "/api/session/{id}/prompt", { "text": "Say hi in two words." }),
+        ("session.compact", "/api/session/{id}/compact", {}),
+    ]
+    for name, path, body in flows:
+        rust_status, rust_body = post(rust + path.format(id=rust_id), {}, body)
+        ts_status, ts_body = post(ts + path.format(id=ts_id), ts_headers, body)
+        if rust_status != ts_status:
+            failures += 1
+            print(f"{name:34} {rust_status:>5} {ts_status:>5}  STATUS")
+            continue
+        only_rust, only_ts, mismatched = compare(rust_body, ts_body)
+        if only_rust or only_ts or mismatched:
+            failures += 1
+            print(f"{name:34} {rust_status:>5} {ts_status:>5}  rust-only {only_rust[:3]}; ts-only {only_ts[:3]}; types {mismatched[:3]}")
+        else:
+            print(f"{name:34} {rust_status:>5} {ts_status:>5}  ok")
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rust", default="http://127.0.0.1:4096")
@@ -140,6 +201,7 @@ def main():
             detail.append(f"types {mismatched[:4]}")
         print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  {'; '.join(detail)}")
     print(f"\n{len(ENDPOINTS) - failures}/{len(ENDPOINTS)} endpoints match")
+    failures += post_flows(args.rust, args.ts, ts_headers)
     return 0 if failures == 0 else 1
 
 

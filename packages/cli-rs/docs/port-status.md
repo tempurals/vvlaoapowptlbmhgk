@@ -2,7 +2,7 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**129 / 195 endpoints implemented.**
+**136 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
@@ -92,7 +92,7 @@ appended to an edit.
 - [ ] `GET /api/experimental/flag`
 - [ ] `PATCH /api/experimental/config`
 
-## session (29/39)
+## session (36/39)
 
 - [x] `GET /api/session`
 - [x] `POST /api/session`
@@ -112,7 +112,7 @@ appended to an edit.
 - [x] `POST /api/session/:sessionID/revert/stage`
 - [x] `DELETE /api/session/:sessionID/revert`
 - [x] `POST /api/session/:sessionID/revert/commit`
-- [ ] `GET /api/session/:sessionID/context`
+- [x] `GET /api/session/:sessionID/context`
 - [x] `GET /api/session/:sessionID/diff`
 - [x] `GET /api/session/:sessionID/inbox`
 - [ ] `DELETE /api/session/:sessionID/inbox/:inboxID`
@@ -122,16 +122,16 @@ appended to an edit.
 - [ ] `POST /api/session/:sessionID/background`
 - [x] `GET /api/session/:sessionID/message/:messageID`
 - [x] `GET /api/session/:sessionID/form`
-- [ ] `POST /api/session/:sessionID/form`
-- [ ] `GET /api/session/:sessionID/form/:formID`
-- [ ] `POST /api/session/:sessionID/form/:formID/reply`
-- [ ] `DELETE /api/session/:sessionID/form/:formID`
+- [x] `POST /api/session/:sessionID/form`
+- [x] `GET /api/session/:sessionID/form/:formID`
+- [x] `POST /api/session/:sessionID/form/:formID/reply`
+- [x] `DELETE /api/session/:sessionID/form/:formID`
 - [x] `PUT /api/session/:sessionID/environment`
 - [x] `POST /api/session/:sessionID/view`
 - [x] `GET /api/session/:sessionID/message`
-- [ ] `POST /api/session/:sessionID/permission`
+- [x] `POST /api/session/:sessionID/permission`
 - [x] `GET /api/session/:sessionID/permission`
-- [ ] `GET /api/session/:sessionID/permission/:requestID`
+- [x] `GET /api/session/:sessionID/permission/:requestID`
 - [x] `POST /api/session/:sessionID/permission/:requestID/reply`
 
 ## integration (1/11)

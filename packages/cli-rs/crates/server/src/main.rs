@@ -84,6 +84,10 @@ pub(crate) struct App {
     pub(crate) automations: std::sync::Mutex<HashMap<String, Value>>,
     /// Terminal connect tickets and when each expires. Issued for the socket protocol, which has no listener yet.
     pub(crate) pty_tickets: std::sync::Mutex<HashMap<String, f64>>,
+    /// Forms waiting for answers, by id, as documents with a `state`.
+    pub(crate) forms: std::sync::Mutex<HashMap<String, Value>>,
+    /// Permission requests made through `POST /api/session/{id}/permission`, by id, with their `effect`.
+    pub(crate) permission_requests: std::sync::Mutex<HashMap<String, Value>>,
 }
 
 /// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
@@ -162,6 +166,8 @@ async fn main() -> std::io::Result<()> {
         blob_dir: paths.data.join("blobs"),
         automations: std::sync::Mutex::new(HashMap::new()),
         pty_tickets: std::sync::Mutex::new(HashMap::new()),
+        forms: std::sync::Mutex::new(HashMap::new()),
+        permission_requests: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -371,10 +377,18 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/revert/stage", axum::routing::post(revert_stage))
         .route("/api/session/{id}/revert", axum::routing::delete(revert_clear))
         .route("/api/session/{id}/revert/commit", axum::routing::post(revert_commit))
-        .route("/api/session/{id}/permission", get(permission_list))
+        .route("/api/session/{id}/context", get(session_context))
+        .route("/api/session/{id}/permission", get(permission_list).post(permission_create))
+        .route("/api/session/{id}/permission/{request}", get(permission_get))
+        .route("/api/session/{id}/form", get(session_forms).post(session_form_create))
+        .route(
+            "/api/session/{id}/form/{form}",
+            get(session_form_get).delete(session_form_cancel),
+        )
+        .route("/api/session/{id}/form/{form}/reply", axum::routing::post(session_form_reply))
         .route("/api/session/{id}/view", axum::routing::post(session_view))
         .route("/api/session/{id}/inbox", get(session_inbox))
-        .route("/api/permission/request", get(located_list))
+        .route("/api/permission/request", get(permission_request_list))
         .route("/api/config/shell", get(config_shells))
         .route("/api/permission/saved", get(permission_saved_list))
         .route(
@@ -383,7 +397,6 @@ fn router(app: Shared) -> Router {
         )
         .route("/api/session/{id}/permission/{request}/reply", axum::routing::post(permission_reply))
         .route("/api/experimental/migration/v1", get(migration_status))
-        .route("/api/session/{id}/form", get(located_list))
         .route("/api/experimental/job", get(job_list))
         .route("/api/experimental/job/{id}/cancel", axum::routing::post(job_cancel))
         .route("/api/experimental/automation", get(automation_list).post(automation_create))
@@ -1444,9 +1457,16 @@ async fn interrupt(State(app): State<Shared>, Path(id): Path<String>) -> Json<Va
     Json(json!({ "interrupted": interrupted }))
 }
 
-async fn permission_list(State(app): State<Shared>, Path(_id): Path<String>) -> Json<Value> {
-    let pending = app.permissions.lock().unwrap_or_else(|poison| poison.into_inner()).len();
-    Json(json!({ "data": [], "pending": pending }))
+async fn permission_list(State(app): State<Shared>, Path(id): Path<String>) -> Json<Value> {
+    let data: Vec<Value> = app
+        .permission_requests
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .filter(|doc| doc["sessionID"] == json!(id))
+        .map(permission_request)
+        .collect();
+    Json(json!({ "data": data }))
 }
 
 async fn permission_reply(
@@ -1463,7 +1483,19 @@ async fn permission_reply(
         .to_string();
     let pending = app.permissions.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&request);
     let Some((sender, action, resources)) = pending else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "permission request not found" }))).into_response();
+        // A request recorded by `POST /api/session/{id}/permission` has no waiting tool; the answer sets its effect.
+        let mut requests = app.permission_requests.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(doc) = requests.get_mut(&request) else {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "permission request not found" }))).into_response();
+        };
+        doc["effect"] = json!(match decision.as_str() {
+            "once" | "always" => "allow",
+            "reject" => "deny",
+            _ => "ask",
+        });
+        drop(requests);
+        let _ = app.bus.send(opencode_core::event::permission_replied(&app.sequencer, &id, &request, &decision));
+        return StatusCode::NO_CONTENT.into_response();
     };
     if decision == "always" {
         let mut saved = app.saved.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -3972,6 +4004,184 @@ async fn api_pty_token(State(app): State<Shared>, Path(pty): Path<String>) -> Re
     .into_response()
 }
 
+/// `SessionContextOutput`: the session's transcript rows, in data mode.
+async fn session_context(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    Json(json!({ "data": app.store.messages(&id).await })).into_response()
+}
+
+/// The `FormInfo` of a stored form document (its `state` stays inside).
+fn form_info(doc: &Value) -> Value {
+    let mut info = doc.clone();
+    info.as_object_mut().map(|object| object.remove("state"));
+    info
+}
+
+/// `SessionFormListOutput`: the forms of one session.
+async fn session_forms(State(app): State<Shared>, Path(session): Path<String>) -> Json<Value> {
+    let data: Vec<Value> = app
+        .forms
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .filter(|doc| doc["sessionID"] == json!(session))
+        .map(form_info)
+        .collect();
+    Json(json!({ "data": data }))
+}
+
+/// `POST /api/session/{id}/form`: creates a pending form and publishes `form.created`.
+async fn session_form_create(State(app): State<Shared>, Path(session): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(title) = input.get("title").and_then(Value::as_str).filter(|title| !title.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "title is required" }))).into_response();
+    };
+    let Some(fields) = input.get("fields").filter(|fields| fields.is_array()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "fields are required" }))).into_response();
+    };
+    let id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| opencode_core::session::id("frm"));
+    let info = json!({
+        "id": id,
+        "sessionID": session,
+        "title": title,
+        "metadata": input.get("metadata").cloned().unwrap_or(Value::Null),
+        "fields": fields,
+    });
+    let mut doc = info.clone();
+    doc["state"] = json!({ "status": "pending" });
+    app.forms
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(id, doc);
+    let _ = app.bus.send(opencode_core::event::form_created(&app.sequencer, &session, &info));
+    Json(json!({ "data": info })).into_response()
+}
+
+/// `SessionFormGetOutput`: the form with its current state.
+async fn session_form_get(State(app): State<Shared>, Path((_session, form)): Path<(String, String)>) -> Response {
+    let doc = app.forms.lock().unwrap_or_else(|poison| poison.into_inner()).get(&form).cloned();
+    match doc {
+        Some(doc) => Json(json!({ "data": doc })).into_response(),
+        None => not_found("form"),
+    }
+}
+
+/// `POST /api/session/{id}/form/{form}/reply`: stores the answers and publishes `form.replied`.
+async fn session_form_reply(
+    State(app): State<Shared>,
+    Path((session, form)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(answer) = input.get("answer").filter(|answer| answer.is_object()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "answer is required" }))).into_response();
+    };
+    let mut forms = app.forms.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(doc) = forms.get_mut(&form) else { return not_found("form") };
+    doc["state"] = json!({ "status": "answered", "answer": answer });
+    drop(forms);
+    let _ = app.bus.send(opencode_core::event::form_replied(&app.sequencer, &session, &form, answer));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `DELETE /api/session/{id}/form/{form}`: cancels a form and publishes `form.cancelled`.
+async fn session_form_cancel(
+    State(app): State<Shared>,
+    Path((session, form)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let mut forms = app.forms.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(doc) = forms.get_mut(&form) else { return not_found("form") };
+    doc["state"] = json!({ "status": "cancelled", "message": input.get("message") });
+    drop(forms);
+    let _ = app.bus.send(opencode_core::event::form_cancelled(&app.sequencer, &session, &form));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The `PermissionRequest` part of a stored permission document.
+fn permission_request(doc: &Value) -> Value {
+    let mut request = doc.clone();
+    request.as_object_mut().map(|object| object.remove("effect"));
+    request
+}
+
+/// `POST /api/session/{id}/permission`: records a permission request and returns its effect.
+async fn permission_create(State(app): State<Shared>, Path(session): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(action) = input.get("action").and_then(Value::as_str).filter(|action| !action.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "action is required" }))).into_response();
+    };
+    let resources: Vec<String> = input
+        .get("resources")
+        .and_then(Value::as_array)
+        .map(|resources| resources.iter().filter_map(|resource| resource.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| opencode_core::session::id("per"));
+    let mut request = json!({
+        "id": id,
+        "sessionID": session,
+        "action": action,
+        "resources": resources,
+    });
+    for key in ["save", "metadata", "source"] {
+        if let Some(value) = input.get(key).filter(|value| !value.is_null()) {
+            request[key] = value.clone();
+        }
+    }
+    let mut doc = request.clone();
+    doc["effect"] = json!("ask");
+    app.permission_requests
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(id.clone(), doc);
+    let _ = app.bus.send(opencode_core::event::permission_asked(
+        &app.sequencer,
+        &session,
+        &id,
+        action,
+        &resources,
+        None,
+    ));
+    Json(json!({ "data": { "id": id, "effect": "ask" } })).into_response()
+}
+
+/// `PermissionGetOutput`: one recorded permission request.
+async fn permission_get(State(app): State<Shared>, Path((_session, request)): Path<(String, String)>) -> Response {
+    let doc = app
+        .permission_requests
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&request)
+        .cloned();
+    match doc {
+        Some(doc) => Json(json!({ "data": permission_request(&doc) })).into_response(),
+        None => not_found("permission request"),
+    }
+}
+
+/// `PermissionRequestListOutput`: every recorded permission request.
+async fn permission_request_list(State(app): State<Shared>) -> Json<Value> {
+    let data: Vec<Value> = app
+        .permission_requests
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .map(permission_request)
+        .collect();
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -4516,6 +4726,41 @@ mod wire {
         }))
         .expect("the terminal list decodes");
         assert_eq!(list.data.len(), 1);
+    }
+
+    /// Context, form and permission documents decode as the client's generated types.
+    #[test]
+    fn context_form_and_permission_shapes_match_the_generated_types() {
+        let context: opencode_api_types::SessionContextOutput = serde_json::from_value(json!([
+            { "id": "msg_1", "time": { "created": 1.0 }, "type": "user", "text": "hi" },
+        ]))
+        .expect("the context decodes");
+        assert_eq!(context.len(), 1);
+
+        let form: opencode_api_types::FormInfo = serde_json::from_value(json!({
+            "id": "frm_1", "sessionID": "ses_1", "title": "Continue?",
+            "fields": [{ "type": "string", "key": "answer" }],
+        }))
+        .expect("the form decodes");
+        assert_eq!(form.title, "Continue?");
+
+        let detail: opencode_api_types::FormDetail = serde_json::from_value(json!({
+            "id": "frm_1", "sessionID": "ses_1", "title": "Continue?",
+            "fields": [{ "type": "string", "key": "answer" }],
+            "state": { "status": "pending" },
+        }))
+        .expect("the form detail decodes");
+        assert_eq!(detail.state, opencode_api_types::FormState::Pending(opencode_api_types::FormStatePending { status: opencode_api_types::tag::Pending }));
+
+        let created: opencode_api_types::PermissionCreateOutput =
+            serde_json::from_value(json!({ "id": "per_1", "effect": "ask" })).expect("the effect decodes");
+        assert_eq!(created.effect, opencode_api_types::PermissionEffect::Ask);
+
+        let request: opencode_api_types::PermissionRequest = serde_json::from_value(json!({
+            "id": "per_1", "sessionID": "ses_1", "action": "bash", "resources": ["ls"],
+        }))
+        .expect("the request decodes");
+        assert_eq!(request.action, "bash");
     }
 
     #[test]
