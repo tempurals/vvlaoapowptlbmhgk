@@ -280,10 +280,16 @@ pub async fn execute(call: &Call, directory: &Path) -> Outcome {
             };
             match text.matches(&old).count() {
                 0 => Outcome::failed(format!("{path}: oldString not found")),
-                1 => match tokio::fs::write(&resolved, text.replacen(&old, &new, 1).as_bytes()).await {
-                    Ok(()) => Outcome::ok(format!("edited {path}")),
-                    Err(error) => Outcome::failed(format!("{path}: {error}")),
-                },
+                1 => {
+                    let edited = text.replacen(&old, &new, 1);
+                    match tokio::fs::write(&resolved, edited.as_bytes()).await {
+                        Ok(()) => {
+                            let diagnostics = crate::lsp::diagnose(directory, &resolved, &edited).await;
+                            Outcome::ok(format!("edited {path}{}", diagnostics.unwrap_or_default()))
+                        }
+                        Err(error) => Outcome::failed(format!("{path}: {error}")),
+                    }
+                }
                 many => Outcome::failed(format!("{path}: oldString appears {many} times; add context to make it unique")),
             }
         }
