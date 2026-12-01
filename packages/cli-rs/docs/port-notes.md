@@ -261,6 +261,44 @@ Debug: `GET /api/debug/location` serves the one location, `DELETE` evicts it (40
 There is no V8 heap in Rust: the numbers are `/proc/self/status` `VmRSS`/`VmData`/`VmSwap`, named as the wire fields
 expect.
 
+## Pairing, skills and terminals
+
+Pairing is a real single-use code: `POST /api/pair` mints one for five minutes, `GET /auth/connect/{code}` spends it.
+
+```
+{"code":"7DBBFCC3","expires_in":300}
+GET /auth/connect/7DBBFCC3 -> {"token":"tok_fb0aa4497b976a0a20220660"}
+GET /auth/connect/7DBBFCC3 -> 404
+```
+
+Skills are discovered under `<project>/.opencode/skill[s]/<id>/SKILL.md` and the config directory, with the
+frontmatter split from the body. `GET /api/experimental/skill/{id}/file/*` serves a file inside the skill directory
+and refuses anything that escapes it.
+
+```
+GET /api/skill -> [('demo','Demo Skill','A demo skill for the port','.../demo/SKILL.md')]
+GET /api/experimental/skill/demo/file/SKILL.md     -> the file
+GET /api/experimental/skill/demo/file/%2e%2e%2f…   -> 404
+```
+
+Terminals run on a real PTY (`rustix` `openpt`/`grantpt`/`unlockpt`/`ptsname`, the child on the slave side, the
+master read into a text screen):
+
+```
+POST /api/experimental/session/{id}/terminal
+  {"command":"/bin/sh","args":["-c","echo hello-terminal; sleep 3"],"title":"Probe"}
+GET  .../terminal/read
+  {"screen":{"text":"hello-terminal\n","cols":80,"rows":24,"cursor":{"x":0,"y":23}}}
+GET  .../terminal                  -> the running record
+PUT  /api/experimental/persistent-pty/{id} {"title":"Renamed","size":{"cols":100,"rows":30}}
+  -> userTitle "Renamed", size 100x30
+GET  .../persistent-pty/{id}       -> status "exited" after the process ends
+DELETE ...                         -> 204, then GET 404
+```
+
+The full-screen terminal pane's socket protocol (`snapshot`, `connect-token`, `handoff`) is still unimplemented; the
+HTTP create/list/read/update/get/delete endpoints above are.
+
 ## Test rig
 
 ```sh

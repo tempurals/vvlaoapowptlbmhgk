@@ -1397,6 +1397,7 @@ dependencies = [
  "opencode-core",
  "opencode-local",
  "reqwest",
+ "rustix",
  "serde_json",
  "tokio",
 ]

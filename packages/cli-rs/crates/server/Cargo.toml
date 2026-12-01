@@ -18,3 +18,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "ti
 serde_json = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process", "termios", "event", "pty"] }

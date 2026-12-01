@@ -9,6 +9,10 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use axum::Json;
+
+mod pty;
+
+use tokio::io::AsyncReadExt;
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -65,6 +69,19 @@ pub(crate) struct App {
     pub(crate) shells: std::sync::Mutex<HashMap<String, ShellRecord>>,
     /// The credentials the user stored, as `CredentialEntry` documents. In memory: the port keeps no secret store yet.
     pub(crate) credentials: std::sync::Mutex<Vec<Value>>,
+    /// Pairing codes by code, with the epoch millisecond each expires at.
+    pub(crate) pairings: std::sync::Mutex<HashMap<String, f64>>,
+    /// The persistent terminals this server started, by id.
+    pub(crate) ptys: std::sync::Mutex<HashMap<String, PtyRecord>>,
+}
+
+/// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
+/// child while it runs.
+pub(crate) struct PtyRecord {
+    pub(crate) info: Value,
+    pub(crate) session: String,
+    pub(crate) screen: std::sync::Arc<std::sync::Mutex<String>>,
+    pub(crate) child: Option<tokio::process::Child>,
 }
 
 /// One started shell: its `ShellInfo` document, the file its output goes to, and the child while it runs.
@@ -128,6 +145,8 @@ async fn main() -> std::io::Result<()> {
         mcp: tokio::sync::Mutex::new(mcp),
         shells: std::sync::Mutex::new(HashMap::new()),
         credentials: std::sync::Mutex::new(Vec::new()),
+        pairings: std::sync::Mutex::new(HashMap::new()),
+        ptys: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -258,7 +277,16 @@ fn router(app: Shared) -> Router {
         .route("/api/form", get(located_list))
         .route("/api/mcp", get(mcp_list))
         .route("/api/mcp/resource", get(mcp_resources))
-        .route("/api/skill", get(located_list))
+        .route("/api/skill", get(skill_list))
+        .route("/api/experimental/skill/{skill}/file/{*path}", get(skill_file))
+        .route("/api/pair", axum::routing::post(server_pair))
+        .route("/auth/connect/{code}", get(server_connect))
+        .route("/api/experimental/session/{id}/terminal", get(pty_list).post(pty_create))
+        .route("/api/experimental/session/{id}/terminal/read", get(pty_read))
+        .route(
+            "/api/experimental/persistent-pty/{pty}",
+            get(pty_get).put(pty_update).delete(pty_remove),
+        )
         .route("/api/reference", get(located_list))
         .route("/api/websearch/provider", get(websearch_providers))
         .route("/api/websearch", axum::routing::post(websearch_query))
@@ -306,7 +334,6 @@ fn router(app: Shared) -> Router {
         .route("/api/experimental/migration/v1", get(migration_status))
         .route("/api/session/{id}/form", get(located_list))
         .route("/api/experimental/job", get(located_list))
-        .route("/api/experimental/session/{id}/terminal", get(located_list))
         .route("/api/rpc/{rpc}/{method}", axum::routing::post(rpc_call))
         .route("/api/event", get(event_stream))
         .layer(axum::middleware::from_fn(log_requests))
@@ -2139,6 +2166,376 @@ fn memory_usage() -> Value {
     })
 }
 
+/// `SkillListOutput`: the skills under the project and config `.opencode/skill` directories.
+async fn skill_list(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({ "location": { "directory": app.directory }, "data": discover_skills(&app) }))
+}
+
+/// Where skills live: the project and the config directory, under `skill` and `skills`.
+fn skill_roots(app: &App) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    for name in ["skill", "skills"] {
+        roots.push(std::path::Path::new(&app.directory).join(".opencode").join(name));
+        roots.push(app.config_directory.join(name));
+    }
+    roots
+}
+
+/// Splits a `SKILL.md` into its frontmatter fields and its body.
+fn split_frontmatter(text: &str) -> (HashMap<String, String>, String) {
+    let mut fields = HashMap::new();
+    let Some(rest) = text.strip_prefix("---") else { return (fields, text.to_string()) };
+    let Some(end) = rest.find("\n---") else { return (fields, text.to_string()) };
+    for line in rest[..end].lines() {
+        if let Some((key, value)) = line.split_once(':') {
+            fields.insert(key.trim().to_string(), value.trim().trim_matches('"').to_string());
+        }
+    }
+    (fields, rest[end + 4..].trim_start().to_string())
+}
+
+/// The `SkillInfo` documents under the roots, one per directory with a `SKILL.md`.
+fn discover_skills(app: &App) -> Vec<Value> {
+    let mut data = Vec::new();
+    for root in skill_roots(app) {
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            let directory = entry.path();
+            if !directory.is_dir() {
+                continue;
+            }
+            let file = directory.join("SKILL.md");
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let id = directory.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string();
+            let (fields, body) = split_frontmatter(&text);
+            let name = fields.get("name").cloned().unwrap_or_else(|| id.clone());
+            let autoinvoke = fields.get("autoinvoke").map(|value| value == "true");
+            data.push(json!({
+                "id": id,
+                "name": name,
+                "description": fields.get("description").cloned(),
+                "autoinvoke": autoinvoke,
+                "path": file,
+                "content": body,
+            }));
+        }
+    }
+    data.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    data
+}
+
+/// `GET /api/experimental/skill/{id}/file/{path}`: one file of a skill, served raw.
+async fn skill_file(State(app): State<Shared>, Path((skill, path)): Path<(String, String)>) -> Response {
+    let Some(root) = skill_roots(&app).into_iter().find(|root| root.join(&skill).is_dir()) else {
+        return not_found("skill");
+    };
+    let directory = root.join(&skill);
+    let Some(file) = resolve_within(&directory, path.trim_start_matches('/')) else {
+        return not_found("skill file");
+    };
+    match tokio::fs::read(&file).await {
+        Ok(bytes) => {
+            let mime = match file.extension().and_then(|extension| extension.to_str()) {
+                Some("md") => "text/markdown; charset=utf-8",
+                Some("json") => "application/json",
+                Some("txt") => "text/plain; charset=utf-8",
+                _ => "application/octet-stream",
+            };
+            ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        Err(_) => not_found("skill file"),
+    }
+}
+
+/// `candidate` inside `root`, or `None` when it escapes it.
+fn resolve_within(root: &std::path::Path, candidate: &str) -> Option<std::path::PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let file = root.join(candidate).canonicalize().ok()?;
+    file.starts_with(&root).then_some(file)
+}
+
+/// `POST /api/pair`: mints a single-use code, good for five minutes.
+async fn server_pair(State(app): State<Shared>) -> Json<Value> {
+    let raw = opencode_core::session::id("pair");
+    let code: String = raw.trim_start_matches("pair_").chars().take(8).collect::<String>().to_uppercase();
+    let expires_in = 300i64;
+    app.pairings
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(code.clone(), now() + (expires_in as f64) * 1000.0);
+    Json(json!({ "code": code, "expires_in": expires_in }))
+}
+
+/// `GET /auth/connect/{code}`: trades a live pairing code for a token. The code is spent by the trade.
+async fn server_connect(State(app): State<Shared>, Path(code): Path<String>) -> Response {
+    let expires = app.pairings.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&code);
+    match expires {
+        Some(expires) if expires >= now() => {
+            Json(json!({ "token": opencode_core::session::id("tok") })).into_response()
+        }
+        Some(_) => (StatusCode::GONE, Json(json!({ "error": "pairing code expired" }))).into_response(),
+        None => not_found("pairing code"),
+    }
+}
+
+/// `PersistentPtyListOutput`: the terminals of one session.
+async fn pty_list(State(app): State<Shared>, Path(session): Path<String>) -> Json<Value> {
+    let data: Vec<Value> = app
+        .ptys
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .filter(|record| record.session == session)
+        .map(|record| record.info.clone())
+        .collect();
+    Json(json!({ "data": data }))
+}
+
+/// `POST /api/experimental/session/{id}/terminal`: starts a terminal on a real PTY.
+async fn pty_create(State(app): State<Shared>, Path(session): Path<String>, body: Option<Json<Value>>) -> Response {
+    if app.store.get(&session).await.is_none() {
+        return not_found("session");
+    }
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let command = input
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()));
+    let args: Vec<String> = input
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|args| args.iter().filter_map(|value| value.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let cwd = input
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| app.directory.clone());
+    let title = input.get("title").and_then(Value::as_str).unwrap_or("Terminal").to_string();
+    let env: HashMap<String, String> = input
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|env| {
+            env.iter()
+                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let cols = input
+        .get("size")
+        .and_then(|size| size.get("cols"))
+        .and_then(Value::as_i64)
+        .unwrap_or(80)
+        .clamp(1, 500) as u16;
+    let rows = input
+        .get("size")
+        .and_then(|size| size.get("rows"))
+        .and_then(Value::as_i64)
+        .unwrap_or(24)
+        .clamp(1, 300) as u16;
+
+    let spawned = match pty::spawn(&command, &args, &cwd, &env, cols, rows) {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response()
+        }
+    };
+    let id = opencode_core::session::id("pty");
+    let screen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let info = json!({
+        "id": id,
+        "title": title,
+        "command": command,
+        "args": args,
+        "cwd": cwd,
+        "status": "running",
+        "pid": spawned.pid,
+        "sessionID": session,
+        "userTitle": Value::Null,
+        "foregroundProcess": Value::Null,
+        "size": { "cols": cols, "rows": rows },
+        "output": { "head": 0, "tail": 0 },
+    });
+    app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+        id.clone(),
+        PtyRecord {
+            info: info.clone(),
+            session: session.clone(),
+            screen: screen.clone(),
+            child: Some(spawned.child),
+        },
+    );
+    let app2 = app.clone();
+    let reader = id.clone();
+    let master = tokio::fs::File::from_std(spawned.master);
+    tokio::spawn(async move {
+        read_pty(app2, reader, master, screen).await;
+    });
+    Json(json!({ "data": info })).into_response()
+}
+
+/// Mirrors a terminal's output into its screen until the process closes the PTY.
+async fn read_pty(app: Shared, id: String, mut master: tokio::fs::File, screen: std::sync::Arc<std::sync::Mutex<String>>) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match master.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let text = strip_ansi(&String::from_utf8_lossy(&buffer[..read]));
+                let mut held = screen.lock().unwrap_or_else(|poison| poison.into_inner());
+                held.push_str(&text);
+                if held.len() > 256 * 1024 {
+                    let mut cut = held.len() - 256 * 1024;
+                    while !held.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    held.drain(..cut);
+                }
+            }
+        }
+    }
+    let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(record) = ptys.get_mut(&id) {
+        record.info["status"] = json!("exited");
+        let code = record
+            .child
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten())
+            .and_then(|status| status.code());
+        if let Some(code) = code {
+            record.info["exitCode"] = json!(code);
+        }
+        record.child = None;
+        let tail = record.screen.lock().map(|screen| screen.len()).unwrap_or(0) as i64;
+        record.info["output"]["tail"] = json!(tail);
+    }
+}
+
+/// Drops CSI and OSC escapes, and the carriage returns of a PTY's line discipline.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{1b}' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    chars.next();
+                }
+            },
+            '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// `GET /api/experimental/session/{id}/terminal/read`: the terminal's screen, the last `lines` rows.
+async fn pty_read(
+    State(app): State<Shared>,
+    Path(session): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let found = {
+        let ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+        ptys.values().find(|record| record.session == session).map(|record| {
+            let info = record.info.clone();
+            let text = record.screen.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+            (info, text)
+        })
+    };
+    let Some((info, text)) = found else {
+        return Json(json!({ "data": Value::Null })).into_response();
+    };
+    let cols = info["size"]["cols"].as_i64().unwrap_or(80).max(1) as usize;
+    let rows = info["size"]["rows"].as_i64().unwrap_or(24).max(1) as usize;
+    let limit = query.get("lines").and_then(|value| value.parse::<usize>().ok()).unwrap_or(rows).min(rows);
+    let screen = screen_text(&text, cols, limit);
+    Json(json!({
+        "data": {
+            "ptyID": info["id"],
+            "title": info["title"],
+            "cwd": info["cwd"],
+            "foregroundProcess": info["foregroundProcess"],
+            "screen": {
+                "text": screen,
+                "cols": cols,
+                "rows": rows,
+                "cursor": { "x": 0, "y": rows.saturating_sub(1) },
+            },
+        },
+    }))
+    .into_response()
+}
+
+/// The last `rows` lines of `text`, each clipped to `cols` characters.
+fn screen_text(text: &str, cols: usize, rows: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(rows.max(1));
+    let mut out = String::new();
+    for line in &lines[start..] {
+        out.extend(line.chars().take(cols));
+        out.push('\n');
+    }
+    out
+}
+
+/// `GET /api/experimental/persistent-pty/{id}`.
+async fn pty_get(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
+    let info = app
+        .ptys
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&pty)
+        .map(|record| record.info.clone());
+    match info {
+        Some(info) => Json(json!({ "data": info })).into_response(),
+        None => not_found("terminal"),
+    }
+}
+
+/// `PUT /api/experimental/persistent-pty/{id}`: updates the title or size a client sees.
+async fn pty_update(State(app): State<Shared>, Path(pty): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(record) = ptys.get_mut(&pty) else { return not_found("terminal") };
+    if let Some(size) = input.get("size") {
+        if let (Some(cols), Some(rows)) = (size.get("cols").and_then(Value::as_i64), size.get("rows").and_then(Value::as_i64)) {
+            record.info["size"] = json!({ "cols": cols, "rows": rows });
+        }
+    }
+    if let Some(title) = input.get("title") {
+        record.info["userTitle"] = if title.is_null() { Value::Null } else { title.clone() };
+    }
+    Json(json!({ "data": record.info.clone() })).into_response()
+}
+
+/// `DELETE /api/experimental/persistent-pty/{id}`: stops the terminal and forgets it.
+async fn pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> StatusCode {
+    let record = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&pty);
+    let Some(mut record) = record else { return StatusCode::NOT_FOUND };
+    if let Some(child) = record.child.as_mut() {
+        let _ = child.start_kill();
+    }
+    StatusCode::NO_CONTENT
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -2428,6 +2825,52 @@ mod wire {
         }))
         .expect("the heap dump decodes");
         assert_eq!(dump.pid, 1);
+    }
+
+    /// Pairing, skill and terminal documents decode as the client's generated types.
+    #[test]
+    fn pairing_skill_and_terminal_shapes_match_the_generated_types() {
+        let code: opencode_api_types::PairingCode =
+            serde_json::from_value(json!({ "code": "ABCD1234", "expires_in": 300 })).expect("the code decodes");
+        assert_eq!(code.expires_in, 300);
+        let pairing: opencode_api_types::PairingSession =
+            serde_json::from_value(json!({ "token": "tok_1" })).expect("the session decodes");
+        assert_eq!(pairing.token, "tok_1");
+
+        let skill: opencode_api_types::SkillInfo = serde_json::from_value(json!({
+            "id": "demo", "name": "Demo", "description": "d", "autoinvoke": false,
+            "path": "/tmp/SKILL.md", "content": "body",
+        }))
+        .expect("the skill decodes");
+        assert_eq!(skill.content, "body");
+
+        let terminal: opencode_api_types::PersistentPtyInfo = serde_json::from_value(json!({
+            "id": "pty_1", "title": "T", "command": "/bin/sh", "args": [], "cwd": "/tmp",
+            "status": "running", "pid": 1, "sessionID": "ses_1", "userTitle": null,
+            "foregroundProcess": null, "size": { "cols": 80, "rows": 24 },
+            "output": { "head": 0, "tail": 0 },
+        }))
+        .expect("the terminal decodes");
+        assert_eq!(terminal.status, opencode_api_types::PtyStatus::Running);
+
+        let read: opencode_api_types::PersistentPtyReadResult = serde_json::from_value(json!({
+            "ptyID": "pty_1", "title": "T", "cwd": "/tmp", "foregroundProcess": null,
+            "screen": { "text": "hi\n", "cols": 80, "rows": 24, "cursor": { "x": 0, "y": 23 } },
+        }))
+        .expect("the terminal read decodes");
+        assert_eq!(read.screen.text, "hi\n");
+    }
+
+    /// The skill frontmatter split, the terminal screen window and the escape stripper.
+    #[test]
+    fn skill_and_terminal_helpers() {
+        let (fields, body) = crate::split_frontmatter("---\nname: Demo\ndescription: d\n---\n\nBody\n");
+        assert_eq!(fields.get("name").map(String::as_str), Some("Demo"));
+        assert_eq!(body, "Body\n");
+
+        assert_eq!(crate::screen_text("a\nb\nc\n", 5, 2), "b\nc\n");
+        assert_eq!(crate::strip_ansi("\u{1b}[31mred\u{1b}[0m\r\n"), "red\n");
+        assert!(crate::resolve_within(std::path::Path::new("/tmp"), "../etc/passwd").is_none());
     }
 
     #[test]

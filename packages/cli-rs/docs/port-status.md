@@ -2,14 +2,14 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**85 / 195 endpoints implemented.**
+**93 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
 `session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
 appended to an edit.
 
-## experimental (3/80)
+## experimental (9/80)
 
 - [ ] `GET /api/experimental/session/stats`
 - [ ] `POST /api/experimental/session/import`
@@ -36,16 +36,16 @@ appended to an edit.
 - [ ] `POST /api/experimental/fs/write`
 - [ ] `POST /api/experimental/fs/watch`
 - [ ] `DELETE /api/experimental/fs/watch`
-- [ ] `GET /api/experimental/skill/:skillID/file/*`
-- [ ] `GET /api/experimental/session/:sessionID/terminal/read`
+- [x] `GET /api/experimental/skill/:skillID/file/*`
+- [x] `GET /api/experimental/session/:sessionID/terminal/read`
 - [x] `GET /api/experimental/session/:sessionID/terminal`
-- [ ] `POST /api/experimental/session/:sessionID/terminal`
+- [x] `POST /api/experimental/session/:sessionID/terminal`
 - [ ] `POST /api/experimental/persistent-pty/shutdown`
 - [ ] `POST /api/experimental/persistent-pty/handoff`
-- [ ] `GET /api/experimental/persistent-pty/:ptyID`
-- [ ] `PUT /api/experimental/persistent-pty/:ptyID`
+- [x] `GET /api/experimental/persistent-pty/:ptyID`
+- [x] `PUT /api/experimental/persistent-pty/:ptyID`
 - [ ] `GET /api/experimental/persistent-pty/:ptyID/snapshot`
-- [ ] `DELETE /api/experimental/persistent-pty/:ptyID`
+- [x] `DELETE /api/experimental/persistent-pty/:ptyID`
 - [ ] `POST /api/experimental/persistent-pty/:ptyID/connect-token`
 - [ ] `GET /api/experimental/media/:hash`
 - [ ] `GET /api/experimental/blob`
@@ -259,9 +259,9 @@ appended to an edit.
 
 - [x] `GET /api/command`
 
-## connect (0/1)
+## connect (1/1)
 
-- [ ] `GET /auth/connect/:code`
+- [x] `GET /auth/connect/:code`
 
 ## event (1/1)
 
@@ -275,9 +275,9 @@ appended to an edit.
 
 - [x] `GET /api/info`
 
-## pair (0/1)
+## pair (1/1)
 
-- [ ] `POST /api/pair`
+- [x] `POST /api/pair`
 
 ## reference (1/1)
 
