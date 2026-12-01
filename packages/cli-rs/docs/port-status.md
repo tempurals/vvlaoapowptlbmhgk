@@ -2,7 +2,7 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**66 / 195 endpoints implemented.**
+**78 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
@@ -166,13 +166,13 @@ appended to an edit.
 - [x] `GET /api/vcs/branch`
 - [x] `GET /api/vcs/diff`
 
-## credential (0/5)
+## credential (5/5)
 
-- [ ] `GET /api/credential`
-- [ ] `POST /api/credential`
-- [ ] `PATCH /api/credential/:credentialID`
-- [ ] `POST /api/credential/:credentialID/activate`
-- [ ] `DELETE /api/credential/:credentialID`
+- [x] `GET /api/credential`
+- [x] `POST /api/credential`
+- [x] `PATCH /api/credential/:credentialID`
+- [x] `POST /api/credential/:credentialID/activate`
+- [x] `DELETE /api/credential/:credentialID`
 
 ## shell (5/5)
 
@@ -189,19 +189,19 @@ appended to an edit.
 - [x] `PATCH /api/permission/saved/:id`
 - [x] `DELETE /api/permission/saved/:id`
 
-## plugin (1/4)
+## plugin (4/4)
 
 - [x] `GET /api/plugin`
-- [ ] `GET /api/plugin/gui`
-- [ ] `POST /api/plugin/check`
-- [ ] `POST /api/plugin/update`
+- [x] `GET /api/plugin/gui`
+- [x] `POST /api/plugin/check`
+- [x] `POST /api/plugin/update`
 
-## worktree (0/4)
+## worktree (4/4)
 
-- [ ] `GET /api/worktree`
-- [ ] `POST /api/worktree`
-- [ ] `DELETE /api/worktree`
-- [ ] `POST /api/worktree/refresh`
+- [x] `GET /api/worktree`
+- [x] `POST /api/worktree`
+- [x] `DELETE /api/worktree`
+- [x] `POST /api/worktree/refresh`
 
 ## debug (0/3)
 

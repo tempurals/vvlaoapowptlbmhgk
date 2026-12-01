@@ -190,6 +190,42 @@ While a tool shell runs, the composer's Shell tab and the output dialog follow i
 `session.tool.progress` carries `metadata.shellID`, which is what `crates/tui/src/routes/session/tools/shell.rs` reads
 to poll the same file.
 
+## Worktrees, credentials and plugins
+
+Worktrees are real `git worktree` operations. `GET /api/worktree` lists the porcelain output, `POST /api/worktree`
+adds one (creating the branch unless it exists, or checking the existing one out, into `<parent>/.opencode/worktrees/
+<name>` when no directory is given), `DELETE` removes it with `--force` when asked, and `POST /api/worktree/refresh`
+prunes stale records.
+
+```
+GET  /api/worktree            -> [{"directory":"/data/gitprobe"}]
+POST /api/worktree {"name":"probe"}
+                              -> {"directory":"/data/.opencode/worktrees/probe"}
+GET  /api/worktree            -> two entries
+DELETE ...?directory=…&force=true -> 204
+GET  /api/worktree            -> [{"directory":"/data/gitprobe"}]
+POST /api/worktree/refresh    -> 204
+```
+
+Credentials are in-memory `CredentialEntry` documents (no secret store yet): create deactivates the integration's
+other credentials when `activate` is true, update renames, activate switches, delete forgets.
+
+```
+POST /api/credential {"integrationID":"flama","label":"test key",
+                      "value":{"type":"key","key":"sk-test"},"activate":true}
+  -> {"data":{"id":"crd_b572…","integrationID":"flama","label":"test key","active":true,
+              "value":{"type":"key","key":"sk-test"}}}
+PATCH /api/credential/{id} {"label":"renamed"} -> 204
+POST  /api/credential/{id}/activate            -> 204
+DELETE /api/credential/{id}                    -> 204, list now {"data":[]}
+```
+
+Plugins: this server loads no external plugins, so `POST /api/plugin/check` answers an empty list,
+`POST /api/plugin/update` is accepted, and `GET /api/plugin/gui?id=…` is a 404 for a plugin that is not there.
+
+Pinned by `wire::worktree_credential_and_plugin_shapes_match_the_generated_types` (key, OAuth and external
+credential variants; worktree, check and bundle documents).
+
 ## Test rig
 
 ```sh

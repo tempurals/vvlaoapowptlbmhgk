@@ -58,6 +58,8 @@ pub(crate) struct App {
     pub(crate) mcp: tokio::sync::Mutex<McpState>,
     /// The shells this server started, by id, for the terminal panes and the composer.
     pub(crate) shells: std::sync::Mutex<HashMap<String, ShellRecord>>,
+    /// The credentials the user stored, as `CredentialEntry` documents. In memory: the port keeps no secret store yet.
+    pub(crate) credentials: std::sync::Mutex<Vec<Value>>,
 }
 
 /// One started shell: its `ShellInfo` document, the file its output goes to, and the child while it runs.
@@ -111,6 +113,7 @@ async fn main() -> std::io::Result<()> {
         http: opencode_core::provider::client(),
         mcp: tokio::sync::Mutex::new(mcp),
         shells: std::sync::Mutex::new(HashMap::new()),
+        credentials: std::sync::Mutex::new(Vec::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -221,6 +224,20 @@ fn router(app: Shared) -> Router {
         .route("/api/model/default", get(model_default))
         .route("/api/integration", get(located_list))
         .route("/api/plugin", get(located_list))
+        .route("/api/plugin/gui", get(plugin_gui))
+        .route("/api/plugin/check", axum::routing::post(plugin_check))
+        .route("/api/plugin/update", axum::routing::post(plugin_update))
+        .route("/api/credential", get(credential_list).post(credential_create))
+        .route(
+            "/api/credential/{credential}",
+            axum::routing::patch(credential_update).delete(credential_remove),
+        )
+        .route("/api/credential/{credential}/activate", axum::routing::post(credential_activate))
+        .route(
+            "/api/worktree",
+            get(worktree_list).post(worktree_create).delete(worktree_remove),
+        )
+        .route("/api/worktree/refresh", axum::routing::post(worktree_refresh))
         .route("/api/command", get(located_list))
         .route("/api/form", get(located_list))
         .route("/api/mcp", get(mcp_list))
@@ -1585,6 +1602,229 @@ async fn vcs_diff(State(app): State<Shared>, Query(query): Query<HashMap<String,
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
 
+/// `CredentialListOutput`: the stored credentials, in `data` mode.
+async fn credential_list(State(app): State<Shared>) -> Json<Value> {
+    let data = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+    Json(json!({ "data": data }))
+}
+
+/// `POST /api/credential`: stores one credential. Activating it deactivates the other credentials of the same
+/// integration, as a provider uses one credential at a time.
+async fn credential_create(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(value) = input.get("value").filter(|value| value.get("type").and_then(Value::as_str).is_some()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "value with a type is required" }))).into_response();
+    };
+    let Some(integration) = input.get("integrationID").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "integrationID is required" }))).into_response();
+    };
+    let kind = value["type"].as_str().unwrap_or_default();
+    let id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| opencode_core::session::id("crd"));
+    let label = input
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{integration} {kind}"));
+    let activate = input.get("activate").and_then(Value::as_bool).unwrap_or(true);
+
+    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+    if activate {
+        for entry in credentials.iter_mut() {
+            if entry["integrationID"] == json!(integration) {
+                entry["active"] = json!(false);
+            }
+        }
+    }
+    let entry = json!({
+        "id": id,
+        "integrationID": integration,
+        "label": label,
+        "active": activate,
+        "value": value,
+    });
+    credentials.push(entry.clone());
+    Json(json!({ "data": entry })).into_response()
+}
+
+/// `PATCH /api/credential/{id}`: renames a credential.
+async fn credential_update(
+    State(app): State<Shared>,
+    Path(credential): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let label = body
+        .map(|Json(value)| value)
+        .unwrap_or(Value::Null)
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(entry) = credentials.iter_mut().find(|entry| entry["id"] == json!(credential)) else {
+        return not_found("credential");
+    };
+    if let Some(label) = label {
+        entry["label"] = json!(label);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /api/credential/{id}/activate`: makes it the integration's active credential.
+async fn credential_activate(State(app): State<Shared>, Path(credential): Path<String>) -> Response {
+    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(integration) = credentials
+        .iter()
+        .find(|entry| entry["id"] == json!(credential))
+        .and_then(|entry| entry["integrationID"].as_str().map(str::to_string))
+    else {
+        return not_found("credential");
+    };
+    for entry in credentials.iter_mut() {
+        let same = entry["integrationID"] == json!(integration);
+        entry["active"] = json!(same && entry["id"] == json!(credential));
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `DELETE /api/credential/{id}`.
+async fn credential_remove(State(app): State<Shared>, Path(credential): Path<String>) -> StatusCode {
+    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+    let before = credentials.len();
+    credentials.retain(|entry| entry["id"] != json!(credential));
+    if credentials.len() == before { StatusCode::NOT_FOUND } else { StatusCode::NO_CONTENT }
+}
+
+/// `PluginGuiOutput`: no plugin runs in this server, so a bundle request has nothing to return.
+async fn plugin_gui(Query(query): Query<HashMap<String, String>>) -> Response {
+    let id = query.get("id").map(String::as_str).unwrap_or_default();
+    (StatusCode::NOT_FOUND, Json(json!({ "error": format!("plugin {id} not found") }))).into_response()
+}
+
+/// `POST /api/plugin/check`: the external plugins this server knows about. None are loaded yet.
+async fn plugin_check(State(app): State<Shared>, body: Option<Json<Value>>) -> Json<Value> {
+    let _ = body;
+    Json(json!({ "location": { "directory": app.directory }, "data": [] }))
+}
+
+/// `POST /api/plugin/update`: updates the named external plugins. None are loaded, so the call is accepted.
+async fn plugin_update(body: Option<Json<Value>>) -> StatusCode {
+    let _ = body;
+    StatusCode::NO_CONTENT
+}
+
+/// `WorktreeListOutput`: the repository's worktrees, the main one included.
+async fn worktree_list(State(app): State<Shared>) -> Json<Value> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(&app.directory)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .await;
+    let mut data = Vec::new();
+    if let Ok(output) = output {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Some(directory) = line.strip_prefix("worktree ") {
+                    data.push(json!({ "directory": directory }));
+                }
+            }
+        }
+    }
+    Json(Value::Array(data))
+}
+
+/// `POST /api/worktree`: adds a worktree through `git worktree add`. Without a branch one is minted from the name; a
+/// branch that already exists is checked out instead of created.
+async fn worktree_create(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let name = input.get("name").and_then(Value::as_str);
+    let requested_branch = input.get("branch").and_then(Value::as_str);
+    let branch = requested_branch
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("opencode/{}", name.unwrap_or("worktree")));
+    let directory = input.get("directory").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
+        let main = std::path::Path::new(&app.directory);
+        let parent = main.parent().unwrap_or(main);
+        let slug: String = name
+            .unwrap_or(&branch)
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '-' })
+            .collect();
+        parent.join(".opencode").join("worktrees").join(slug).to_string_lossy().into_owned()
+    });
+    if let Some(parent) = std::path::Path::new(&directory).parent() {
+        if let Err(error) = tokio::fs::create_dir_all(parent).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+        }
+    }
+
+    let exists = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(&app.directory)
+        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .status()
+        .await
+        .map(|status| status.success())
+        .unwrap_or(false);
+    let mut command = tokio::process::Command::new("git");
+    command.arg("-C").arg(&app.directory).arg("worktree").arg("add");
+    if !exists {
+        command.arg("-b").arg(&branch);
+    }
+    command.arg(&directory);
+    if exists {
+        command.arg(&branch);
+    } else if let Some(from) = input.get("from").and_then(Value::as_str) {
+        command.arg(from);
+    }
+    match command.output().await {
+        Ok(output) if output.status.success() => Json(json!({ "directory": directory })).into_response(),
+        Ok(output) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": String::from_utf8_lossy(&output.stderr).trim() })),
+        )
+            .into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `DELETE /api/worktree`: removes a worktree, forcing it when asked, and prunes the record.
+async fn worktree_remove(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let Some(directory) = query.get("directory") else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "directory is required" }))).into_response();
+    };
+    let force = query.get("force").map(String::as_str) == Some("true");
+    let mut command = tokio::process::Command::new("git");
+    command.arg("-C").arg(&app.directory).arg("worktree").arg("remove");
+    if force {
+        command.arg("--force");
+    }
+    command.arg(directory);
+    match command.output().await {
+        Ok(output) if output.status.success() => StatusCode::NO_CONTENT.into_response(),
+        Ok(output) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": String::from_utf8_lossy(&output.stderr).trim() })),
+        )
+            .into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `POST /api/worktree/refresh`: forgets worktrees whose directories are gone.
+async fn worktree_refresh(State(app): State<Shared>) -> StatusCode {
+    let _ = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(&app.directory)
+        .args(["worktree", "prune"])
+        .output()
+        .await;
+    StatusCode::NO_CONTENT
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -1785,6 +2025,42 @@ mod wire {
                 .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
             assert_eq!(decoded.tag(), kind);
         }
+    }
+
+    /// Worktree, credential and plugin documents the new endpoints return decode as the client's generated types.
+    #[test]
+    fn worktree_credential_and_plugin_shapes_match_the_generated_types() {
+        let worktrees: opencode_api_types::WorktreeList =
+            serde_json::from_value(json!([{ "directory": "/tmp/wt", "strategy": "git" }])).expect("worktrees decode");
+        assert_eq!(worktrees.len(), 1);
+        let created: opencode_api_types::WorktreeInfo =
+            serde_json::from_value(json!({ "directory": "/tmp/wt" })).expect("a worktree decodes");
+        assert_eq!(created.directory.0, "/tmp/wt");
+
+        for value in [
+            json!({ "type": "key", "key": "sk-1" }),
+            json!({ "type": "oauth", "methodID": "m", "refresh": "r", "access": "a", "expires": 1 }),
+            json!({ "type": "external", "methodID": "m" }),
+        ] {
+            let entry = json!({
+                "id": "crd_1", "integrationID": "flama", "label": "l", "active": true, "value": value
+            });
+            let decoded: opencode_api_types::CredentialEntry =
+                serde_json::from_value(entry).expect("a credential decodes");
+            assert_eq!(decoded.id.as_str(), "crd_1");
+        }
+        let credentials: opencode_api_types::CredentialListOutput =
+            serde_json::from_value(json!([])).expect("the credential list decodes");
+        assert!(credentials.is_empty());
+
+        let check: opencode_api_types::PluginCheckOutput =
+            serde_json::from_value(json!({ "location": { "directory": "/tmp" }, "data": [] }))
+                .expect("plugin check decodes");
+        assert!(check.data.is_empty());
+        let bundle: opencode_api_types::PluginGuiBundle =
+            serde_json::from_value(json!({ "code": "", "revision": "0", "options": {} }))
+                .expect("a plugin bundle decodes");
+        assert_eq!(bundle.revision, "0");
     }
 
     #[test]
