@@ -1,0 +1,292 @@
+# Rust server port status
+
+Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
+
+**50 / 195 endpoints implemented.**
+
+A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
+`write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
+`session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
+appended to an edit.
+
+## experimental (3/80)
+
+- [ ] `GET /api/experimental/session/stats`
+- [ ] `POST /api/experimental/session/import`
+- [ ] `GET /api/experimental/session/:sessionID/export`
+- [ ] `POST /api/experimental/session/:sessionID/skill`
+- [ ] `POST /api/experimental/session/:sessionID/wait`
+- [ ] `GET /api/experimental/session/:sessionID/instructions/entries`
+- [ ] `PUT /api/experimental/session/:sessionID/instructions/entries/:key`
+- [ ] `DELETE /api/experimental/session/:sessionID/instructions/entries/:key`
+- [ ] `GET /api/experimental/session/:sessionID/log`
+- [ ] `POST /api/experimental/generate/text`
+- [ ] `POST /api/experimental/generate/image`
+- [ ] `POST /api/experimental/generate/video`
+- [ ] `GET /api/experimental/generate/video/:id`
+- [ ] `POST /api/experimental/generate/decisions`
+- [ ] `GET /api/experimental/voice/models`
+- [ ] `POST /api/experimental/voice/session`
+- [ ] `POST /api/experimental/integration/wellknown`
+- [ ] `PUT /api/experimental/mcp/:server`
+- [ ] `DELETE /api/experimental/mcp/:server`
+- [ ] `POST /api/experimental/mcp/:server/connect`
+- [ ] `POST /api/experimental/mcp/:server/disconnect`
+- [ ] `POST /api/experimental/client-mcp/token`
+- [ ] `POST /api/experimental/fs/write`
+- [ ] `POST /api/experimental/fs/watch`
+- [ ] `DELETE /api/experimental/fs/watch`
+- [ ] `GET /api/experimental/skill/:skillID/file/*`
+- [ ] `GET /api/experimental/session/:sessionID/terminal/read`
+- [x] `GET /api/experimental/session/:sessionID/terminal`
+- [ ] `POST /api/experimental/session/:sessionID/terminal`
+- [ ] `POST /api/experimental/persistent-pty/shutdown`
+- [ ] `POST /api/experimental/persistent-pty/handoff`
+- [ ] `GET /api/experimental/persistent-pty/:ptyID`
+- [ ] `PUT /api/experimental/persistent-pty/:ptyID`
+- [ ] `GET /api/experimental/persistent-pty/:ptyID/snapshot`
+- [ ] `DELETE /api/experimental/persistent-pty/:ptyID`
+- [ ] `POST /api/experimental/persistent-pty/:ptyID/connect-token`
+- [ ] `GET /api/experimental/media/:hash`
+- [ ] `GET /api/experimental/blob`
+- [ ] `POST /api/experimental/blob`
+- [ ] `GET /api/experimental/blob/:blobID`
+- [ ] `GET /api/experimental/blob/:blobID/content`
+- [ ] `PATCH /api/experimental/blob/:blobID`
+- [ ] `DELETE /api/experimental/blob/:blobID`
+- [ ] `GET /api/experimental/browser/tunnel`
+- [ ] `POST /api/experimental/automation`
+- [ ] `GET /api/experimental/automation`
+- [ ] `GET /api/experimental/automation/:automationID`
+- [ ] `POST /api/experimental/automation/:automationID/pause`
+- [ ] `POST /api/experimental/automation/:automationID/resume`
+- [ ] `DELETE /api/experimental/automation/:automationID`
+- [ ] `GET /api/experimental/artifacts/providers`
+- [ ] `GET /api/experimental/artifacts`
+- [ ] `POST /api/experimental/artifacts`
+- [ ] `GET /api/experimental/artifacts/:artifactID`
+- [ ] `PATCH /api/experimental/artifacts/:artifactID`
+- [ ] `DELETE /api/experimental/artifacts/:artifactID`
+- [ ] `GET /api/experimental/artifacts/:artifactID/view/*`
+- [x] `GET /api/experimental/job`
+- [ ] `POST /api/experimental/job/:id/cancel`
+- [ ] `GET /api/experimental/machine`
+- [ ] `POST /api/experimental/machine`
+- [ ] `DELETE /api/experimental/machine/:name`
+- [ ] `GET /api/experimental/push`
+- [ ] `PUT /api/experimental/push/device/:deviceID`
+- [ ] `DELETE /api/experimental/push/device/:deviceID`
+- [ ] `PATCH /api/experimental/push/device/:deviceID`
+- [ ] `PUT /api/experimental/push/device/:deviceID/session/:sessionID`
+- [ ] `DELETE /api/experimental/push/device/:deviceID/session/:sessionID`
+- [ ] `PUT /api/experimental/push/session/:sessionID`
+- [ ] `DELETE /api/experimental/push/session/:sessionID`
+- [ ] `PUT /api/experimental/push/settings`
+- [ ] `POST /api/experimental/space/write`
+- [ ] `POST /api/experimental/space/sync`
+- [ ] `POST /api/experimental/space/subscribe`
+- [ ] `POST /api/experimental/space/unsubscribe`
+- [ ] `POST /api/experimental/space/reset`
+- [x] `GET /api/experimental/migration/v1`
+- [ ] `GET /api/experimental/usage/limits`
+- [ ] `GET /api/experimental/flag`
+- [ ] `PATCH /api/experimental/config`
+
+## session (22/39)
+
+- [x] `GET /api/session`
+- [x] `POST /api/session`
+- [x] `GET /api/session/active`
+- [x] `GET /api/session/:sessionID`
+- [x] `DELETE /api/session/:sessionID`
+- [x] `POST /api/session/:sessionID/fork`
+- [x] `POST /api/session/:sessionID/agent`
+- [x] `POST /api/session/:sessionID/model`
+- [x] `PATCH /api/session/:sessionID`
+- [ ] `POST /api/session/:sessionID/move`
+- [x] `POST /api/session/:sessionID/prompt`
+- [ ] `POST /api/session/:sessionID/command`
+- [ ] `POST /api/session/:sessionID/synthetic`
+- [ ] `POST /api/session/:sessionID/shell`
+- [ ] `POST /api/session/:sessionID/compact`
+- [x] `POST /api/session/:sessionID/revert/stage`
+- [x] `DELETE /api/session/:sessionID/revert`
+- [x] `POST /api/session/:sessionID/revert/commit`
+- [ ] `GET /api/session/:sessionID/context`
+- [ ] `GET /api/session/:sessionID/diff`
+- [x] `GET /api/session/:sessionID/inbox`
+- [ ] `DELETE /api/session/:sessionID/inbox/:inboxID`
+- [ ] `PATCH /api/session/:sessionID/inbox/:inboxID`
+- [ ] `POST /api/session/:sessionID/generate`
+- [x] `POST /api/session/:sessionID/interrupt`
+- [ ] `POST /api/session/:sessionID/background`
+- [x] `GET /api/session/:sessionID/message/:messageID`
+- [x] `GET /api/session/:sessionID/form`
+- [ ] `POST /api/session/:sessionID/form`
+- [ ] `GET /api/session/:sessionID/form/:formID`
+- [ ] `POST /api/session/:sessionID/form/:formID/reply`
+- [ ] `DELETE /api/session/:sessionID/form/:formID`
+- [x] `PUT /api/session/:sessionID/environment`
+- [x] `POST /api/session/:sessionID/view`
+- [x] `GET /api/session/:sessionID/message`
+- [ ] `POST /api/session/:sessionID/permission`
+- [x] `GET /api/session/:sessionID/permission`
+- [ ] `GET /api/session/:sessionID/permission/:requestID`
+- [x] `POST /api/session/:sessionID/permission/:requestID/reply`
+
+## integration (1/11)
+
+- [x] `GET /api/integration`
+- [ ] `GET /api/integration/:integrationID`
+- [ ] `POST /api/integration/:integrationID/connect/key`
+- [ ] `POST /api/integration/:integrationID/connect/external`
+- [ ] `POST /api/integration/:integrationID/connect/oauth`
+- [ ] `GET /api/integration/:integrationID/connect/oauth/:attemptID`
+- [ ] `POST /api/integration/:integrationID/connect/oauth/:attemptID/complete`
+- [ ] `DELETE /api/integration/:integrationID/connect/oauth/:attemptID`
+- [ ] `POST /api/integration/:integrationID/connect/command`
+- [ ] `GET /api/integration/:integrationID/connect/command/:attemptID`
+- [ ] `DELETE /api/integration/:integrationID/connect/command/:attemptID`
+
+## pty (0/6)
+
+- [ ] `GET /api/pty`
+- [ ] `POST /api/pty`
+- [ ] `GET /api/pty/:ptyID`
+- [ ] `PUT /api/pty/:ptyID`
+- [ ] `DELETE /api/pty/:ptyID`
+- [ ] `POST /api/pty/:ptyID/connect-token`
+
+## vcs (1/6)
+
+- [ ] `POST /api/vcs/init`
+- [x] `GET /api/vcs`
+- [ ] `GET /api/vcs/base`
+- [ ] `GET /api/vcs/status`
+- [ ] `GET /api/vcs/branch`
+- [ ] `GET /api/vcs/diff`
+
+## credential (0/5)
+
+- [ ] `GET /api/credential`
+- [ ] `POST /api/credential`
+- [ ] `PATCH /api/credential/:credentialID`
+- [ ] `POST /api/credential/:credentialID/activate`
+- [ ] `DELETE /api/credential/:credentialID`
+
+## shell (1/5)
+
+- [x] `GET /api/shell`
+- [ ] `POST /api/shell`
+- [ ] `GET /api/shell/:id`
+- [ ] `GET /api/shell/:id/output`
+- [ ] `DELETE /api/shell/:id`
+
+## permission (2/4)
+
+- [x] `GET /api/permission/request`
+- [x] `GET /api/permission/saved`
+- [ ] `PATCH /api/permission/saved/:id`
+- [ ] `DELETE /api/permission/saved/:id`
+
+## plugin (1/4)
+
+- [x] `GET /api/plugin`
+- [ ] `GET /api/plugin/gui`
+- [ ] `POST /api/plugin/check`
+- [ ] `POST /api/plugin/update`
+
+## worktree (0/4)
+
+- [ ] `GET /api/worktree`
+- [ ] `POST /api/worktree`
+- [ ] `DELETE /api/worktree`
+- [ ] `POST /api/worktree/refresh`
+
+## debug (0/3)
+
+- [ ] `POST /api/debug/heap-dump`
+- [ ] `GET /api/debug/location`
+- [ ] `DELETE /api/debug/location`
+
+## fs (3/3)
+
+- [x] `GET /api/fs/read/*`
+- [x] `GET /api/fs/list`
+- [x] `GET /api/fs/find`
+
+## agent (1/2)
+
+- [x] `GET /api/agent`
+- [ ] `GET /api/agent/:agentID`
+
+## config (1/2)
+
+- [x] `GET /api/config`
+- [ ] `GET /api/config/shell`
+
+## location (1/2)
+
+- [x] `GET /api/location`
+- [ ] `POST /api/location/reload`
+
+## mcp (2/2)
+
+- [x] `GET /api/mcp`
+- [x] `GET /api/mcp/resource`
+
+## model (2/2)
+
+- [x] `GET /api/model`
+- [x] `GET /api/model/default`
+
+## project (1/2)
+
+- [x] `GET /api/project`
+- [ ] `PATCH /api/project/:projectID`
+
+## provider (1/2)
+
+- [x] `GET /api/provider`
+- [ ] `GET /api/provider/:providerID`
+
+## websearch (0/2)
+
+- [ ] `GET /api/websearch/provider`
+- [ ] `POST /api/websearch`
+
+## command (1/1)
+
+- [x] `GET /api/command`
+
+## connect (0/1)
+
+- [ ] `GET /auth/connect/:code`
+
+## event (1/1)
+
+- [x] `GET /api/event`
+
+## form (1/1)
+
+- [x] `GET /api/form`
+
+## info (1/1)
+
+- [x] `GET /api/info`
+
+## pair (0/1)
+
+- [ ] `POST /api/pair`
+
+## reference (1/1)
+
+- [x] `GET /api/reference`
+
+## rpc (1/1)
+
+- [x] `POST /api/rpc/:rpcID/:method`
+
+## skill (1/1)
+
+- [x] `GET /api/skill`

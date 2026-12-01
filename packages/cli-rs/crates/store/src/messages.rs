@@ -1031,8 +1031,6 @@ impl State {
 
     /// Applies a streaming delta: it appends to the part it names.
     pub(crate) fn apply_delta(&mut self, delta: Delta<'_>) {
-        if let Delta::Text { session, message, delta } = &delta {
-        }
         self.event_seq = None;
         match delta {
             Delta::Text { session, message, delta } => {

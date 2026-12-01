@@ -103,8 +103,6 @@ async fn fetch_head(head: &Head, remote: &Remote) -> Result<HeadPages, Error> {
         ..Default::default()
     };
     let newest = remote.client().message_list(&input).await.map_err(Error::new)?;
-    for item in &newest.data {
-    }
     let mut data = newest.data;
     let mut next = newest.cursor.next.flatten();
     // More than one page arrived while its events were missed, so messages lie between the newest page and the

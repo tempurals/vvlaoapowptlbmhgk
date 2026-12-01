@@ -232,6 +232,10 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/revert", axum::routing::delete(revert_clear))
         .route("/api/session/{id}/revert/commit", axum::routing::post(revert_commit))
         .route("/api/session/{id}/permission", get(permission_list))
+        .route("/api/session/{id}/view", axum::routing::post(session_view))
+        .route("/api/session/{id}/inbox", get(session_inbox))
+        .route("/api/permission/request", get(located_list))
+        .route("/api/permission/saved", get(data_list))
         .route("/api/session/{id}/permission/{request}/reply", axum::routing::post(permission_reply))
         .route("/api/experimental/migration/v1", get(migration_status))
         .route("/api/session/{id}/form", get(located_list))
@@ -700,6 +704,21 @@ async fn switch_agent(State(app): State<Shared>, Path(id): Path<String>, body: O
         Ok(None) => not_found("session"),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
+}
+
+/// `POST /api/session/{id}/view`: the client reports that it looked at a session. Nothing is stored yet.
+async fn session_view() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+/// `SessionInboxListOutput`: prompts waiting for the session. This port runs a prompt immediately, so nothing queues.
+async fn session_inbox() -> Json<Value> {
+    Json(json!({ "data": [] }))
+}
+
+/// A list endpoint whose reply is `{data: …}` only.
+async fn data_list() -> Json<Value> {
+    Json(json!({ "data": [] }))
 }
 
 /// `PUT /api/session/{id}/environment`: the client uploads the environment a prompt runs in before sending it. The

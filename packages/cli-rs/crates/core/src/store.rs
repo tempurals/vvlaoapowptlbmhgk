@@ -572,6 +572,40 @@ mod tests {
         assert!(store.commit_revert(&id).await.unwrap().is_none(), "nothing staged, nothing to commit");
     }
 
+    /// Throughput of the two operations a turn depends on: appending a message, and reading a page of a long
+    /// transcript. Run with `cargo test -p opencode-core --release -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "throughput measurement"]
+    async fn pages_a_long_transcript() {
+        let (store, _dir) = store();
+        let session = Session::new("/tmp/project");
+        let id = session.id.clone();
+        store.create(session).await.unwrap();
+
+        let start = std::time::Instant::now();
+        for index in 0..10_000 {
+            store.append(&id, Message::user(format!("message {index}"))).await.unwrap();
+        }
+        let appended = start.elapsed();
+        println!("10k appends: {appended:?} ({:.0}/s)", 10_000.0 / appended.as_secs_f64());
+
+        let read = std::time::Instant::now();
+        let (page, next) = store.message_page(&id, Some(500), None, None, None).await;
+        println!("page of 500 from 10k: {:?} ({} rows, next={:?})", read.elapsed(), page.len(), next.is_some());
+        assert_eq!(page.len(), 500);
+
+        let walk = std::time::Instant::now();
+        let mut cursor = next;
+        let mut rows = page.len();
+        while let Some(at) = cursor {
+            let (page, next) = store.message_page(&id, Some(500), None, Some(&at), None).await;
+            rows += page.len();
+            cursor = next;
+        }
+        println!("walked {rows} rows in {:?}", walk.elapsed());
+        assert_eq!(rows, 10_000);
+    }
+
     #[tokio::test]
     async fn imports_the_json_store_once() {
         let dir = std::env::temp_dir().join(format!("oc-import-{}", std::process::id()));

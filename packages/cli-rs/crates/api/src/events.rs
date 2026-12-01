@@ -362,7 +362,9 @@ impl<E: Event, S: Source<E>> Runner<E, S> {
             batch.push(event);
         }
         match self.batches.try_send(batch) {
-            Ok(()) => None,
+            Ok(()) => {
+                None
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => Some(End::Stopped),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 Some(End::Failed { error: "Event queue full".to_owned(), connected_at, forced: false })
