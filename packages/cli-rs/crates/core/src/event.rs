@@ -356,6 +356,18 @@ pub fn tool_progress(
     )
 }
 
+
+/// `filesystem.changed`: a watched path changed. `file` is relative to the location when it is inside it.
+pub fn filesystem_changed(sequencer: &Sequencer, location: &str, file: &str, event: &str) -> Value {
+    let mut value = envelope(sequencer, "filesystem.changed", location, json!({ "file": file, "event": event }));
+    value.as_object_mut().map(|object| {
+        // `FilesystemChanged` has no durable field.
+        object.remove("durable");
+        object.insert("location".into(), json!({ "directory": location }));
+    });
+    value
+}
+
 /// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
 /// prompt submitted before it arrives waits.
 pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {

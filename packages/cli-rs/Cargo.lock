@@ -1393,6 +1393,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "notify",
  "opencode-api-types",
  "opencode-core",
  "opencode-local",

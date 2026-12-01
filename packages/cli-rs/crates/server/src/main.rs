@@ -12,6 +12,7 @@ use axum::Json;
 
 mod pty;
 
+use notify::Watcher;
 use tokio::io::AsyncReadExt;
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -73,6 +74,8 @@ pub(crate) struct App {
     pub(crate) pairings: std::sync::Mutex<HashMap<String, f64>>,
     /// The persistent terminals this server started, by id.
     pub(crate) ptys: std::sync::Mutex<HashMap<String, PtyRecord>>,
+    /// The paths a client asked to watch, keyed by resolved path. Dropping the watcher unregisters it.
+    pub(crate) watches: std::sync::Mutex<HashMap<String, notify::RecommendedWatcher>>,
 }
 
 /// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
@@ -147,6 +150,7 @@ async fn main() -> std::io::Result<()> {
         credentials: std::sync::Mutex::new(Vec::new()),
         pairings: std::sync::Mutex::new(HashMap::new()),
         ptys: std::sync::Mutex::new(HashMap::new()),
+        watches: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -279,6 +283,11 @@ fn router(app: Shared) -> Router {
         .route("/api/mcp/resource", get(mcp_resources))
         .route("/api/skill", get(skill_list))
         .route("/api/experimental/skill/{skill}/file/{*path}", get(skill_file))
+        .route("/api/experimental/fs/write", axum::routing::post(fs_write))
+        .route(
+            "/api/experimental/fs/watch",
+            axum::routing::post(fs_watch).delete(fs_unwatch),
+        )
         .route("/api/pair", axum::routing::post(server_pair))
         .route("/auth/connect/{code}", get(server_connect))
         .route("/api/experimental/session/{id}/terminal", get(pty_list).post(pty_create))
@@ -2536,6 +2545,109 @@ async fn pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> Statu
     StatusCode::NO_CONTENT
 }
 
+/// The directory a request names in its query, from `location[directory]` or a plain `location`.
+fn query_directory(query: &HashMap<String, String>) -> Option<String> {
+    query
+        .get("location[directory]")
+        .or_else(|| query.get("location"))
+        .filter(|directory| !directory.is_empty())
+        .cloned()
+}
+
+/// `POST /api/experimental/fs/write`: writes the raw body to `path`, relative to the location when it is not absolute.
+async fn fs_write(
+    State(app): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(path) = query.get("path").filter(|path| !path.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path is required" }))).into_response();
+    };
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+    let file = resolve_path(&directory, path);
+    if let Some(parent) = file.parent() {
+        if let Err(error) = tokio::fs::create_dir_all(parent).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+        }
+    }
+    if let Err(error) = tokio::fs::write(&file, &body).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+    Json(json!({
+        "location": { "directory": directory },
+        "data": { "path": file.to_string_lossy() },
+    }))
+    .into_response()
+}
+
+/// `path` relative to `directory`, or absolute when it already is.
+fn resolve_path(directory: &str, path: &str) -> std::path::PathBuf {
+    let candidate = std::path::Path::new(path);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::path::Path::new(directory).join(candidate)
+    }
+}
+
+/// `POST /api/experimental/fs/watch`: starts an inotify watch that publishes `filesystem.changed` for what it sees.
+async fn fs_watch(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(path) = input.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path is required" }))).into_response();
+    };
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+    let target = resolve_path(&directory, path);
+    if !target.exists() {
+        return not_found("watch path");
+    }
+    let key = target.to_string_lossy().into_owned();
+    if app.watches.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&key) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
+    let weak = std::sync::Arc::downgrade(&app);
+    let location = directory.clone();
+    let watcher = notify::recommended_watcher(move |result: Result<notify::Event, notify::Error>| {
+        let Ok(event) = result else { return };
+        let kind = match event.kind {
+            notify::EventKind::Create(_) => "add",
+            notify::EventKind::Remove(_) => "unlink",
+            notify::EventKind::Modify(_) => "change",
+            _ => return,
+        };
+        let Some(app) = weak.upgrade() else { return };
+        for path in event.paths {
+            let file = path.strip_prefix(std::path::Path::new(&location)).map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            let _ = app.bus.send(opencode_core::event::filesystem_changed(&app.sequencer, &location, &file, kind));
+        }
+    });
+    let mut watcher = match watcher {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": error.to_string() }))).into_response()
+        }
+    };
+    let mode = if target.is_dir() { notify::RecursiveMode::Recursive } else { notify::RecursiveMode::NonRecursive };
+    if let Err(error) = watcher.watch(&target, mode) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+    app.watches.lock().unwrap_or_else(|poison| poison.into_inner()).insert(key, watcher);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `DELETE /api/experimental/fs/watch`: stops the watch for `path`.
+async fn fs_unwatch(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(path) = input.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path is required" }))).into_response();
+    };
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+    let key = resolve_path(&directory, path).to_string_lossy().into_owned();
+    app.watches.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&key);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -2871,6 +2983,32 @@ mod wire {
         assert_eq!(crate::screen_text("a\nb\nc\n", 5, 2), "b\nc\n");
         assert_eq!(crate::strip_ansi("\u{1b}[31mred\u{1b}[0m\r\n"), "red\n");
         assert!(crate::resolve_within(std::path::Path::new("/tmp"), "../etc/passwd").is_none());
+    }
+
+    /// The filesystem write response and the change event decode as the client's generated types, and the path
+    /// helpers resolve the way the endpoints use them.
+    #[test]
+    fn fs_write_and_watch_shapes_match_the_generated_types() {
+        use opencode_core::event::*;
+
+        let output: opencode_api_types::ExperimentalFileWriteOutput = serde_json::from_value(json!({
+            "location": { "directory": "/tmp" },
+            "data": { "path": "/tmp/x.txt" },
+        }))
+        .expect("the write response decodes");
+        assert_eq!(output.data.path.0, "/tmp/x.txt");
+
+        let sequencer = Sequencer::default();
+        let value = filesystem_changed(&sequencer, "/tmp", "x.txt", "change");
+        let decoded: opencode_api_types::V2Event =
+            serde_json::from_value(value.clone()).expect("the change event decodes");
+        assert_eq!(decoded.tag(), "filesystem.changed");
+
+        assert_eq!(crate::resolve_path("/tmp", "a/b"), std::path::PathBuf::from("/tmp/a/b"));
+        assert_eq!(crate::resolve_path("/tmp", "/abs"), std::path::PathBuf::from("/abs"));
+        let mut query = std::collections::HashMap::new();
+        query.insert("location[directory]".to_string(), "/x".to_string());
+        assert_eq!(crate::query_directory(&query).as_deref(), Some("/x"));
     }
 
     #[test]

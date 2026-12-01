@@ -299,6 +299,29 @@ DELETE ...                         -> 204, then GET 404
 The full-screen terminal pane's socket protocol (`snapshot`, `connect-token`, `handoff`) is still unimplemented; the
 HTTP create/list/read/update/get/delete endpoints above are.
 
+## Filesystem write and watch
+
+`POST /api/experimental/fs/write` takes the raw body and writes it to `path`, absolute or relative to the location
+(`location[directory]` in the query, else the project), creating parents:
+
+```
+POST ".../fs/write?path=probe-write.txt" --data-binary "hello from write"
+  -> {"location":{"directory":"/data/gitprobe"},"data":{"path":"/data/gitprobe/probe-write.txt"}}
+
+POST ".../fs/write?location%5Bdirectory%5D=/data/gitprobe&path=sub/nested.txt" --data-binary "nested"
+  -> {"data":{"path":"/data/gitprobe/sub/nested.txt"}}
+```
+
+`POST /api/experimental/fs/watch` starts a `notify` watcher and publishes `filesystem.changed` for what it sees;
+`DELETE` drops the watcher. Verified against a live stream:
+
+```
+watch {"path":"."} -> 204
+write watched.txt  -> events: ("watched.txt", "add"), ("watched.txt", "change")
+unwatch            -> 204
+write after-unwatch.txt -> events before=2 after=2
+```
+
 ## Test rig
 
 ```sh
