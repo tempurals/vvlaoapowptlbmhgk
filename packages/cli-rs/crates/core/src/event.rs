@@ -430,6 +430,39 @@ pub fn compaction_failed(sequencer: &Sequencer, session: &str, reason: &str, mes
     )
 }
 
+
+/// `session.synthetic`: server-injected text the client shows as a synthetic message.
+pub fn session_synthetic(
+    sequencer: &Sequencer,
+    session: &str,
+    text: &str,
+    description: Option<&str>,
+    metadata: Option<Value>,
+) -> Value {
+    let mut data = json!({ "sessionID": session, "text": text });
+    if let Some(description) = description {
+        data["description"] = json!(description);
+    }
+    if let Some(metadata) = metadata {
+        data["metadata"] = metadata;
+    }
+    envelope(sequencer, "session.synthetic", session, data)
+}
+
+/// `session.moved`: the session's directory changed.
+pub fn session_moved(sequencer: &Sequencer, session: &str, directory: &str, project: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.moved",
+        session,
+        json!({
+            "sessionID": session,
+            "location": { "directory": directory },
+            "projectID": project,
+        }),
+    )
+}
+
 /// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
 /// prompt submitted before it arrives waits.
 pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {

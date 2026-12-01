@@ -2,7 +2,7 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**111 / 195 endpoints implemented.**
+**115 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
@@ -92,7 +92,7 @@ appended to an edit.
 - [ ] `GET /api/experimental/flag`
 - [ ] `PATCH /api/experimental/config`
 
-## session (25/39)
+## session (29/39)
 
 - [x] `GET /api/session`
 - [x] `POST /api/session`
@@ -103,11 +103,11 @@ appended to an edit.
 - [x] `POST /api/session/:sessionID/agent`
 - [x] `POST /api/session/:sessionID/model`
 - [x] `PATCH /api/session/:sessionID`
-- [ ] `POST /api/session/:sessionID/move`
+- [x] `POST /api/session/:sessionID/move`
 - [x] `POST /api/session/:sessionID/prompt`
-- [ ] `POST /api/session/:sessionID/command`
-- [ ] `POST /api/session/:sessionID/synthetic`
-- [ ] `POST /api/session/:sessionID/shell`
+- [x] `POST /api/session/:sessionID/command`
+- [x] `POST /api/session/:sessionID/synthetic`
+- [x] `POST /api/session/:sessionID/shell`
 - [x] `POST /api/session/:sessionID/compact`
 - [x] `POST /api/session/:sessionID/revert/stage`
 - [x] `DELETE /api/session/:sessionID/revert`

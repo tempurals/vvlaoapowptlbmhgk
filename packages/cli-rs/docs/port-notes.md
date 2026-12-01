@@ -377,6 +377,40 @@ POST /api/experimental/job/{id}/cancel  -> 204, list is []
 Pinned by `wire::compaction_automation_and_job_shapes_match_the_generated_types` (all four compaction events, the
 inbox row, `AutomationInfo` and `JobInfo`).
 
+## Session extras: synthetic, command, move, shell
+
+`POST .../synthetic` injects a synthetic user turn (stored as a `synthetic` row, answered like a prompt) and returns
+the inbox row immediately:
+
+```
+{"data":{"id":"msg_d66d…","sessionID":"ses_c372…","type":"synthetic",
+         "payload":{"text":"Say hi in two words.","description":"probe"},"delivery":"queue"}}
+transcript: synthetic "Say hi in two words." -> assistant "Hi there."
+```
+
+`POST .../command` expands `.opencode/command/<name>.md` (or the config directory) with `$ARGUMENTS` and starts the
+turn:
+
+```
+{"name":"greet","text":"Bob"} -> 204; user message "Say hello to Bob in one sentence."
+```
+
+`POST .../move` changes the session's directory and publishes `session.moved`:
+
+```
+{"directory":"/data/gitprobe-moved"} -> 204; GET session -> location {"directory":"/data/gitprobe-moved"}
+```
+
+`POST .../shell` runs the command through the shell manager, stays open until it exits, and publishes the shell
+message plus `session.shell.started` / `session.shell.ended`:
+
+```
+{"command":"echo session-shell-ok"} -> 204
+transcript: shell exited "echo session-shell-ok" output "session-shell-ok\n"
+```
+
+Pinned by `wire::synthetic_and_moved_shapes_match_the_generated_types`.
+
 ## Test rig
 
 ```sh

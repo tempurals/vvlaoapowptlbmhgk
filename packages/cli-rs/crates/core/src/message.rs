@@ -60,6 +60,14 @@ impl ToolPart {
 pub enum Message {
     User { id: String, created: f64, text: String },
     Assistant { id: String, created: f64, completed: Option<f64>, agent: String, model: Value, parts: Vec<Part> },
+    /// A synthetic user turn (`SessionMessageSynthetic`): server-injected text the model answers like a prompt.
+    Synthetic {
+        id: String,
+        created: f64,
+        text: String,
+        description: Option<String>,
+        metadata: Option<Value>,
+    },
     /// A compaction (`SessionMessageCompaction`): the summary that replaces the earlier transcript.
     Compaction {
         id: String,
@@ -134,10 +142,16 @@ impl Message {
         }
     }
 
+    /// A synthetic turn: a user-role message the client shows as `synthetic`.
+    pub fn synthetic(id: String, text: String, description: Option<String>, metadata: Option<Value>) -> Self {
+        Self::Synthetic { id, created: now(), text, description, metadata }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::User { id, .. }
             | Self::Assistant { id, .. }
+            | Self::Synthetic { id, .. }
             | Self::Shell { id, .. }
             | Self::Compaction { id, .. } => id,
         }
@@ -146,7 +160,7 @@ impl Message {
     pub fn parts_mut(&mut self) -> Option<&mut Vec<Part>> {
         match self {
             Self::Assistant { parts, .. } => Some(parts),
-            Self::User { .. } | Self::Shell { .. } | Self::Compaction { .. } => None,
+            Self::User { .. } | Self::Synthetic { .. } | Self::Shell { .. } | Self::Compaction { .. } => None,
         }
     }
 
@@ -166,6 +180,7 @@ impl Message {
                 output.as_ref().and_then(|output| output["output"].as_str()).unwrap_or_default().to_string()
             }
             Self::Compaction { summary, .. } => summary.clone(),
+            Self::Synthetic { text, .. } => text.clone(),
         }
     }
 
@@ -175,6 +190,8 @@ impl Message {
             Self::Assistant { .. } => "assistant",
             Self::Shell { .. } => "shell",
             Self::Compaction { .. } => "compaction",
+            // Synthetic text is what the model answers, so it enters the request as a user turn.
+            Self::Synthetic { .. } => "user",
         }
     }
 
@@ -183,6 +200,21 @@ impl Message {
         match self {
             Self::User { id, created, text } => {
                 json!({ "id": id, "time": { "created": created }, "type": "user", "text": text })
+            }
+            Self::Synthetic { id, created, text, description, metadata } => {
+                let mut value = json!({
+                    "id": id,
+                    "time": { "created": created },
+                    "type": "synthetic",
+                    "text": text,
+                });
+                if let Some(description) = description {
+                    value["description"] = json!(description);
+                }
+                if let Some(metadata) = metadata {
+                    value["metadata"] = metadata.clone();
+                }
+                value
             }
             Self::Compaction { id, created, completed, reason, status, summary, error } => {
                 let mut time = json!({ "created": created });
@@ -268,6 +300,13 @@ impl Message {
                     parts,
                 })
             }
+            "synthetic" => Some(Self::Synthetic {
+                id,
+                created,
+                text: value.get("text")?.as_str()?.to_string(),
+                description: value.get("description").and_then(Value::as_str).map(str::to_string),
+                metadata: value.get("metadata").cloned(),
+            }),
             "compaction" => Some(Self::Compaction {
                 id,
                 created,

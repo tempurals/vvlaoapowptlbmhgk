@@ -337,6 +337,10 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/generate", axum::routing::post(session_generate))
         .route("/api/session/{id}/interrupt", axum::routing::post(interrupt))
         .route("/api/session/{id}/compact", axum::routing::post(session_compact))
+        .route("/api/session/{id}/synthetic", axum::routing::post(session_synthetic))
+        .route("/api/session/{id}/command", axum::routing::post(session_command))
+        .route("/api/session/{id}/move", axum::routing::post(session_move))
+        .route("/api/session/{id}/shell", axum::routing::post(session_shell))
         .route("/api/session/{id}/environment", axum::routing::put(environment))
         .route("/api/session/{id}/model", axum::routing::post(switch_model))
         .route("/api/session/{id}/agent", axum::routing::post(switch_agent))
@@ -3326,6 +3330,182 @@ async fn run_automation(app: Shared, id: String) {
     }
 }
 
+/// A session's directory, from its stored document.
+async fn session_directory(app: &App, id: &str) -> Option<String> {
+    app.store.get(id).await.and_then(|value| value["location"]["directory"].as_str().map(str::to_string))
+}
+
+/// `POST /api/session/{id}/synthetic`: injects text as a synthetic user turn and starts the answer.
+async fn session_synthetic(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(text) = input.get("text").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "text is required" }))).into_response();
+    };
+    let text = text.to_string();
+    let description = input.get("description").and_then(Value::as_str).map(str::to_string);
+    let metadata = input.get("metadata").cloned().filter(|value| !value.is_null());
+    let delivery = input.get("delivery").and_then(Value::as_str).unwrap_or("queue").to_string();
+    let message_id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| opencode_core::session::id("msg"));
+
+    let _ = app.store.append(
+        &id,
+        opencode_core::message::Message::synthetic(
+            message_id.clone(),
+            text.clone(),
+            description.clone(),
+            metadata.clone(),
+        ),
+    ).await;
+    let _ = app.bus.send(opencode_core::event::session_synthetic(
+        &app.sequencer,
+        &id,
+        &text,
+        description.as_deref(),
+        metadata.clone(),
+    ));
+
+    if let Some((provider, model)) = pick_model(&app, &Value::Null) {
+        let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
+        let assistant_id = assistant.id().to_string();
+        let _ = app.store.append(&id, assistant).await;
+        let (cancel, receiver) = tokio::sync::watch::channel(false);
+        app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), cancel);
+        tokio::spawn(crate::turn::run(app.clone(), id.clone(), provider, model, receiver, assistant_id));
+    }
+
+    let mut payload = json!({ "text": text });
+    if let Some(description) = description {
+        payload["description"] = json!(description);
+    }
+    if let Some(metadata) = metadata {
+        payload["metadata"] = metadata;
+    }
+    Json(json!({
+        "data": {
+            "id": message_id,
+            "sessionID": id,
+            "time": { "created": now() },
+            "type": "synthetic",
+            "payload": payload,
+            "delivery": delivery,
+        },
+    }))
+    .into_response()
+}
+
+/// The text of a command template under the project or config `command` directory, if it exists.
+fn command_template(app: &App, directory: &str, name: &str) -> Option<(String, String)> {
+    let mut roots = Vec::new();
+    for folder in ["command", "commands"] {
+        roots.push(std::path::Path::new(directory).join(".opencode").join(folder));
+        roots.push(app.config_directory.join(folder));
+    }
+    for root in roots {
+        for extension in ["md", "txt"] {
+            let file = root.join(format!("{name}.{extension}"));
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                return Some((text, file.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// `POST /api/session/{id}/command`: expands a command template into a prompt and starts the turn.
+async fn session_command(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(name) = input.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name is required" }))).into_response();
+    };
+    let arguments = input.get("text").and_then(Value::as_str).unwrap_or_default();
+    let directory = session_directory(&app, &id).await.unwrap_or_else(|| app.directory.clone());
+    let Some((template, _)) = command_template(&app, &directory, name) else {
+        return not_found("command");
+    };
+    let prompt = template.replace("$ARGUMENTS", arguments);
+    if prompt.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "the command is empty" }))).into_response();
+    }
+    let Some((provider, model)) = pick_model(&app, &Value::Null) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
+    };
+    let user = opencode_core::message::Message::user(prompt);
+    let _ = app.store.append(&id, user).await;
+    let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
+    let assistant_id = assistant.id().to_string();
+    let _ = app.store.append(&id, assistant).await;
+    let (cancel, receiver) = tokio::sync::watch::channel(false);
+    app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), cancel);
+    tokio::spawn(crate::turn::run(app.clone(), id.clone(), provider, model, receiver, assistant_id));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /api/session/{id}/move`: moves the session to another directory.
+async fn session_move(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(directory) = input.get("directory").and_then(Value::as_str).filter(|directory| !directory.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "directory is required" }))).into_response();
+    };
+    if !std::path::Path::new(directory).is_dir() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "directory does not exist" }))).into_response();
+    }
+    let directory = directory.to_string();
+    let project = opencode_core::session::project_id(&directory);
+    let edit = {
+        let directory = directory.clone();
+        move |session: &mut Session| session.directory = directory
+    };
+    match app.store.update(&id, edit).await {
+        Ok(Some(_)) => {
+            let _ = app.bus.send(opencode_core::event::session_moved(&app.sequencer, &id, &directory, &project));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(None) => not_found("session"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `POST /api/session/{id}/shell`: runs a shell command in the session, with the shell message and live output.
+async fn session_shell(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(command) = input.get("command").and_then(Value::as_str).filter(|command| !command.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "command is required" }))).into_response();
+    };
+    let directory = session_directory(&app, &id).await.unwrap_or_else(|| app.directory.clone());
+    let started = crate::start_shell(&app, command, &directory, None, json!({ "sessionID": id })).await;
+    let (shell_id, info, done) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response()
+        }
+    };
+    let _ = app.store
+        .append(&id, opencode_core::message::Message::shell(shell_id.clone(), &info))
+        .await;
+    let _ = app.bus.send(opencode_core::event::session_shell_started(&app.sequencer, &id, &info));
+
+    let _exit = done.await.ok().flatten();
+    let (text, size) = crate::shell_text(&app, &shell_id).await;
+    let info = crate::shell_record(&app, &shell_id).unwrap_or(info);
+    let output = crate::shell_output_value(&text, size);
+    app.store.finish_shell(&id, &shell_id, info.clone(), output.clone()).await;
+    let _ = app.bus.send(opencode_core::event::session_shell_ended(&app.sequencer, &id, &info, output));
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -3765,6 +3945,35 @@ mod wire {
         }))
         .expect("the job decodes");
         assert!(matches!(job, opencode_api_types::JobInfo::Shell(_)));
+    }
+
+    /// The synthetic and move events, the synthetic inbox row and the stored synthetic message decode as the client's
+    /// generated types.
+    #[test]
+    fn synthetic_and_moved_shapes_match_the_generated_types() {
+        use opencode_core::event::*;
+
+        let sequencer = Sequencer::default();
+        for (value, kind) in [
+            (session_synthetic(&sequencer, "ses_1", "hi", Some("d"), None), "session.synthetic"),
+            (session_moved(&sequencer, "ses_1", "/tmp", "prj_1"), "session.moved"),
+        ] {
+            let decoded: opencode_api_types::V2Event = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
+            assert_eq!(decoded.tag(), kind);
+        }
+
+        let inbox: opencode_api_types::SessionSyntheticOutput = serde_json::from_value(json!({
+            "id": "msg_1", "sessionID": "ses_1", "time": { "created": 1.0 }, "type": "synthetic",
+            "payload": { "text": "hi", "description": "d" }, "delivery": "queue",
+        }))
+        .expect("the inbox row decodes");
+        assert_eq!(inbox.session_id.as_str(), "ses_1");
+
+        let stored = opencode_core::message::Message::synthetic("msg_1".into(), "hi".into(), None, None).to_value();
+        let decoded: opencode_api_types::SessionMessageInfo =
+            serde_json::from_value(stored).expect("the stored synthetic message decodes");
+        assert!(matches!(decoded, opencode_api_types::SessionMessageInfo::Synthetic(_)));
     }
 
     #[test]
