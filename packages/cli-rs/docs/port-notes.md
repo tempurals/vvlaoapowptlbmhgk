@@ -822,6 +822,26 @@ against a local SSE mock provider, asserts step 0 and step 1 exist, reads the tr
 restores, and checks the transcript matches the snapshot and no longer contains the later message. The store contract
 is pinned by `store::tests::a_snapshot_restores_the_transcript_it_captured`.
 
+## Remote MCP transports
+
+`crates/core/src/mcp.rs` now speaks both stdio and remote MCP:
+
+- **Streamable HTTP** (`type: "remote"`, `url`, optional `headers`): sends JSON-RPC `POST` requests with `Accept: application/json, text/event-stream`, persists `Mcp-Session-Id` from the response, and parses both `application/json` replies and `text/event-stream` responses using a byte-buffered SSE parser (`SseBuffer`).
+- **Legacy HTTP+SSE fallback**: if `POST initialize` returns `404` or `405`, the client opens `GET <url>` (`Accept: text/event-stream`), waits for `event: endpoint` (resolving relative paths via `url::Url`), and receives JSON-RPC responses over the open SSE stream while posting requests to the announced endpoint.
+- **Shared HTTP pool**: all remote MCP clients share one `OnceLock<reqwest::Client>`, and `start_mcp` connects all configured local and remote servers concurrently via `join_all`.
+
+Bugs fixed in the server MCP surface:
+
+- `GET /api/mcp` previously returned `"status": "connected"` as a bare string, which `opencode-api-types` (`McpServerStatus`) decoded as `Unknown`. It now emits tagged objects: `{"status":"connected"}`, `{"status":"disabled"}`, and `{"status":"failed","error":...}` (verified by `wire::mcp_list_matches_the_generated_type`).
+- `McpState` now retains `configured` entries and startup/connect `errors` across `disconnect`, so `POST /api/experimental/mcp/{server}/connect` works for dynamically added servers after `disconnect` (not just config-file servers), and all add/connect/disconnect/remove transitions emit `mcp.status.changed`.
+
+Tests:
+
+- `mcp::tests::reads_local_and_remote_servers_from_config`
+- `mcp::tests::talks_to_a_streamable_http_server` (JSON + SSE responses + `Mcp-Session-Id` + custom headers)
+- `mcp::tests::talks_to_a_legacy_sse_server` (404/405 fallback -> `event: endpoint` -> SSE replies)
+- `mcp_remote::a_remote_mcp_server_is_added_connected_and_called` (`PUT /api/experimental/mcp/remote`, `GET /api/mcp`, `app.call_mcp`, `disconnect` -> `disabled`, `connect` -> `connected`, `DELETE`)
+
 ## Test rig
 
 ```sh

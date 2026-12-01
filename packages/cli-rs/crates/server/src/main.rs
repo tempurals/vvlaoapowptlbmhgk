@@ -43,6 +43,8 @@ pub(crate) struct McpEntry {
 pub(crate) struct McpState {
     pub entries: Vec<McpEntry>,
     pub clients: HashMap<String, opencode_core::mcp::Client>,
+    pub configured: HashMap<String, opencode_core::mcp::Server>,
+    pub errors: HashMap<String, String>,
 }
 
 pub(crate) struct App {
@@ -376,28 +378,42 @@ impl App {
     }
 }
 
-/// Starts every configured local MCP server and caches its tools. A server that fails to start is skipped with a
-/// line on stderr; it must not take the client down.
+/// Starts every configured MCP server (local or remote) concurrently and caches its tools. A server that fails to
+/// start is recorded as failed without taking the server down.
 async fn start_mcp(config: &opencode_core::Config) -> McpState {
     let mut state = McpState::default();
     for server in &config.mcp {
+        state.configured.insert(server.name.clone(), server.clone());
+    }
+    let started = futures_util::future::join_all(config.mcp.iter().map(|server| async move {
+        let name = server.name.clone();
         match opencode_core::mcp::Client::start(server).await {
             Ok(mut client) => match client.tools().await {
-                Ok(tools) => {
-                    for tool in tools {
-                        if let Some(name) = tool.get("name").and_then(Value::as_str) {
-                            state.entries.push(McpEntry {
-                                server: server.name.clone(),
-                                tool: name.to_string(),
-                                schema: tool.clone(),
-                            });
-                        }
-                    }
-                    state.clients.insert(server.name.clone(), client);
-                }
-                Err(error) => eprintln!("mcp {}: {error}", server.name),
+                Ok(tools) => Ok((name, client, tools)),
+                Err(error) => Err((name, error)),
             },
-            Err(error) => eprintln!("mcp: {error}"),
+            Err(error) => Err((name, error)),
+        }
+    }))
+    .await;
+    for outcome in started {
+        match outcome {
+            Ok((name, client, tools)) => {
+                for tool in tools {
+                    if let Some(tool_name) = tool.get("name").and_then(Value::as_str) {
+                        state.entries.push(McpEntry {
+                            server: name.clone(),
+                            tool: tool_name.to_string(),
+                            schema: tool.clone(),
+                        });
+                    }
+                }
+                state.clients.insert(name, client);
+            }
+            Err((name, error)) => {
+                eprintln!("mcp {name}: {error}");
+                state.errors.insert(name, error);
+            }
         }
     }
     state
@@ -841,44 +857,77 @@ fn command_roots(app: &App) -> Vec<std::path::PathBuf> {
     roots
 }
 
-/// `PUT /api/experimental/mcp/{server}`: starts a local MCP server and caches its tools.
+/// `PUT /api/experimental/mcp/{server}`: starts a local or remote MCP server and caches its tools.
 async fn mcp_add(State(app): State<Shared>, Path(server): Path<String>, body: Option<Json<Value>>) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let config = input.get("config").cloned().unwrap_or(Value::Null);
-    if config["type"].as_str() != Some("local") {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "only local MCP servers can be added" }))).into_response();
-    }
-    let Some(command) = config["command"].as_array().map(|parts| {
-        parts.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()
-    }) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.command is required" }))).into_response();
+    let server = match config["type"].as_str().unwrap_or("local") {
+        "local" => {
+            let Some(command) = config["command"].as_array().map(|parts| {
+                parts.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()
+            }) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.command is required" }))).into_response();
+            };
+            if command.is_empty() {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.command is empty" }))).into_response();
+            }
+            let environment = config["environment"]
+                .as_object()
+                .map(|env| env.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string()))).collect())
+                .unwrap_or_default();
+            opencode_core::mcp::Server::local(server, command, environment)
+        }
+        "remote" => {
+            let Some(url) = config["url"].as_str().map(str::trim).filter(|url| !url.is_empty()) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.url is required" }))).into_response();
+            };
+            let headers = config["headers"]
+                .as_object()
+                .map(|headers| {
+                    headers.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string()))).collect()
+                })
+                .unwrap_or_default();
+            opencode_core::mcp::Server::remote(server, url, headers)
+        }
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("unsupported MCP server type: {other}") })),
+            )
+                .into_response()
+        }
     };
-    if command.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.command is empty" }))).into_response();
+    {
+        let mut mcp = app.mcp.lock().await;
+        mcp.configured.insert(server.name.clone(), server.clone());
     }
-    let environment = config["environment"]
-        .as_object()
-        .map(|env| env.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string()))).collect())
-        .unwrap_or_default();
-    let server = opencode_core::mcp::Server { name: server, command, environment };
     match connect_mcp(&app, &server).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
     }
 }
 
-/// `DELETE /api/experimental/mcp/{server}`: drops the client and its tools.
+/// `DELETE /api/experimental/mcp/{server}`: drops the client, its configuration, and its tools.
 async fn mcp_remove(State(app): State<Shared>, Path(server): Path<String>) -> StatusCode {
-    let mut mcp = app.mcp.lock().await;
-    mcp.clients.remove(&server);
-    mcp.entries.retain(|entry| entry.server != server);
+    {
+        let mut mcp = app.mcp.lock().await;
+        mcp.clients.remove(&server);
+        mcp.configured.remove(&server);
+        mcp.errors.remove(&server);
+        mcp.entries.retain(|entry| entry.server != server);
+    }
+    let _ = app.bus.send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server));
     StatusCode::NO_CONTENT
 }
 
-/// `POST /api/experimental/mcp/{server}/connect`: starts a configured server.
+/// `POST /api/experimental/mcp/{server}/connect`: starts a configured or dynamically added server.
 async fn mcp_connect(State(app): State<Shared>, Path(server): Path<String>) -> Response {
-    let config = app.config();
-    let Some(server) = config.mcp.into_iter().find(|entry| entry.name == server) else {
+    let found = {
+        let mcp = app.mcp.lock().await;
+        mcp.configured.get(&server).cloned()
+    }
+    .or_else(|| app.config().mcp.into_iter().find(|entry| entry.name == server));
+    let Some(server) = found else {
         return not_found("mcp server");
     };
     match connect_mcp(&app, &server).await {
@@ -889,39 +938,85 @@ async fn mcp_connect(State(app): State<Shared>, Path(server): Path<String>) -> R
 
 /// `POST /api/experimental/mcp/{server}/disconnect`: drops the client but keeps the configuration.
 async fn mcp_disconnect(State(app): State<Shared>, Path(server): Path<String>) -> StatusCode {
-    let mut mcp = app.mcp.lock().await;
-    mcp.clients.remove(&server);
-    mcp.entries.retain(|entry| entry.server != server);
+    {
+        let mut mcp = app.mcp.lock().await;
+        mcp.clients.remove(&server);
+        mcp.errors.remove(&server);
+        mcp.entries.retain(|entry| entry.server != server);
+    }
+    let _ = app.bus.send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server));
     StatusCode::NO_CONTENT
 }
 
 /// Starts `server`, then publishes its tools in the MCP state.
 async fn connect_mcp(app: &Shared, server: &opencode_core::mcp::Server) -> Result<(), String> {
-    let mut client = opencode_core::mcp::Client::start(server).await?;
-    let tools = client.tools().await?;
-    let mut mcp = app.mcp.lock().await;
-    mcp.clients.insert(server.name.clone(), client);
-    mcp.entries.retain(|entry| entry.server != server.name);
-    for tool in tools {
-        if let Some(name) = tool["name"].as_str() {
-            mcp.entries.push(McpEntry {
-                server: server.name.clone(),
-                tool: name.to_string(),
-                schema: tool.clone(),
-            });
+    let started = match opencode_core::mcp::Client::start(server).await {
+        Ok(mut client) => match client.tools().await {
+            Ok(tools) => Ok((client, tools)),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    {
+        let mut mcp = app.mcp.lock().await;
+        mcp.configured.insert(server.name.clone(), server.clone());
+        match &started {
+            Ok(_) => {
+                mcp.errors.remove(&server.name);
+            }
+            Err(error) => {
+                mcp.clients.remove(&server.name);
+                mcp.entries.retain(|entry| entry.server != server.name);
+                mcp.errors.insert(server.name.clone(), error.clone());
+            }
         }
     }
+    let (client, tools) = match started {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = app
+                .bus
+                .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
+            return Err(error);
+        }
+    };
+    {
+        let mut mcp = app.mcp.lock().await;
+        mcp.clients.insert(server.name.clone(), client);
+        mcp.entries.retain(|entry| entry.server != server.name);
+        for tool in tools {
+            if let Some(name) = tool["name"].as_str() {
+                mcp.entries.push(McpEntry {
+                    server: server.name.clone(),
+                    tool: name.to_string(),
+                    schema: tool.clone(),
+                });
+            }
+        }
+    }
+    let _ = app
+        .bus
+        .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
     Ok(())
 }
 
-/// `McpListOutput`: the local servers that started, each `connected`, since a server that failed to start was already
-/// logged and is not part of this client's world.
+/// `McpListOutput`: configured and connected MCP servers with their tagged status.
 async fn mcp_list(State(app): State<Shared>) -> Json<Value> {
     let mcp = app.mcp.lock().await;
-    let data: Vec<Value> = mcp
-        .clients
-        .keys()
-        .map(|name| json!({ "name": name, "status": "connected" }))
+    let mut names: std::collections::BTreeSet<String> = mcp.configured.keys().cloned().collect();
+    names.extend(mcp.clients.keys().cloned());
+    let data: Vec<Value> = names
+        .into_iter()
+        .map(|name| {
+            let status = if mcp.clients.contains_key(&name) {
+                json!({ "status": "connected" })
+            } else if let Some(error) = mcp.errors.get(&name) {
+                json!({ "status": "failed", "error": error })
+            } else {
+                json!({ "status": "disabled" })
+            };
+            json!({ "name": name, "status": status })
+        })
         .collect();
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
@@ -6223,6 +6318,23 @@ mod wire {
     }"#;
 
     #[test]
+    fn mcp_list_matches_the_generated_type() {
+        let value = json!({
+            "location": { "directory": "/tmp" },
+            "data": [
+                { "name": "local", "status": { "status": "connected" } },
+                { "name": "remote", "status": { "status": "disabled" } },
+                { "name": "broken", "status": { "status": "failed", "error": "timeout" } },
+            ],
+        });
+        let decoded: opencode_api_types::McpListOutput = serde_json::from_value(value).expect("decodes");
+        assert_eq!(decoded.data.len(), 3);
+        assert!(matches!(decoded.data[0].status, opencode_api_types::McpServerStatus::Connected(_)));
+        assert!(matches!(decoded.data[1].status, opencode_api_types::McpServerStatus::Disabled(_)));
+        assert!(matches!(decoded.data[2].status, opencode_api_types::McpServerStatus::Failed(_)));
+    }
+
+    #[test]
     fn providers_match_the_generated_type() {
         let config = opencode_core::Config::parse(CONFIG);
         let value = provider_json(&config, "/tmp");
@@ -7422,6 +7534,182 @@ mod session_snapshots {
             .await
             .expect("restore");
         assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+}
+
+#[cfg(test)]
+mod mcp_remote {
+    use super::*;
+    use crate::fixtures::test_app;
+    use serde_json::json;
+
+    /// A streamable-HTTP MCP server: JSON replies, a session header, and the tool set the add endpoint caches.
+    async fn mock_mcp() -> u16 {
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use axum::Json;
+        use axum::Router;
+
+        async fn handler(headers: HeaderMap, Json(message): Json<Value>) -> Response {
+            if headers.get("x-token").and_then(|value| value.to_str().ok()) != Some("t") {
+                return (StatusCode::UNAUTHORIZED, "missing token").into_response();
+            }
+            let method = message["method"].as_str().unwrap_or_default();
+            if method == "initialize" {
+                let mut response = Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": { "protocolVersion": "2024-11-05", "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "remote-fake", "version": "1" } }
+                }))
+                .into_response();
+                response.headers_mut().insert("mcp-session-id", HeaderValue::from_static("session-1"));
+                return response;
+            }
+            if method == "notifications/initialized" {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            if headers.get("mcp-session-id").and_then(|value| value.to_str().ok()) != Some("session-1") {
+                return (StatusCode::BAD_REQUEST, "missing session").into_response();
+            }
+            match method {
+                "tools/list" => Json(json!({
+                    "jsonrpc": "2.0", "id": message["id"],
+                    "result": { "tools": [{ "name": "echo", "description": "Echo text",
+                                            "inputSchema": { "type": "object" } }] }
+                }))
+                .into_response(),
+                "tools/call" => Json(json!({
+                    "jsonrpc": "2.0", "id": message["id"],
+                    "result": { "content": [{ "type": "text",
+                        "text": format!("echoed: {}", message["params"]["arguments"]["text"].as_str().unwrap_or_default()) }] }
+                }))
+                .into_response(),
+                "resources/list" => Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "resources": [] } }))
+                    .into_response(),
+                "resources/templates/list" => {
+                    Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "resourceTemplates": [] } }))
+                        .into_response()
+                }
+                _ => Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })).into_response(),
+            }
+        }
+
+        let router = Router::new().route("/mcp", post(handler));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        port
+    }
+
+    /// Adding a remote server through the API connects it, caches its tools, and lets a turn call them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remote_mcp_server_is_added_connected_and_called() {
+        let port = mock_mcp().await;
+        let directory = std::env::temp_dir().join(format!("opencode-mcp-{}", opencode_core::session::id("test")));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let app = test_app(&directory);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+        let port_server = listener.local_addr().expect("address").port();
+        let router = crate::router(app.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("http client");
+        let base = format!("http://127.0.0.1:{port_server}");
+
+        let added = http
+            .put(format!("{base}/api/experimental/mcp/remote"))
+            .json(&json!({
+                "config": {
+                    "type": "remote",
+                    "url": format!("http://127.0.0.1:{port}/mcp"),
+                    "headers": { "x-token": "t" },
+                }
+            }))
+            .send()
+            .await
+            .expect("add");
+        assert_eq!(added.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let listed: Value = http
+            .get(format!("{base}/api/mcp"))
+            .send()
+            .await
+            .expect("list")
+            .json()
+            .await
+            .expect("json");
+        assert!(
+            listed["data"].as_array().map(|servers| servers.iter().any(|server| server["name"] == json!("remote"))).unwrap_or(false),
+            "{listed}"
+        );
+
+        let status_tag = &listed["data"][0]["status"]["status"];
+        assert_eq!(status_tag, &json!("connected"), "{listed}");
+
+        let output = app
+            .call_mcp("mcp__remote__echo", json!({ "text": "hi" }))
+            .await
+            .expect("the server is connected")
+            .expect("the call succeeds");
+        assert_eq!(output, "echoed: hi");
+
+        let disconnected = http
+            .post(format!("{base}/api/experimental/mcp/remote/disconnect"))
+            .send()
+            .await
+            .expect("disconnect");
+        assert_eq!(disconnected.status(), reqwest::StatusCode::NO_CONTENT);
+        let while_off: Value = http
+            .get(format!("{base}/api/mcp"))
+            .send()
+            .await
+            .expect("list")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(while_off["data"][0]["status"]["status"], json!("disabled"), "{while_off}");
+
+        let reconnected = http
+            .post(format!("{base}/api/experimental/mcp/remote/connect"))
+            .send()
+            .await
+            .expect("connect");
+        assert_eq!(reconnected.status(), reqwest::StatusCode::NO_CONTENT);
+        let while_on: Value = http
+            .get(format!("{base}/api/mcp"))
+            .send()
+            .await
+            .expect("list")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(while_on["data"][0]["status"]["status"], json!("connected"), "{while_on}");
+
+        let removed = http
+            .delete(format!("{base}/api/experimental/mcp/remote"))
+            .send()
+            .await
+            .expect("remove");
+        assert_eq!(removed.status(), reqwest::StatusCode::NO_CONTENT);
+        let after: Value = http
+            .get(format!("{base}/api/mcp"))
+            .send()
+            .await
+            .expect("list")
+            .json()
+            .await
+            .expect("json");
+        assert!(after["data"].as_array().map(Vec::is_empty).unwrap_or(false), "{after}");
+
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

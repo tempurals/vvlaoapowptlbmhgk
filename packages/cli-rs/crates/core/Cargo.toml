@@ -15,4 +15,8 @@ rustls = { workspace = true }
 futures-util = { workspace = true }
 regex = { workspace = true }
 bytes = { workspace = true }
+url = { workspace = true }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["json"] }

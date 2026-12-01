@@ -402,6 +402,11 @@ pub fn persistent_pty_removed(sequencer: &Sequencer, session: &str, pty: &str) -
     envelope(sequencer, "persistent-pty.removed", session, json!({ "sessionID": session, "ptyID": pty }))
 }
 
+/// `mcp.status.changed`: an MCP server connected, failed or disconnected.
+pub fn mcp_status_changed(sequencer: &Sequencer, location: &str, server: &str) -> Value {
+    location_event(sequencer, "mcp.status.changed", location, json!({ "server": server }))
+}
+
 /// `filesystem.changed`: a watched path changed. `file` is relative to the location when it is inside it.
 pub fn filesystem_changed(sequencer: &Sequencer, location: &str, file: &str, event: &str) -> Value {
     let mut value = envelope(sequencer, "filesystem.changed", location, json!({ "file": file, "event": event }));

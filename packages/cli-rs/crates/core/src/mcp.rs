@@ -1,14 +1,17 @@
-//! The MCP client: a local Model Context Protocol server over stdio, ported from `packages/core/src/mcp`.
+//! The MCP client: local Model Context Protocol servers over stdio and remote servers over streamable HTTP.
 //!
-//! MCP speaks JSON-RPC 2.0 with one JSON document per line. The client spawns the server's command, performs the
-//! `initialize` handshake, then offers `tools/list` and `tools/call`. Every read is bounded by a timeout so a server
-//! that hangs cannot hold a turn open, and the child is killed when the client drops.
+//! MCP speaks JSON-RPC 2.0. A local server gets one JSON document per line on its stdin; a remote server gets one
+//! `POST` per message and answers with JSON or an SSE stream, keeping the `Mcp-Session-Id` the first reply minted.
+//! Every read is bounded by a timeout so a server that hangs cannot hold a turn open, and a local child is killed when
+//! the client drops.
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
@@ -16,78 +19,131 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One configured server, from the `mcp` section of `opencode.jsonc`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Server {
     pub name: String,
-    /// `command` is the program and its arguments; `command[0]` is the program.
+    /// `command` is the program and its arguments; `command[0]` is the program. Empty for a remote server.
     pub command: Vec<String>,
     pub environment: BTreeMap<String, String>,
+    /// `Some` for a remote server (streamable HTTP), `None` for a local one.
+    pub url: Option<String>,
+    /// Extra headers a remote server's requests carry.
+    pub headers: BTreeMap<String, String>,
 }
 
 impl Server {
-    /// Reads the `mcp` map. A `remote` entry needs a transport this port does not have yet, so it is skipped.
+    pub fn local(name: impl Into<String>, command: Vec<String>, environment: BTreeMap<String, String>) -> Self {
+        Self { name: name.into(), command, environment, ..Self::default() }
+    }
+
+    pub fn remote(name: impl Into<String>, url: impl Into<String>, headers: BTreeMap<String, String>) -> Self {
+        Self { name: name.into(), url: Some(url.into()), headers, ..Self::default() }
+    }
+
+    /// Reads the `mcp` map: `local` entries carry a command, `remote` entries a URL and optional headers.
     pub fn from_config(value: &Value) -> Vec<Self> {
         let Some(map) = value.get("mcp").and_then(Value::as_object) else { return Vec::new() };
         map.iter()
             .filter_map(|(name, entry)| {
-                let kind = entry.get("type").and_then(Value::as_str).unwrap_or("local");
-                if kind != "local" {
+                if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
                     return None;
                 }
-                let command: Vec<String> = entry
-                    .get("command")
-                    .and_then(Value::as_array)
-                    .map(|parts| parts.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                    .unwrap_or_default();
-                if command.is_empty() {
-                    return None;
+                match entry.get("type").and_then(Value::as_str).unwrap_or("local") {
+                    "local" => {
+                        let command: Vec<String> = entry
+                            .get("command")
+                            .and_then(Value::as_array)
+                            .map(|parts| parts.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .unwrap_or_default();
+                        if command.is_empty() {
+                            return None;
+                        }
+                        let environment = entry
+                            .get("environment")
+                            .and_then(Value::as_object)
+                            .map(|map| map.iter().filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect())
+                            .unwrap_or_default();
+                        Some(Self::local(name, command, environment))
+                    }
+                    "remote" => {
+                        let url = entry.get("url").and_then(Value::as_str).filter(|url| !url.is_empty())?;
+                        let headers = entry
+                            .get("headers")
+                            .and_then(Value::as_object)
+                            .map(|map| map.iter().filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect())
+                            .unwrap_or_default();
+                        Some(Self::remote(name, url, headers))
+                    }
+                    _ => None,
                 }
-                let environment = entry
-                    .get("environment")
-                    .and_then(Value::as_object)
-                    .map(|map| map.iter().filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect())
-                    .unwrap_or_default();
-                Some(Self { name: name.clone(), command, environment })
             })
             .collect()
     }
 }
 
+/// Where a client's messages go.
+enum Transport {
+    Stdio { child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout> },
+    Http(HttpTransport),
+    Sse(SseTransport),
+}
+
 /// A running server and its JSON-RPC state.
 pub struct Client {
     name: String,
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    transport: Transport,
     next: i64,
 }
 
 impl Client {
-    /// Spawns the server and runs the `initialize` handshake.
+    /// Connects the server and runs the `initialize` handshake over its transport.
     pub async fn start(server: &Server) -> Result<Self, String> {
-        let mut command = tokio::process::Command::new(&server.command[0]);
-        command
-            .args(&server.command[1..])
-            .envs(&server.environment)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child = command.spawn().map_err(|error| format!("{}: {error}", server.name))?;
-        let stdin = child.stdin.take().ok_or("mcp: no stdin")?;
-        let stdout = child.stdout.take().ok_or("mcp: no stdout")?;
-        let mut client = Self { name: server.name.clone(), child, stdin, stdout: BufReader::new(stdout), next: 0 };
+        let mut client = match &server.url {
+            Some(url) => Self {
+                name: server.name.clone(),
+                transport: Transport::Http(HttpTransport::new(server.name.clone(), url.clone(), server.headers.clone())),
+                next: 0,
+            },
+            None => {
+                if server.command.is_empty() {
+                    return Err(format!("{}: no command", server.name));
+                }
+                let mut command = tokio::process::Command::new(&server.command[0]);
+                command
+                    .args(&server.command[1..])
+                    .envs(&server.environment)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                let mut child = command.spawn().map_err(|error| format!("{}: {error}", server.name))?;
+                let stdin = child.stdin.take().ok_or("mcp: no stdin")?;
+                let stdout = child.stdout.take().ok_or("mcp: no stdout")?;
+                Self {
+                    name: server.name.clone(),
+                    transport: Transport::Stdio { child, stdin, stdout: BufReader::new(stdout) },
+                    next: 0,
+                }
+            }
+        };
 
-        client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": { "name": "opencode", "version": "2.4.3" },
-                }),
-            )
-            .await?;
+        let params = json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "opencode", "version": "2.4.3" },
+        });
+        if let Err(error) = client.request("initialize", params.clone()).await {
+            if let (Some(url), true) = (
+                &server.url,
+                error.contains(": 404") || error.contains(": 405"),
+            ) {
+                let sse = SseTransport::connect(server.name.clone(), url.clone(), server.headers.clone()).await?;
+                client.transport = Transport::Sse(sse);
+                client.request("initialize", params).await?;
+            } else {
+                return Err(error);
+            }
+        }
         client.notify("notifications/initialized", json!({})).await?;
         Ok(client)
     }
@@ -101,40 +157,55 @@ impl Client {
         self.next
     }
 
-    async fn write(&mut self, message: Value) -> Result<(), String> {
-        let mut line = message.to_string();
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
-        self.stdin.flush().await.map_err(|error| error.to_string())
-    }
-
     pub async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
-        self.write(json!({ "jsonrpc": "2.0", "method": method, "params": params })).await
+        let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        match &mut self.transport {
+            Transport::Stdio { stdin, .. } => {
+                let mut line = message.to_string();
+                line.push('\n');
+                stdin.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
+                stdin.flush().await.map_err(|error| error.to_string())
+            }
+            Transport::Http(http) => http.notify(&message).await,
+            Transport::Sse(sse) => sse.notify(&message).await,
+        }
     }
 
     /// Sends a request and waits for the reply with its id, skipping notifications and unrelated replies.
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.id();
-        self.write(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await?;
-        let read = async {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let read = self.stdout.read_line(&mut line).await.map_err(|error| error.to_string())?;
-                if read == 0 {
-                    return Err(format!("{}: server closed the pipe", self.name));
-                }
-                let Ok(message) = serde_json::from_str::<Value>(line.trim()) else { continue };
-                if message.get("id").and_then(Value::as_i64) != Some(id) {
-                    continue;
-                }
-                if let Some(error) = message.get("error") {
-                    return Err(format!("{}: {error}", self.name));
-                }
-                return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        match &mut self.transport {
+            Transport::Stdio { stdin, stdout, .. } => {
+                let mut line = message.to_string();
+                line.push('\n');
+                stdin.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
+                stdin.flush().await.map_err(|error| error.to_string())?;
+                let name = self.name.clone();
+                let read = async {
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let read = stdout.read_line(&mut line).await.map_err(|error| error.to_string())?;
+                        if read == 0 {
+                            return Err(format!("{name}: server closed the pipe"));
+                        }
+                        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                        if message.get("id").and_then(Value::as_i64) != Some(id) {
+                            continue;
+                        }
+                        return reply(message, &name);
+                    }
+                };
+                tokio::time::timeout(TIMEOUT, read).await.map_err(|_| format!("{name}: timed out"))?
             }
-        };
-        tokio::time::timeout(TIMEOUT, read).await.map_err(|_| format!("{}: timed out", self.name))?
+            Transport::Http(http) => tokio::time::timeout(TIMEOUT, http.request(message, id))
+                .await
+                .map_err(|_| format!("{}: timed out", self.name))?,
+            Transport::Sse(sse) => tokio::time::timeout(TIMEOUT, sse.request(message, id))
+                .await
+                .map_err(|_| format!("{}: timed out", self.name))?,
+        }
     }
 
     /// The tools the server offers, each as the `tools/list` entry.
@@ -188,9 +259,270 @@ impl Client {
     }
 }
 
+/// A reply message's `result`, or the error it carried.
+fn reply(message: Value, name: &str) -> Result<Value, String> {
+    if let Some(error) = message.get("error") {
+        return Err(format!("{name}: {error}"));
+    }
+    Ok(message.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// A remote server over streamable HTTP: one POST per message, JSON or SSE back, session id carried forward.
+struct HttpTransport {
+    name: String,
+    http: reqwest::Client,
+    url: String,
+    headers: BTreeMap<String, String>,
+    session: Option<String>,
+}
+
+fn http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(crate::provider::client).clone()
+}
+
+/// Byte-buffered SSE frame parser, so a multi-byte UTF-8 character split across chunks is never mangled.
+#[derive(Default)]
+struct SseBuffer {
+    bytes: Vec<u8>,
+    event: Option<String>,
+    data: String,
+}
+
+impl SseBuffer {
+    fn push(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
+        self.bytes.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        while let Some(index) = self.bytes.iter().position(|byte| *byte == b'\n') {
+            let mut raw = &self.bytes[..index];
+            if raw.ends_with(b"\r") {
+                raw = &raw[..raw.len() - 1];
+            }
+            let line = String::from_utf8_lossy(raw).into_owned();
+            self.bytes.drain(..=index);
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    events.push((self.event.take(), std::mem::take(&mut self.data)));
+                } else {
+                    self.event = None;
+                }
+            } else if let Some(rest) = line.strip_prefix("event:") {
+                self.event = Some(rest.trim().to_string());
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+        }
+        events
+    }
+}
+
+impl HttpTransport {
+    fn new(name: String, url: String, headers: BTreeMap<String, String>) -> Self {
+        Self { name, http: http_client(), url, headers, session: None }
+    }
+
+    fn post(&self, message: &Value) -> reqwest::RequestBuilder {
+        let mut request = self
+            .http
+            .post(&self.url)
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("mcp-protocol-version", "2024-11-05")
+            .json(message);
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+        if let Some(session) = &self.session {
+            request = request.header("mcp-session-id", session);
+        }
+        request
+    }
+
+    fn remember_session(&mut self, response: &reqwest::Response) {
+        if let Some(session) = response.headers().get("mcp-session-id").and_then(|value| value.to_str().ok()) {
+            self.session = Some(session.to_string());
+        }
+    }
+
+    async fn notify(&mut self, message: &Value) -> Result<(), String> {
+        let response = self.post(message).send().await.map_err(|error| format!("{}: {error}", self.name))?;
+        self.remember_session(&response);
+        if response.status().is_success() {
+            return Ok(());
+        }
+        Err(format!("{}: {}", self.name, response.status()))
+    }
+
+    async fn request(&mut self, message: Value, id: i64) -> Result<Value, String> {
+        let response = self.post(&message).send().await.map_err(|error| format!("{}: {error}", self.name))?;
+        self.remember_session(&response);
+        let status = response.status();
+        if !status.is_success() {
+            let body: String = response.text().await.unwrap_or_default().chars().take(300).collect();
+            return Err(if body.is_empty() {
+                format!("{}: {status}", self.name)
+            } else {
+                format!("{}: {status}: {body}", self.name)
+            });
+        }
+        let kind = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if kind.contains("text/event-stream") {
+            self.read_stream(response, id).await
+        } else if kind.contains("json") {
+            let value: Value = response.json().await.map_err(|error| format!("{}: {error}", self.name))?;
+            if value.get("id").and_then(Value::as_i64) == Some(id) {
+                reply(value, &self.name)
+            } else {
+                Ok(Value::Null)
+            }
+        } else {
+            Ok(Value::Null)
+        }
+    }
+
+    /// Reads SSE events until the reply with `id` arrives, skipping notifications and unrelated replies.
+    async fn read_stream(&self, response: reqwest::Response, id: i64) -> Result<Value, String> {
+        let mut stream = response.bytes_stream();
+        let mut sse = SseBuffer::default();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| format!("{}: {error}", self.name))?;
+            for (_, payload) in sse.push(&chunk) {
+                let Ok(value) = serde_json::from_str::<Value>(&payload) else { continue };
+                if value.get("id").and_then(Value::as_i64) == Some(id) {
+                    return reply(value, &self.name);
+                }
+            }
+        }
+        Err(format!("{}: stream closed before the reply", self.name))
+    }
+}
+
+/// Legacy HTTP+SSE transport: opens one long-lived `GET` SSE stream for `endpoint` discovery and JSON-RPC replies,
+/// and sends requests by `POST` to that endpoint.
+struct SseTransport {
+    name: String,
+    http: reqwest::Client,
+    post_url: String,
+    headers: BTreeMap<String, String>,
+    incoming: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    reader: tokio::task::AbortHandle,
+}
+
+impl SseTransport {
+    async fn connect(name: String, url: String, headers: BTreeMap<String, String>) -> Result<Self, String> {
+        let http = http_client();
+        let mut request = http.get(&url).header("accept", "text/event-stream");
+        for (header, value) in &headers {
+            request = request.header(header, value);
+        }
+        let response = request.send().await.map_err(|error| format!("{name}: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("{name}: SSE {}", response.status()));
+        }
+        let base = url::Url::parse(&url).map_err(|error| format!("{name}: {error}"))?;
+        let (endpoint_tx, endpoint_rx) = tokio::sync::oneshot::channel::<String>();
+        let (msg_tx, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut stream = response.bytes_stream();
+            let mut sse = SseBuffer::default();
+            let mut endpoint_tx = Some(endpoint_tx);
+            while let Some(Ok(chunk)) = stream.next().await {
+                for (kind, payload) in sse.push(&chunk) {
+                    if kind.as_deref() == Some("endpoint") {
+                        if let Some(tx) = endpoint_tx.take() {
+                            let resolved = base
+                                .join(payload.trim())
+                                .map(|joined| joined.to_string())
+                                .unwrap_or_else(|_| payload.trim().to_string());
+                            let _ = tx.send(resolved);
+                        }
+                    } else if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+                        if msg_tx.send(value).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let reader = task.abort_handle();
+        let post_url = tokio::time::timeout(TIMEOUT, endpoint_rx)
+            .await
+            .map_err(|_| {
+                reader.abort();
+                format!("{name}: timed out waiting for SSE endpoint")
+            })?
+            .map_err(|_| {
+                reader.abort();
+                format!("{name}: SSE closed before endpoint")
+            })?;
+        Ok(Self { name, http, post_url, headers, incoming, reader })
+    }
+
+    fn post(&self, message: &Value) -> reqwest::RequestBuilder {
+        let mut request = self
+            .http
+            .post(&self.post_url)
+            .header("content-type", "application/json")
+            .json(message);
+        for (header, value) in &self.headers {
+            request = request.header(header, value);
+        }
+        request
+    }
+
+    async fn notify(&self, message: &Value) -> Result<(), String> {
+        let response = self.post(message).send().await.map_err(|error| format!("{}: {error}", self.name))?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        Err(format!("{}: {}", self.name, response.status()))
+    }
+
+    async fn request(&mut self, message: Value, id: i64) -> Result<Value, String> {
+        let response = self.post(&message).send().await.map_err(|error| format!("{}: {error}", self.name))?;
+        if !response.status().is_success() {
+            return Err(format!("{}: {}", self.name, response.status()));
+        }
+        let kind = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if kind.contains("json") {
+            let value: Value = response.json().await.map_err(|error| format!("{}: {error}", self.name))?;
+            if value.get("id").and_then(Value::as_i64) == Some(id) {
+                return reply(value, &self.name);
+            }
+        }
+        while let Some(value) = self.incoming.recv().await {
+            if value.get("id").and_then(Value::as_i64) == Some(id) {
+                return reply(value, &self.name);
+            }
+        }
+        Err(format!("{}: SSE stream closed before reply", self.name))
+    }
+}
+
+impl Drop for SseTransport {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        if let Transport::Stdio { child, .. } = &mut self.transport {
+            let _ = child.start_kill();
+        }
     }
 }
 
@@ -244,11 +576,177 @@ for line in sys.stdin:
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("fake_mcp.py");
         std::fs::write(&script, FAKE).unwrap();
-        Server {
-            name: "fake".to_string(),
-            command: vec!["python3".to_string(), script.to_string_lossy().into_owned()],
-            environment: BTreeMap::new(),
+        Server::local(
+            "fake",
+            vec!["python3".to_string(), script.to_string_lossy().into_owned()],
+            BTreeMap::new(),
+        )
+    }
+
+    /// A streamable-HTTP MCP server: JSON for initialize and calls, SSE for tools/list, and a session header it
+    /// requires on everything after initialize.
+    async fn http_server() -> u16 {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use axum::Json;
+        use axum::Router;
+
+        #[derive(Clone)]
+        struct Seen(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        async fn handler(State(seen): State<Seen>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
+            if headers.get("x-token").and_then(|value| value.to_str().ok()) != Some("t") {
+                return (StatusCode::UNAUTHORIZED, "missing token").into_response();
+            }
+            let method = message["method"].as_str().unwrap_or_default().to_string();
+            seen.0.lock().unwrap().push(method.clone());
+            if method == "initialize" {
+                let mut response = Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "http-fake", "version": "1" },
+                    }
+                }))
+                .into_response();
+                response.headers_mut().insert("mcp-session-id", HeaderValue::from_static("session-1"));
+                return response;
+            }
+            if method == "notifications/initialized" {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            if headers.get("mcp-session-id").and_then(|value| value.to_str().ok()) != Some("session-1") {
+                return (StatusCode::BAD_REQUEST, "missing session").into_response();
+            }
+            match method.as_str() {
+                "tools/list" => {
+                    let body = format!(
+                        "event: message\ndata: {}\n\ndata: {}\n\n",
+                        json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": {} }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": { "tools": [{ "name": "echo", "description": "Echo text",
+                                                    "inputSchema": { "type": "object" } }] }
+                        }),
+                    );
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+                }
+                "tools/call" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": { "content": [{ "type": "text",
+                        "text": format!("echoed: {}", message["params"]["arguments"]["text"].as_str().unwrap_or_default()) }] }
+                }))
+                .into_response(),
+                _ => Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })).into_response(),
+            }
         }
+
+        let seen = Seen(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let router = Router::new().route("/mcp", post(handler)).with_state(seen);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn talks_to_a_legacy_sse_server() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::response::sse::{Event, KeepAlive, Sse};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use futures_util::stream;
+        use std::convert::Infallible;
+        use tokio::sync::broadcast;
+
+        let (tx, _) = broadcast::channel::<String>(32);
+
+        async fn sse_get(
+            State(tx): State<broadcast::Sender<String>>,
+        ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+            let rx = tx.subscribe();
+            let first = stream::once(async { Ok(Event::default().event("endpoint").data("/messages?s=1")) });
+            let rest = stream::unfold(rx, |mut rx| async move {
+                rx.recv()
+                    .await
+                    .ok()
+                    .map(|data| (Ok::<Event, Infallible>(Event::default().event("message").data(data)), rx))
+            });
+            Sse::new(first.chain(rest)).keep_alive(KeepAlive::default())
+        }
+
+        async fn msg_post(
+            State(tx): State<broadcast::Sender<String>>,
+            Json(message): Json<Value>,
+        ) -> StatusCode {
+            let method = message["method"].as_str().unwrap_or_default();
+            let reply = match method {
+                "initialize" => Some(json!({
+                    "jsonrpc": "2.0", "id": message["id"],
+                    "result": { "protocolVersion": "2024-11-05", "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "sse-fake", "version": "1" } }
+                })),
+                "tools/list" => Some(json!({
+                    "jsonrpc": "2.0", "id": message["id"],
+                    "result": { "tools": [{ "name": "ping", "description": "Ping",
+                                            "inputSchema": { "type": "object" } }] }
+                })),
+                "tools/call" => Some(json!({
+                    "jsonrpc": "2.0", "id": message["id"],
+                    "result": { "content": [{ "type": "text", "text": "pong" }] }
+                })),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                let _ = tx.send(reply.to_string());
+            }
+            StatusCode::ACCEPTED
+        }
+
+        let router = Router::new()
+            .route("/sse", get(sse_get))
+            .route("/messages", post(msg_post))
+            .with_state(tx);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let server = Server::remote("legacy", format!("http://127.0.0.1:{port}/sse"), BTreeMap::new());
+        let mut client = Client::start(&server).await.expect("connects over legacy SSE");
+        let tools = client.tools().await.expect("tools");
+        assert_eq!(tools[0]["name"], "ping");
+        let output = client.call("ping", json!({})).await.expect("call");
+        assert_eq!(output, "pong");
+    }
+
+    #[tokio::test]
+    async fn talks_to_a_streamable_http_server() {
+        let port = http_server().await;
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let servers = Server::from_config(&json!({
+            "mcp": {
+                "remote-one": { "type": "remote", "url": url, "headers": { "x-token": "t" } }
+            }
+        }));
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].url.as_deref(), Some(url.as_str()));
+
+        let mut client = Client::start(&servers[0]).await.expect("connects over HTTP");
+        let tools = client.tools().await.expect("tools over SSE");
+        assert_eq!(tools[0]["name"], "echo");
+        let output = client.call("echo", json!({ "text": "hi" })).await.expect("call over JSON");
+        assert_eq!(output, "echoed: hi");
     }
 
     #[tokio::test]
@@ -276,18 +774,25 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn reads_only_local_servers_from_config() {
+    async fn reads_local_and_remote_servers_from_config() {
         let config = json!({
             "mcp": {
                 "local-one": { "type": "local", "command": ["node", "server.js"], "environment": { "TOKEN": "x" } },
-                "remote-one": { "type": "remote", "url": "https://example.com/mcp" },
+                "remote-one": { "type": "remote", "url": "https://example.com/mcp",
+                                "headers": { "Authorization": "Bearer t" } },
+                "off": { "type": "remote", "url": "https://example.com/off", "disabled": true },
                 "broken": { "type": "local" }
             }
         });
         let servers = Server::from_config(&config);
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].name, "local-one");
-        assert_eq!(servers[0].command, vec!["node", "server.js"]);
-        assert_eq!(servers[0].environment.get("TOKEN").map(String::as_str), Some("x"));
+        assert_eq!(servers.len(), 2);
+        let local = servers.iter().find(|server| server.name == "local-one").expect("local");
+        assert_eq!(local.command, vec!["node", "server.js"]);
+        assert_eq!(local.environment.get("TOKEN").map(String::as_str), Some("x"));
+        assert!(local.url.is_none());
+        let remote = servers.iter().find(|server| server.name == "remote-one").expect("remote");
+        assert_eq!(remote.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(remote.headers.get("Authorization").map(String::as_str), Some("Bearer t"));
+        assert!(remote.command.is_empty());
     }
 }
