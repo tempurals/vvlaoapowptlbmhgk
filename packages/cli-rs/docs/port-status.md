@@ -2,7 +2,7 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**123 / 195 endpoints implemented.**
+**129 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
@@ -148,14 +148,14 @@ appended to an edit.
 - [ ] `GET /api/integration/:integrationID/connect/command/:attemptID`
 - [ ] `DELETE /api/integration/:integrationID/connect/command/:attemptID`
 
-## pty (0/6)
+## pty (6/6)
 
-- [ ] `GET /api/pty`
-- [ ] `POST /api/pty`
-- [ ] `GET /api/pty/:ptyID`
-- [ ] `PUT /api/pty/:ptyID`
-- [ ] `DELETE /api/pty/:ptyID`
-- [ ] `POST /api/pty/:ptyID/connect-token`
+- [x] `GET /api/pty`
+- [x] `POST /api/pty`
+- [x] `GET /api/pty/:ptyID`
+- [x] `PUT /api/pty/:ptyID`
+- [x] `DELETE /api/pty/:ptyID`
+- [x] `POST /api/pty/:ptyID/connect-token`
 
 ## vcs (6/6)
 

@@ -456,6 +456,48 @@ unimplemented; the snapshot/checkpoint path gives a client the current screen.
 
 Pinned by `wire::terminal_socket_shapes_match_the_generated_types`.
 
+## The /api/pty terminal group
+
+The session-less terminal endpoints share the persistent terminals' records and PTY reader:
+`GET /api/pty` lists every terminal, `POST /api/pty` starts one without a session, `GET`/`PUT` read and rename it,
+`DELETE` stops it, and `POST /api/pty/{id}/connect-token` issues the same short-lived ticket the persistent group uses.
+
+```
+POST /api/pty {"command":"/bin/sh","args":["-c","echo pty-api; sleep 5"],"title":"ApiPty"}
+  -> {"data":{"id":"pty_73c1…","title":"ApiPty","status":"running","pid":130938,…}}
+GET /api/pty           -> the terminal in data[]
+PUT /api/pty/{id} {"title":"Renamed"} -> title "Renamed"
+POST /api/pty/{id}/connect-token      -> {"ticket":"tkt_0797…","expires_in":300}
+DELETE -> 204
+```
+
+Pinned by `wire::pty_shapes_match_the_generated_types`.
+
+## Parity harness and a second benchmark
+
+`scripts/parity.py` compares read-only endpoint responses with the TypeScript server (basic auth;
+`TS_PASSWORD=<the server's password>`), matching status codes and the key/type paths of each response. Run against
+both servers on `/data/proj`:
+
+```
+/api/info … /api/fs/list?path=.        13 endpoints
+12/13 match
+only gap: /api/model variants (reasoning-effort variants this port's config does not model)
+excluded by design: settings.apiKey (the Rust server never returns stored keys)
+```
+
+The shape fixes this exposed are in: `project.worktree` removed, default agent permission rules added, `vcs` omits
+null branch keys and `provider` when the directory is not a repository, sessions carry keyset `previous`/`next`
+anchors, and provider/model documents include `integrationID`, `package`, `settings.provider`, `compatibility` and
+`type`.
+
+The second performance benchmark covers the API event decoder:
+
+```
+cargo test --release -p opencode-api sse_decoder_throughput -- --ignored --nocapture
+sse decoder: 200000 events in 11.403529ms (17538430 events/s, 411.2 MB/s)
+```
+
 ## Test rig
 
 ```sh

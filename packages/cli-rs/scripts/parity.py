@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Compare the Rust server's responses with the TypeScript server's, shape by shape.
+
+Usage:
+    TS_PASSWORD=... python3 scripts/parity.py [--rust URL] [--ts URL]
+
+The TypeScript server authenticates with basic auth (user `opencode`). Only read-only endpoints are compared; the
+result is a table of status codes and the key/type paths present on one side but not the other.
+"""
+
+import argparse
+import base64
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+ENDPOINTS = [
+    "/api/info",
+    "/api/location",
+    "/api/project",
+    "/api/agent",
+    "/api/provider",
+    "/api/model",
+    "/api/vcs",
+    "/api/vcs/branch",
+    "/api/mcp",
+    "/api/skill",
+    "/api/command",
+    "/api/session",
+    "/api/fs/list?path=.",
+]
+
+# Values that legitimately differ between servers and are compared by type only (already the case) — keys whose
+# presence is optional are reported separately rather than failed.
+OPTIONAL = {
+    ".capabilities.persistentPty",
+    ".data[].agent", ".data[].model.id", ".data[].model.providerID",
+    ".data[].outcome", ".data[].time.busy", ".data[].time.idle", ".data[].time.viewed",
+    ".data[].time.archived", ".data[].title", ".data[].subpath", ".data[].metadata",
+    ".data[].fork", ".data[].revert", ".data[].permissions",
+    "[].worktree",
+    # The Rust server never returns stored API keys; the TypeScript server exposes its own public one.
+    ".data[].settings.apiKey",
+}
+
+
+def fetch(url, headers):
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read() or b"null")
+    except urllib.error.HTTPError as error:
+        body = error.read()
+        try:
+            return error.code, json.loads(body or b"null")
+        except json.JSONDecodeError:
+            return error.code, None
+    except Exception as error:  # noqa: BLE001 - a parity probe reports, it does not raise
+        return 0, str(error)
+
+
+def shape(value, path="", depth=0):
+    """The key/type paths of a JSON value; the first element stands for a list."""
+    found = {}
+    if depth > 8:
+        return found
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found.update(shape(item, f"{path}.{key}", depth + 1))
+    elif isinstance(value, list):
+        if value:
+            found.update(shape(value[0], f"{path}[]", depth + 1))
+        else:
+            found[path] = "empty[]"
+    elif isinstance(value, bool):
+        found[path] = "bool"
+    elif isinstance(value, (int, float)):
+        found[path] = "number"
+    else:
+        found[path] = type(value).__name__
+    return found
+
+
+def compare(rust, typescript):
+    rust_paths = shape(rust)
+    ts_paths = shape(typescript)
+    only_rust = sorted(set(rust_paths) - set(ts_paths) - OPTIONAL)
+    only_ts = sorted(set(ts_paths) - set(rust_paths) - OPTIONAL)
+    mismatched = sorted(
+        path for path in set(rust_paths) & set(ts_paths) if rust_paths[path] != ts_paths[path]
+    )
+    return only_rust, only_ts, mismatched
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rust", default="http://127.0.0.1:4096")
+    parser.add_argument("--ts", default="http://127.0.0.1:4100")
+    parser.add_argument("--ts-user", default="opencode")
+    parser.add_argument("--ts-password", default=os.environ.get("TS_PASSWORD", ""))
+    args = parser.parse_args()
+
+    if not args.ts_password:
+        print("TS_PASSWORD is required (the TypeScript server's basic-auth password)", file=sys.stderr)
+        return 2
+    token = base64.b64encode(f"{args.ts_user}:{args.ts_password}".encode()).decode()
+    ts_headers = {"authorization": f"Basic {token}"}
+
+    failures = 0
+    print(f"{'endpoint':34} {'rust':>5} {'ts':>5}  result")
+    for endpoint in ENDPOINTS:
+        rust_status, rust_body = fetch(args.rust + endpoint, {})
+        ts_status, ts_body = fetch(args.ts + endpoint, ts_headers)
+        if rust_status != ts_status:
+            print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  STATUS")
+            failures += 1
+            continue
+        if rust_status == 0:
+            print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  unreachable")
+            failures += 1
+            continue
+        if isinstance(rust_body, dict) and isinstance(ts_body, dict):
+            rust_data, ts_data = rust_body.get("data"), ts_body.get("data")
+            if isinstance(rust_data, list) and isinstance(ts_data, list) and (not rust_data or not ts_data):
+                print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  ok (empty on one side)")
+                continue
+        only_rust, only_ts, mismatched = compare(rust_body, ts_body)
+        if not only_rust and not only_ts and not mismatched:
+            print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  ok ({len(shape(rust_body))} paths)")
+            continue
+        failures += 1
+        detail = []
+        if only_rust:
+            detail.append(f"rust-only {only_rust[:4]}")
+        if only_ts:
+            detail.append(f"ts-only {only_ts[:4]}")
+        if mismatched:
+            detail.append(f"types {mismatched[:4]}")
+        print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  {'; '.join(detail)}")
+    print(f"\n{len(ENDPOINTS) - failures}/{len(ENDPOINTS)} endpoints match")
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

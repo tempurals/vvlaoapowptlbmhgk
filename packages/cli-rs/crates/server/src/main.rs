@@ -326,6 +326,12 @@ fn router(app: Shared) -> Router {
             axum::routing::post(pty_connect_token),
         )
         .route("/api/experimental/persistent-pty/shutdown", axum::routing::post(pty_shutdown))
+        .route("/api/pty", get(api_pty_list).post(api_pty_create))
+        .route(
+            "/api/pty/{pty}",
+            get(api_pty_get).put(api_pty_update).delete(api_pty_remove),
+        )
+        .route("/api/pty/{pty}/connect-token", axum::routing::post(api_pty_token))
         .route("/api/experimental/persistent-pty/handoff", axum::routing::post(pty_handoff))
         .route("/api/reference", get(located_list))
         .route("/api/websearch/provider", get(websearch_providers))
@@ -671,7 +677,7 @@ fn agent_entries(app: &App) -> Vec<Value> {
             "description": description,
             "mode": "primary",
             "hidden": false,
-            "permissions": [],
+            "permissions": [{ "action": "*", "resource": "*", "effect": "allow" }],
         });
         if let Some(model) = &model {
             entry["model"] = model.clone();
@@ -700,7 +706,6 @@ fn project_json(app: &App) -> Value {
     let now = now() as i64;
     let mut project = json!({
         "id": opencode_core::session::project_id(&app.directory),
-        "worktree": app.directory,
         "canonical": app.directory,
         "time": { "created": now, "updated": now, "active": now },
         "sandboxes": [],
@@ -920,9 +925,14 @@ async fn vcs(State(app): State<Shared>) -> Json<Value> {
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .filter(|branch| !branch.is_empty() && branch != "HEAD");
+    let mut data = json!({ "branch": {} });
+    if let Some(branch) = branch {
+        data["provider"] = json!("git");
+        data["branch"]["current"] = json!(branch);
+    }
     Json(json!({
         "location": { "directory": app.directory },
-        "data": { "provider": "git", "branch": { "current": branch, "default": Value::Null } },
+        "data": data,
     }))
 }
 
@@ -944,6 +954,7 @@ fn provider_json(config: &opencode_core::Config, directory: &str) -> Value {
         .map(|provider| {
             json!({
                 "id": provider.id,
+                "integrationID": provider.id,
                 "name": provider.name,
                 "package": provider.package,
                 "activation": "active",
@@ -984,7 +995,15 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
             "output": model.output_modalities,
             "temperature": model.temperature,
         },
+        "type": "chat",
         "variants": [],
+        "package": provider.package,
+        "settings": { "baseURL": provider.base_url, "provider": provider.id },
+        "compatibility": if model.reasoning {
+            json!({ "reasoningField": "reasoning_content" })
+        } else {
+            json!({})
+        },
         "time": { "released": 0 },
         "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }],
         "status": "active",
@@ -1020,8 +1039,36 @@ async fn active_sessions() -> Json<Value> {
     Json(json!({ "data": {} }))
 }
 
-async fn session_list(State(app): State<Shared>) -> Json<Value> {
-    Json(json!({ "data": app.store.list().await, "cursor": {} }))
+async fn session_list(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let all = app.store.list().await;
+    let limit = query.get("limit").and_then(|limit| limit.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
+    let start = query
+        .get("cursor")
+        .and_then(|cursor| {
+            let decoded = base64::engine::general_purpose::STANDARD.decode(cursor).ok()?;
+            let anchor: Value = serde_json::from_slice(&decoded).ok()?;
+            let id = anchor["anchor"]["id"].as_str()?;
+            all.iter().position(|session| session["id"] == json!(id)).map(|position| position + 1)
+        })
+        .unwrap_or(0);
+    let end = (start + limit).min(all.len());
+    let data: Vec<Value> = all[start..end].to_vec();
+    let mut cursor = json!({});
+    if let Some(first) = all.get(start) {
+        cursor["previous"] = json!(session_anchor(first, "previous"));
+    }
+    if let Some(last) = all.get(end.saturating_sub(1)) {
+        cursor["next"] = json!(session_anchor(last, "next"));
+    }
+    Json(json!({ "data": data, "cursor": cursor }))
+}
+
+/// The base64 JSON anchor the TypeScript server uses for session pagination.
+fn session_anchor(session: &Value, direction: &str) -> String {
+    let anchor = json!({
+        "anchor": { "id": session["id"], "time": session["time"]["created"], "direction": direction },
+    });
+    base64::engine::general_purpose::STANDARD.encode(anchor.to_string())
 }
 
 async fn session_create(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
@@ -2540,12 +2587,25 @@ async fn pty_create(State(app): State<Shared>, Path(session): Path<String>, body
         .unwrap_or(24)
         .clamp(1, 300) as u16;
 
-    let spawned = match pty::spawn(&command, &args, &cwd, &env, cols, rows) {
-        Ok(spawned) => spawned,
-        Err(error) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response()
-        }
-    };
+    match start_pty(&app, &command, &args, &cwd, &title, &env, cols, rows, &session).await {
+        Ok((_, info)) => Json(json!({ "data": info })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+/// Starts a terminal and records it; the handle the caller gets is its id and `PersistentPtyInfo`.
+pub(crate) async fn start_pty(
+    app: &Shared,
+    command: &str,
+    args: &[String],
+    cwd: &str,
+    title: &str,
+    env: &HashMap<String, String>,
+    cols: u16,
+    rows: u16,
+    session: &str,
+) -> Result<(String, Value), String> {
+    let spawned = pty::spawn(command, args, cwd, env, cols, rows).map_err(|error| error.to_string())?;
     let id = opencode_core::session::id("pty");
     let screen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let info = json!({
@@ -2566,7 +2626,7 @@ async fn pty_create(State(app): State<Shared>, Path(session): Path<String>, body
         id.clone(),
         PtyRecord {
             info: info.clone(),
-            session: session.clone(),
+            session: session.to_string(),
             screen: screen.clone(),
             child: Some(spawned.child),
         },
@@ -2577,7 +2637,7 @@ async fn pty_create(State(app): State<Shared>, Path(session): Path<String>, body
     tokio::spawn(async move {
         read_pty(app2, reader, master, screen).await;
     });
-    Json(json!({ "data": info })).into_response()
+    Ok((id, info))
 }
 
 /// Mirrors a terminal's output into its screen until the process closes the PTY.
@@ -3800,6 +3860,118 @@ async fn pty_handoff() -> Json<Value> {
     Json(json!({ "handoff": Value::Null }))
 }
 
+/// The `Pty` view of a terminal record (the older, session-less shape).
+fn pty_view(info: &Value) -> Value {
+    let mut value = json!({
+        "id": info["id"],
+        "title": info["userTitle"].as_str().or_else(|| info["title"].as_str()).unwrap_or("Terminal"),
+        "command": info["command"],
+        "args": info["args"],
+        "cwd": info["cwd"],
+        "status": if info["status"] == json!("running") { "running" } else { "exited" },
+        "pid": info["pid"],
+    });
+    if let Some(exit) = info["exitCode"].as_i64() {
+        value["exitCode"] = json!(exit);
+    }
+    value
+}
+
+/// `PtyListOutput`: every terminal this server started, including session-less ones.
+async fn api_pty_list(State(app): State<Shared>) -> Json<Value> {
+    let data: Vec<Value> = app
+        .ptys
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .map(|record| pty_view(&record.info))
+        .collect();
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+/// `POST /api/pty`: starts a terminal that no session owns.
+async fn api_pty_create(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let command = input
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()));
+    let args: Vec<String> = input
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|args| args.iter().filter_map(|value| value.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let cwd = input.get("cwd").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.directory.clone());
+    let title = input.get("title").and_then(Value::as_str).unwrap_or("Terminal").to_string();
+    let env: HashMap<String, String> = input
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|env| {
+            env.iter()
+                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    match start_pty(&app, &command, &args, &cwd, &title, &env, 80, 24, "").await {
+        Ok((_, info)) => Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&info) })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+/// `PtyGetOutput`.
+async fn api_pty_get(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
+    let info = app
+        .ptys
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&pty)
+        .map(|record| record.info.clone());
+    match info {
+        Some(info) => Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&info) })).into_response(),
+        None => not_found("terminal"),
+    }
+}
+
+/// `PUT /api/pty/{id}`: renames a terminal.
+async fn api_pty_update(State(app): State<Shared>, Path(pty): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(record) = ptys.get_mut(&pty) else { return not_found("terminal") };
+    if let Some(title) = input.get("title").and_then(Value::as_str) {
+        record.info["title"] = json!(title);
+    }
+    Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&record.info) })).into_response()
+}
+
+/// `DELETE /api/pty/{id}`.
+async fn api_pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> StatusCode {
+    let record = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&pty);
+    let Some(mut record) = record else { return StatusCode::NOT_FOUND };
+    if let Some(child) = record.child.as_mut() {
+        let _ = child.start_kill();
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// `PtyConnectTokenOutput`: a short-lived ticket for the terminal socket, which has no listener yet.
+async fn api_pty_token(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
+    if !app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&pty) {
+        return not_found("terminal");
+    }
+    let ticket = opencode_core::session::id("tkt");
+    let expires_in = 300i64;
+    app.pty_tickets
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(ticket.clone(), now() + (expires_in as f64) * 1000.0);
+    Json(json!({
+        "location": { "directory": app.directory },
+        "data": { "ticket": ticket, "expires_in": expires_in },
+    }))
+    .into_response()
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -4325,6 +4497,25 @@ mod wire {
         let handoff: opencode_api_types::ExperimentalPersistentPtyHandoffOutput =
             serde_json::from_value(json!({ "handoff": null })).expect("the handoff decodes");
         assert!(handoff.handoff.is_none());
+    }
+
+    /// The session-less `Pty` shape and its list decode as the client's generated types.
+    #[test]
+    fn pty_shapes_match_the_generated_types() {
+        let pty: opencode_api_types::Pty = serde_json::from_value(json!({
+            "id": "pty_1", "title": "T", "command": "/bin/sh", "args": [], "cwd": "/tmp",
+            "status": "running", "pid": 1,
+        }))
+        .expect("the terminal decodes");
+        assert_eq!(pty.status, opencode_api_types::PtyStatus::Running);
+
+        let list: opencode_api_types::PtyListOutput = serde_json::from_value(json!({
+            "location": { "directory": "/tmp" },
+            "data": [{ "id": "pty_1", "title": "T", "command": "/bin/sh", "args": [], "cwd": "/tmp",
+                        "status": "exited", "pid": 1, "exitCode": 0 }],
+        }))
+        .expect("the terminal list decodes");
+        assert_eq!(list.data.len(), 1);
     }
 
     #[test]

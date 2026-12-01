@@ -294,4 +294,38 @@ mod tests {
         assert!(push(&mut decoder, second).is_ok());
         assert_eq!(push(&mut decoder, b"\n"), Err(Error::EventTooLarge));
     }
+    /// Benchmark: how fast the decoder turns an SSE body into payloads. Run with
+    /// `cargo test --release -p opencode-api sse_decoder_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn sse_decoder_throughput() {
+        use std::time::Instant;
+
+        let mut body = String::new();
+        for index in 0..200_000 {
+            body.push_str("data: {\"index\":");
+            body.push_str(&index.to_string());
+            body.push_str("}\n\n");
+        }
+        let bytes = body.as_bytes();
+        let mut decoder = Decoder::new();
+        let mut payloads = VecDeque::new();
+        let started = Instant::now();
+        let mut count = 0usize;
+        for chunk in bytes.chunks(16 * 1024) {
+            decoder.push(chunk, &mut payloads).unwrap();
+            count += payloads.len();
+            payloads.clear();
+        }
+        decoder.finish(&mut payloads);
+        count += payloads.len();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "sse decoder: {count} events in {elapsed:?} ({:.0} events/s, {:.1} MB/s)",
+            count as f64 / elapsed.as_secs_f64(),
+            bytes.len() as f64 / elapsed.as_secs_f64() / 1_000_000.0
+        );
+        assert_eq!(count, 200_000);
+    }
+
 }
