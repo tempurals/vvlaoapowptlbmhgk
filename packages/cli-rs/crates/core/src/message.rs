@@ -60,6 +60,17 @@ impl ToolPart {
 pub enum Message {
     User { id: String, created: f64, text: String },
     Assistant { id: String, created: f64, completed: Option<f64>, agent: String, model: Value, parts: Vec<Part> },
+    /// A shell a turn ran (`SessionMessageShell`): its own transcript row, replayed on reload like a tool part.
+    Shell {
+        id: String,
+        created: f64,
+        completed: Option<f64>,
+        shell: String,
+        command: String,
+        status: String,
+        exit: Option<f64>,
+        output: Option<Value>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -86,16 +97,30 @@ impl Message {
         }
     }
 
+    /// A `session.shell.started` row: the command as it starts, with no output yet.
+    pub fn shell(id: String, info: &Value) -> Self {
+        Self::Shell {
+            id,
+            created: info["time"]["started"].as_f64().unwrap_or_else(now),
+            completed: None,
+            shell: info["id"].as_str().unwrap_or_default().to_string(),
+            command: info["command"].as_str().unwrap_or_default().to_string(),
+            status: info["status"].as_str().unwrap_or("running").to_string(),
+            exit: info["exit"].as_f64(),
+            output: None,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
-            Self::User { id, .. } | Self::Assistant { id, .. } => id,
+            Self::User { id, .. } | Self::Assistant { id, .. } | Self::Shell { id, .. } => id,
         }
     }
 
     pub fn parts_mut(&mut self) -> Option<&mut Vec<Part>> {
         match self {
             Self::Assistant { parts, .. } => Some(parts),
-            Self::User { .. } => None,
+            Self::User { .. } | Self::Shell { .. } => None,
         }
     }
 
@@ -111,6 +136,9 @@ impl Message {
                 })
                 .collect::<Vec<_>>()
                 .join(""),
+            Self::Shell { output, .. } => {
+                output.as_ref().and_then(|output| output["output"].as_str()).unwrap_or_default().to_string()
+            }
         }
     }
 
@@ -118,6 +146,7 @@ impl Message {
         match self {
             Self::User { .. } => "user",
             Self::Assistant { .. } => "assistant",
+            Self::Shell { .. } => "shell",
         }
     }
 
@@ -126,6 +155,27 @@ impl Message {
         match self {
             Self::User { id, created, text } => {
                 json!({ "id": id, "time": { "created": created }, "type": "user", "text": text })
+            }
+            Self::Shell { id, created, completed, shell, command, status, exit, output } => {
+                let mut time = json!({ "created": created });
+                if let Some(completed) = completed {
+                    time["completed"] = json!(completed);
+                }
+                let mut value = json!({
+                    "id": id,
+                    "time": time,
+                    "type": "shell",
+                    "shellID": shell,
+                    "command": command,
+                    "status": status,
+                });
+                if let Some(exit) = exit {
+                    value["exit"] = json!(exit);
+                }
+                if let Some(output) = output {
+                    value["output"] = output.clone();
+                }
+                value
             }
             Self::Assistant { id, created, completed, agent, model, parts } => {
                 let mut time = json!({ "created": created });
@@ -172,6 +222,16 @@ impl Message {
                     parts,
                 })
             }
+            "shell" => Some(Self::Shell {
+                id,
+                created,
+                completed: value["time"].get("completed").and_then(Value::as_f64),
+                shell: value.get("shellID")?.as_str()?.to_string(),
+                command: value.get("command")?.as_str()?.to_string(),
+                status: value.get("status")?.as_str()?.to_string(),
+                exit: value.get("exit").and_then(Value::as_f64),
+                output: value.get("output").cloned(),
+            }),
             _ => None,
         }
     }

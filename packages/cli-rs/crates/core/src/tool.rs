@@ -30,11 +30,11 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn ok(output: impl Into<String>) -> Self {
+    pub fn ok(output: impl Into<String>) -> Self {
         Self { output: truncate(output.into()), error: None }
     }
 
-    fn failed(error: impl Into<String>) -> Self {
+    pub fn failed(error: impl Into<String>) -> Self {
         let error = error.into();
         Self { output: error.clone(), error: Some(error) }
     }

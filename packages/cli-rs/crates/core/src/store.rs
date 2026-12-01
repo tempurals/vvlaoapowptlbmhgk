@@ -229,6 +229,7 @@ impl Store {
             .await
             .iter()
             .filter_map(Message::from_value)
+            .filter(|message| message.role() != "shell")
             .map(|message| (message.role().to_string(), message.text()))
             .collect()
     }
@@ -335,6 +336,19 @@ impl Store {
                     }
                     part.completed = Some(crate::session::now());
                 }
+            })
+            .await;
+    }
+
+    /// Finishes a stored shell row: status, exit code, output, and when it completed.
+    pub async fn finish_shell(&self, session: &str, id: &str, info: Value, output: Value) {
+        let _ = self
+            .mutate(session, id, move |stored| {
+                let Message::Shell { completed, status, exit, output: held, .. } = stored else { return };
+                *status = info["status"].as_str().unwrap_or("exited").to_string();
+                *exit = info["exit"].as_f64();
+                *completed = info["time"]["completed"].as_f64();
+                *held = Some(output);
             })
             .await;
     }
@@ -507,6 +521,37 @@ mod tests {
         let conversation = store.conversation(&id).await;
         assert_eq!(conversation, vec![("user".to_string(), "hello".to_string()), ("assistant".to_string(), "hi there".to_string())]);
         assert!(store.get(&user_id).await.is_none(), "only sessions are addressable as sessions");
+    }
+
+    #[tokio::test]
+    async fn a_shell_row_replays_with_its_output() {
+        let (store, _dir) = store();
+        let session = Session::new("/tmp/project");
+        let id = session.id.clone();
+        store.create(session).await.unwrap();
+
+        let started = serde_json::json!({
+            "id": "sh_1", "command": "echo hi", "status": "running", "time": { "started": 1.0 }
+        });
+        store.append(&id, Message::shell("msg_shell".to_string(), &started)).await.unwrap();
+        let finished = serde_json::json!({
+            "id": "sh_1", "command": "echo hi", "status": "exited", "exit": 0.0,
+            "time": { "started": 1.0, "completed": 2.0 }
+        });
+        let output = serde_json::json!({ "output": "hi\n", "cursor": 3, "size": 3, "truncated": false });
+        store.finish_shell(&id, "msg_shell", finished, output).await;
+
+        let rows = store.messages(&id).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["type"], "shell");
+        assert_eq!(row["shellID"], "sh_1");
+        assert_eq!(row["status"], "exited");
+        assert_eq!(row["output"]["output"], "hi\n");
+        assert!(row["time"]["completed"].is_number());
+
+        // The row is not a provider message.
+        assert!(store.conversation(&id).await.is_empty());
     }
 
     #[tokio::test]

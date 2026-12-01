@@ -659,7 +659,8 @@ fn model_json(config: &opencode_core::Config, directory: &str) -> Value {
 
 fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config::Model) -> Value {
     json!({
-        "id": format!("{}/{}", provider.id, model.id),
+        // The model's own id: the client resolves a ModelRef by (providerID, id).
+        "id": model.id,
         "modelID": model.id,
         "providerID": provider.id,
         "name": model.name,
@@ -1294,40 +1295,43 @@ async fn shell_create(State(app): State<Shared>, body: Option<Json<Value>>) -> R
     let timeout = input.get("timeout").and_then(Value::as_i64).filter(|ms| *ms > 0);
     let metadata = input.get("metadata").cloned().unwrap_or_else(|| json!({}));
 
+    match start_shell(&app, command, &cwd, timeout, metadata).await {
+        Ok((_, info, _)) => Json(json!({ "location": { "directory": app.directory }, "data": info })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+/// One shell's exit: its status (`exited` | `timeout` | `killed`) and code.
+pub(crate) struct ShellExit {
+    pub(crate) status: &'static str,
+    pub(crate) exit: Option<f64>,
+}
+
+/// Starts `command` and records the shell. The returned handle finishes when the process does, after `shell.exited`
+/// went out; a caller that needs the output (a tool call) awaits it.
+pub(crate) async fn start_shell(
+    app: &Shared,
+    command: &str,
+    cwd: &str,
+    timeout: Option<i64>,
+    metadata: Value,
+) -> Result<(String, Value, tokio::task::JoinHandle<Option<ShellExit>>), String> {
     let id = opencode_core::session::id("sh");
     let directory = std::env::temp_dir().join("opencode").join("shells");
-    if let Err(error) = tokio::fs::create_dir_all(&directory).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
-    }
+    tokio::fs::create_dir_all(&directory).await.map_err(|error| error.to_string())?;
     let file = directory.join(format!("{id}.log"));
-    let log = match std::fs::File::create(&file) {
-        Ok(log) => log,
-        Err(error) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response()
-        }
-    };
-    let errors = match log.try_clone() {
-        Ok(errors) => errors,
-        Err(error) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response()
-        }
-    };
+    let log = std::fs::File::create(&file).map_err(|error| error.to_string())?;
+    let errors = log.try_clone().map_err(|error| error.to_string())?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    let child = match tokio::process::Command::new(&shell)
+    let child = tokio::process::Command::new(&shell)
         .arg("-c")
         .arg(command)
-        .current_dir(&cwd)
+        .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(errors))
         .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&file).await;
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
-        }
-    };
+        .map_err(|error| error.to_string())?;
     let pid = child.id().map(i64::from);
     let info = json!({
         "id": id,
@@ -1349,22 +1353,20 @@ async fn shell_create(State(app): State<Shared>, body: Option<Json<Value>>) -> R
 
     let app2 = app.clone();
     let started = id.clone();
-    tokio::spawn(async move {
-        wait_shell(app2, started, timeout).await;
-    });
-
-    Json(json!({ "location": { "directory": app.directory }, "data": info })).into_response()
+    let done = tokio::spawn(async move { wait_shell(app2, started, timeout).await });
+    Ok((id, info, done))
 }
 
-/// Polls a shell until it exits, killing it when its timeout passes. The record stays for `shell_output` to read.
-async fn wait_shell(app: Shared, id: String, timeout: Option<i64>) {
+/// Polls a shell until it exits, killing it when its timeout passes, and publishes `shell.exited`. The record stays for
+/// `shell_output` and `shell_get` to read.
+async fn wait_shell(app: Shared, id: String, timeout: Option<i64>) -> Option<ShellExit> {
     let deadline = timeout.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms as u64));
     let mut timed_out = false;
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let mut shells = app.shells.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(record) = shells.get_mut(&id) else { return };
-        let Some(child) = record.child.as_mut() else { return };
+        let record = shells.get_mut(&id)?;
+        let child = record.child.as_mut()?;
         match child.try_wait() {
             Ok(Some(status)) => {
                 let code = status.code().map(f64::from);
@@ -1383,7 +1385,7 @@ async fn wait_shell(app: Shared, id: String, timeout: Option<i64>) {
                     opencode_core::event::shell_exited(&app.sequencer, &app.directory, &id, code, status);
                 drop(shells);
                 let _ = app.bus.send(event);
-                return;
+                return Some(ShellExit { status, exit: code });
             }
             Ok(None) => {
                 if let Some(deadline) = deadline
@@ -1394,9 +1396,52 @@ async fn wait_shell(app: Shared, id: String, timeout: Option<i64>) {
                     let _ = child.start_kill();
                 }
             }
-            Err(_) => return,
+            Err(_) => return None,
         }
     }
+}
+
+/// The shell's output file and size, capped at its last 1 MiB.
+pub(crate) async fn shell_text(app: &Shared, id: &str) -> (String, i64) {
+    let file = app
+        .shells
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(id)
+        .map(|record| record.file.clone());
+    let Some(file) = file else { return (String::new(), 0) };
+    let bytes = tokio::fs::read(&file).await.unwrap_or_default();
+    let size = bytes.len() as i64;
+    let start = bytes.len().saturating_sub(1024 * 1024);
+    (String::from_utf8_lossy(&bytes[start..]).into_owned(), size)
+}
+
+/// A shell record's current `ShellInfo`, or `None` once it was forgotten.
+pub(crate) fn shell_record(app: &Shared, id: &str) -> Option<Value> {
+    app.shells
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(id)
+        .map(|record| record.info.clone())
+}
+
+/// `SessionMessageShellOutput`: the last 64 KiB of `text`, and where it ends in the file.
+pub(crate) fn shell_output_value(text: &str, size: i64) -> Value {
+    const TAIL: usize = 64 * 1024;
+    let mut output = text;
+    if text.len() > TAIL {
+        let mut cut = text.len() - TAIL;
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        output = &text[cut..];
+    }
+    json!({
+        "output": output,
+        "cursor": size,
+        "size": size,
+        "truncated": output.len() < text.len(),
+    })
 }
 
 /// `GET /api/shell/{id}`: the shell's current record, including after it exited.
@@ -1713,6 +1758,33 @@ mod wire {
         assert_eq!(decoded.file, "tracked.txt");
         assert_eq!((decoded.additions, decoded.deletions), (1, 1));
         assert_eq!(decoded.status, opencode_api_types::FileDiffInfoStatus::Modified);
+    }
+
+    /// The session shell events and the tool progress that points at the shell decode as the client's generated types.
+    #[test]
+    fn session_shell_events_match_the_generated_types() {
+        use opencode_core::event::*;
+
+        let sequencer = Sequencer::default();
+        let info = json!({
+            "id": "sh_1", "status": "running", "command": "echo hi", "cwd": "/tmp", "shell": "/bin/sh",
+            "file": "/tmp/opencode/shells/sh_1.log", "pid": 42, "metadata": { "sessionID": "ses_1" },
+            "time": { "started": 1.0 },
+        });
+        let output = json!({ "output": "hi\n", "cursor": 3, "size": 3, "truncated": false });
+        let events = [
+            (session_shell_started(&sequencer, "ses_1", &info), "session.shell.started"),
+            (session_shell_ended(&sequencer, "ses_1", &info, output), "session.shell.ended"),
+            (
+                tool_progress(&sequencer, "ses_1", "msg_1", "call_1", json!({ "shellID": "sh_1" })),
+                "session.tool.progress",
+            ),
+        ];
+        for (value, kind) in events {
+            let decoded: opencode_api_types::V2Event = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
+            assert_eq!(decoded.tag(), kind);
+        }
     }
 
     #[test]

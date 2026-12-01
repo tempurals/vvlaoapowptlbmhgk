@@ -322,6 +322,40 @@ pub fn shell_deleted(sequencer: &Sequencer, location: &str, shell: &str) -> Valu
     event
 }
 
+
+/// `session.shell.started`: a shell a session runs, as part of a tool call. The client inserts a shell message from it
+/// and streams the output from `GET /api/shell/{id}/output`.
+pub fn session_shell_started(sequencer: &Sequencer, session: &str, shell: &Value) -> Value {
+    envelope(sequencer, "session.shell.started", session, json!({ "sessionID": session, "shell": shell }))
+}
+
+/// `session.shell.ended`: the shell exited, with the output the client keeps.
+pub fn session_shell_ended(sequencer: &Sequencer, session: &str, shell: &Value, output: Value) -> Value {
+    envelope(
+        sequencer,
+        "session.shell.ended",
+        session,
+        json!({ "sessionID": session, "shell": shell, "output": output }),
+    )
+}
+
+/// `session.tool.progress`: where a running tool's live output is. `metadata.shellID` is what the shell tool view
+/// reads to poll the shell's output.
+pub fn tool_progress(
+    sequencer: &Sequencer,
+    session: &str,
+    message: &str,
+    id: &str,
+    metadata: Value,
+) -> Value {
+    envelope(
+        sequencer,
+        "session.tool.progress",
+        session,
+        json!({ "sessionID": session, "assistantMessageID": message, "id": id, "metadata": metadata }),
+    )
+}
+
 /// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
 /// prompt submitted before it arrives waits.
 pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {

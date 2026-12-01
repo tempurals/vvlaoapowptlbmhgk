@@ -145,6 +145,51 @@ In the TUI, `session.child.first` (Down) opens the composer's Shell tab and Ente
 
 Pinned by `wire::shell_events_match_the_generated_types` and `wire::patches_match_the_generated_file_diff`.
 
+## The bash tool runs through the shell manager
+
+A `bash` call no longer spawns an anonymous subprocess. It uses `start_shell`, so the same record serves the transcript
+row, the tool view and the terminal pane:
+
+```
+session.shell.started   shell {id, command, status: running, metadata: {sessionID}}
+session.tool.progress   metadata {shellID}          (the tool view polls /api/shell/{id}/output)
+session.shell.ended     shell {status: exited, exit, time.completed}, output {output, cursor, size}
+session.tool.success    the truncated output
+```
+
+The shell row is also written to the server transcript (`Message::Shell`, finished with `Store::finish_shell`), so it
+replays on reload:
+
+```
+GET /api/session/{id}/message
+shell sh_5040… exited {"output":"reload-ok\n","cursor":10,"size":10,"truncated":false}
+```
+
+Reopening the session (`-s <id>`) renders the same rows:
+
+```
+  Use the bash tool to run exactly: echo reload-ok
+     reload-ok
+     + 1 command
+  $ echo reload-ok
+  reload-ok
+```
+
+While a tool shell runs, the composer's Shell tab and the output dialog follow it live:
+
+```
+  Subagents  Shell  Terminals
+  echo begin; sleep 4; echo middle; sleep 4; echo end
+
+  Shell output                                    Running  esc
+  echo begin; sleep 4; echo middle; sleep 4; echo end
+  begin
+  middle
+```
+
+`session.tool.progress` carries `metadata.shellID`, which is what `crates/tui/src/routes/session/tools/shell.rs` reads
+to poll the same file.
+
 ## Test rig
 
 ```sh

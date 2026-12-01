@@ -231,7 +231,9 @@ pub async fn run(
                     &call.id,
                     input,
                 ));
-                if let Some(result) = app.call_mcp(&call.name, call.arguments.clone()).await {
+                if call.name == "bash" {
+                    run_bash(&app, &session, &message_id, &call).await
+                } else if let Some(result) = app.call_mcp(&call.name, call.arguments.clone()).await {
                     match result {
                         Ok(output) => opencode_core::tool::Outcome { output, error: None },
                         Err(error) => opencode_core::tool::Outcome { output: String::new(), error: Some(error) },
@@ -285,6 +287,65 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or_default()
+}
+
+/// Runs a `bash` call through the shell manager, so the transcript's shell message and the tool view stream the same
+/// output from `GET /api/shell/{id}/output`.
+async fn run_bash(
+    app: &Arc<App>,
+    session: &str,
+    message: &str,
+    call: &Call,
+) -> opencode_core::tool::Outcome {
+    let Some(command) = call.arguments.get("command").and_then(Value::as_str).filter(|text| !text.trim().is_empty())
+    else {
+        return opencode_core::tool::Outcome::failed("bash needs a command");
+    };
+    let seconds = call.arguments.get("timeout").and_then(Value::as_u64).unwrap_or(30).clamp(1, 120);
+    let started = crate::start_shell(
+        app,
+        command,
+        &app.directory,
+        Some((seconds * 1000) as i64),
+        json!({ "sessionID": session }),
+    )
+    .await;
+    let (id, info, done) = match started {
+        Ok(started) => started,
+        Err(error) => return opencode_core::tool::Outcome::failed(error),
+    };
+
+    let _ = app.store
+        .append(session, opencode_core::message::Message::shell(id.clone(), &info))
+        .await;
+    let _ = app.bus.send(event::session_shell_started(&app.sequencer, session, &info));
+    let _ = app.bus.send(event::tool_progress(
+        &app.sequencer,
+        session,
+        message,
+        &call.id,
+        json!({ "shellID": id }),
+    ));
+
+    let exit = done.await.ok().flatten();
+    let (text, size) = crate::shell_text(app, &id).await;
+    let info = crate::shell_record(app, &id).unwrap_or(info);
+    let output = crate::shell_output_value(&text, size);
+    app.store.finish_shell(session, &id, info.clone(), output.clone()).await;
+    let _ = app.bus.send(event::session_shell_ended(&app.sequencer, session, &info, output));
+
+    match exit {
+        Some(exit) if exit.status == "exited" => {
+            let output = if text.trim().is_empty() {
+                format!("(exit {})", exit.exit.unwrap_or(-1.0) as i64)
+            } else {
+                text
+            };
+            opencode_core::tool::Outcome::ok(output)
+        }
+        Some(_) => opencode_core::tool::Outcome::failed(format!("command timed out after {seconds}s")),
+        None => opencode_core::tool::Outcome::failed("command was killed".to_string()),
+    }
 }
 
 /// Asks the user, through `permission.asked`, whether a tool may run.
