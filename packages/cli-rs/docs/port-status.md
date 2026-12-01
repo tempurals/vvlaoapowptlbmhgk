@@ -9,6 +9,9 @@ A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`re
 `session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
 appended to an edit.
 
+Terminal sockets redeem single-use tickets: `/api/pty/{pty}/connect` carries raw chunks with a cursor meta frame,
+and `/api/experimental/persistent-pty/{pty}/connect` carries replay, framed input, resize and exit frames.
+
 ## experimental (80/80)
 
 - [x] `GET /api/experimental/session/stats`

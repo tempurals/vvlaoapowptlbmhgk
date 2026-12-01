@@ -754,6 +754,46 @@ OpenAI-compatible provider, `settings.reasoningEffort` becomes `reasoning_effort
 settings block while still applying any explicit body fields and headers. Variant resolution is pinned by
 `wire::a_model_ref_selects_its_variant_and_the_list_reports_it` and `provider::tests::a_selected_variant_overrides_body_fields`.
 
+## Terminal sockets
+
+Two websocket routes carry a terminal, both redeeming the single-use ticket minted by
+`POST /api/pty/{id}/connect-token` or `POST /api/experimental/persistent-pty/{id}/connect-token`. A ticket is bound to
+one terminal and is consumed at the handshake; a second connect with it is 403.
+
+`/api/experimental/persistent-pty/{pty}/connect?ticket=…&cursor=…&input_protocol=1&attachment_id=…&role=…&takeover=true`
+speaks the framed protocol:
+
+```
+{"type":"attached","attachmentID":"live","inputProtocol":1,"info":{…},"role":"controller",
+ "generation":1,"replay":{"requestedOffset":0,"availableOffset":0,"endOffset":56,"truncated":false}}
+<raw replay bytes>
+{"type":"replay_complete","endOffset":56}
+```
+
+Input frames are `type: u8, cols: u16 BE, rows: u16 BE, payload`; type 1 writes the payload to the PTY, type 0 resizes
+it. Output is raw binary. A resize publishes `{"type":"resized","cols":100,"rows":30,"generation":…,"checkpoint":"…"}`
+to every attachment and updates the stored `info.size`. A controller takeover closes the previous controllers with 1012;
+removing the terminal closes its sockets and publishes `pty.deleted`.
+
+`/api/pty/{pty}/connect?ticket=…` is the classic socket: replay chunks as text, then a `0x00` + `{"cursor":n}` meta
+frame, then live output; inbound text is written to the terminal.
+
+Live check against the release binary:
+
+```
+attached: {"requestedOffset":0,"availableOffset":0,"endOffset":56,"truncated":false} role: controller
+replay_complete at 56
+resized: 100 x 30
+size after resize: {"cols":100,"rows":30}
+output carried live:ok: true
+ticket reuse: rejected
+```
+
+Terminal lifecycle is published on the event bus: `pty.created`, `pty.updated`, `pty.exited`, `pty.deleted`, plus
+`persistent-pty.added` / `updated` / `removed` for session-owned terminals. The end-to-end test
+`pty_socket::a_terminal_socket_replays_and_carries_input_and_resize` starts a real server and PTY, redeems a ticket,
+sends framed input and resize, asserts the replay, rejects the reused ticket, and checks `pty.deleted`.
+
 ## Test rig
 
 ```sh

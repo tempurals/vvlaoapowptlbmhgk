@@ -357,6 +357,51 @@ pub fn tool_progress(
 }
 
 
+/// A location-scoped event: the client reads `location`, and the event carries no durable aggregate.
+fn location_event(sequencer: &Sequencer, kind: &str, location: &str, data: Value) -> Value {
+    let mut value = envelope(sequencer, kind, location, data);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("durable");
+        object.insert("location".into(), json!({ "directory": location }));
+    }
+    value
+}
+
+/// `pty.created`: a terminal started.
+pub fn pty_created(sequencer: &Sequencer, location: &str, info: &Value) -> Value {
+    location_event(sequencer, "pty.created", location, json!({ "info": info }))
+}
+
+/// `pty.updated`: a terminal was renamed or resized.
+pub fn pty_updated(sequencer: &Sequencer, location: &str, info: &Value) -> Value {
+    location_event(sequencer, "pty.updated", location, json!({ "info": info }))
+}
+
+/// `pty.exited`: a terminal's process ended.
+pub fn pty_exited(sequencer: &Sequencer, location: &str, id: &str, exit_code: i64) -> Value {
+    location_event(sequencer, "pty.exited", location, json!({ "id": id, "exitCode": exit_code }))
+}
+
+/// `pty.deleted`: a terminal was removed.
+pub fn pty_deleted(sequencer: &Sequencer, location: &str, id: &str) -> Value {
+    location_event(sequencer, "pty.deleted", location, json!({ "id": id }))
+}
+
+/// `persistent-pty.added`: a session's terminal started.
+pub fn persistent_pty_added(sequencer: &Sequencer, session: &str, terminal: &Value) -> Value {
+    envelope(sequencer, "persistent-pty.added", session, json!({ "sessionID": session, "terminal": terminal }))
+}
+
+/// `persistent-pty.updated`: a session's terminal was renamed or resized.
+pub fn persistent_pty_updated(sequencer: &Sequencer, session: &str, terminal: &Value) -> Value {
+    envelope(sequencer, "persistent-pty.updated", session, json!({ "sessionID": session, "terminal": terminal }))
+}
+
+/// `persistent-pty.removed`: a session's terminal was removed.
+pub fn persistent_pty_removed(sequencer: &Sequencer, session: &str, pty: &str) -> Value {
+    envelope(sequencer, "persistent-pty.removed", session, json!({ "sessionID": session, "ptyID": pty }))
+}
+
 /// `filesystem.changed`: a watched path changed. `file` is relative to the location when it is inside it.
 pub fn filesystem_changed(sequencer: &Sequencer, location: &str, file: &str, event: &str) -> Value {
     let mut value = envelope(sequencer, "filesystem.changed", location, json!({ "file": file, "event": event }));

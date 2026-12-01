@@ -13,7 +13,7 @@ path = "src/main.rs"
 opencode-api-types = { path = "../api-types" }
 opencode-core = { path = "../core" }
 opencode-local = { path = "../local" }
-axum = { version = "0.8", features = ["json"] }
+axum = { version = "0.8", features = ["json", "ws"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "signal", "process", "io-util"] }
 serde_json = { workspace = true }
 futures-util = { workspace = true }
@@ -24,3 +24,6 @@ base64 = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process", "termios", "event", "pty"] }
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true

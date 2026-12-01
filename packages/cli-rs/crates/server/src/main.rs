@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use axum::Json;
+use futures_util::{SinkExt, StreamExt};
 
 mod pty;
 
@@ -18,6 +19,7 @@ use sha1::Digest;
 use tokio::io::AsyncReadExt;
 use axum::Router;
 use axum::extract::{Path, Query, State};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -82,8 +84,8 @@ pub(crate) struct App {
     pub(crate) blob_dir: std::path::PathBuf,
     /// The automations a client created, by id, each with its scheduler task polling the record.
     pub(crate) automations: std::sync::Mutex<HashMap<String, Value>>,
-    /// Terminal connect tickets and when each expires. Issued for the socket protocol, which has no listener yet.
-    pub(crate) pty_tickets: std::sync::Mutex<HashMap<String, f64>>,
+    /// Terminal connect tickets: the terminal each is bound to, and when it expires.
+    pub(crate) pty_tickets: std::sync::Mutex<HashMap<String, (String, f64)>>,
     /// Forms waiting for answers, by id, as documents with a `state`.
     pub(crate) forms: std::sync::Mutex<HashMap<String, Value>>,
     /// Permission requests made through `POST /api/session/{id}/permission`, by id, with their `effect`.
@@ -110,13 +112,105 @@ pub(crate) struct App {
     pub(crate) mcp_tickets: std::sync::Mutex<HashMap<String, (String, String, f64)>>,
 }
 
-/// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
-/// child while it runs.
+/// How much raw output a terminal keeps for replay.
+const PTY_REPLAY_BYTES: usize = 256 * 1024;
+
+/// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, the raw
+/// scrollback a reconnecting socket replays, and the child while it runs.
 pub(crate) struct PtyRecord {
     pub(crate) info: Value,
     pub(crate) session: String,
     pub(crate) screen: std::sync::Arc<std::sync::Mutex<String>>,
     pub(crate) child: Option<tokio::process::Child>,
+    /// The master side, for input and window-size changes. The reader task reads a clone.
+    pub(crate) master: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
+    /// Live output chunks, one broadcast per attached socket.
+    pub(crate) output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    /// Control frames (`resized`, `exited`, `controller_changed`) as JSON text.
+    pub(crate) events: tokio::sync::broadcast::Sender<String>,
+    /// Raw output kept for replay, with the absolute offset of its first byte.
+    pub(crate) replay: std::sync::Arc<std::sync::Mutex<PtyReplay>>,
+    /// The sockets currently attached.
+    pub(crate) attachments: std::sync::Mutex<Vec<PtyAttachment>>,
+    /// Bumped when a controller takes over, so clients can tell attachments apart.
+    pub(crate) generation: u64,
+}
+
+impl PtyRecord {
+    /// Registers a socket. A controller takeover closes the other controllers and bumps the generation.
+    fn attach(&mut self, id: &str, role: &str, takeover: bool) -> (u64, tokio::sync::watch::Receiver<bool>) {
+        let mut attachments = self.attachments.lock().unwrap_or_else(|poison| poison.into_inner());
+        if takeover && role == "controller" {
+            for other in attachments.iter() {
+                if other.role == "controller" {
+                    let _ = other.close.send(true);
+                }
+            }
+            attachments.retain(|other| other.role != "controller");
+        }
+        if role == "controller" {
+            self.generation += 1;
+            let payload = json!({
+                "type": "controller_changed",
+                "attachment_id": id,
+                "generation": self.generation,
+            });
+            let _ = self.events.send(payload.to_string());
+        }
+        let (close, receiver) = tokio::sync::watch::channel(false);
+        attachments.push(PtyAttachment {
+            id: id.to_string(),
+            role: role.to_string(),
+            close,
+        });
+        (self.generation, receiver)
+    }
+
+    fn detach(&mut self, id: &str) {
+        self.attachments
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|attachment| attachment.id != id);
+    }
+}
+
+/// The raw output retained for replay.
+#[derive(Default)]
+pub(crate) struct PtyReplay {
+    pub(crate) base: u64,
+    pub(crate) data: Vec<u8>,
+}
+
+impl PtyReplay {
+    /// Appends output, dropping the oldest bytes beyond the replay window.
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.data.extend_from_slice(chunk);
+        if self.data.len() > PTY_REPLAY_BYTES {
+            let mut cut = self.data.len() - PTY_REPLAY_BYTES;
+            while cut < self.data.len() && (self.data[cut] & 0b1100_0000) == 0b1000_0000 {
+                cut += 1;
+            }
+            self.data.drain(..cut);
+            self.base += cut as u64;
+        }
+    }
+
+    pub(crate) fn end(&self) -> u64 {
+        self.base + self.data.len() as u64
+    }
+
+    /// The bytes from `cursor` to the end, and the offsets a client needs to resume.
+    pub(crate) fn since(&self, cursor: u64) -> (Vec<u8>, u64, u64, bool) {
+        let start = cursor.max(self.base).saturating_sub(self.base) as usize;
+        (self.data[start..].to_vec(), self.base, self.end(), cursor < self.base)
+    }
+}
+
+/// One attached socket: its id, role, the pty generation it saw, and a flag that closes it on takeover.
+pub(crate) struct PtyAttachment {
+    pub(crate) id: String,
+    pub(crate) role: String,
+    pub(crate) close: tokio::sync::watch::Sender<bool>,
 }
 
 /// The push registry: settings, devices by id, and server-level session bells.
@@ -478,6 +572,11 @@ fn router(app: Shared) -> Router {
             get(api_pty_get).put(api_pty_update).delete(api_pty_remove),
         )
         .route("/api/pty/{pty}/connect-token", axum::routing::post(api_pty_token))
+        .route("/api/pty/{pty}/connect", get(api_pty_connect))
+        .route(
+            "/api/experimental/persistent-pty/{pty}/connect",
+            get(persistent_pty_connect),
+        )
         .route("/api/experimental/persistent-pty/handoff", axum::routing::post(pty_handoff))
         .route("/api/reference", get(located_list))
         .route("/api/websearch/provider", get(websearch_providers))
@@ -2861,6 +2960,12 @@ pub(crate) async fn start_pty(
         "size": { "cols": cols, "rows": rows },
         "output": { "head": 0, "tail": 0 },
     });
+    let master = std::sync::Arc::new(std::sync::Mutex::new(
+        spawned.master.try_clone().map_err(|error| error.to_string())?,
+    ));
+    let (output, _) = tokio::sync::broadcast::channel(256);
+    let (events, _) = tokio::sync::broadcast::channel(64);
+    let replay = std::sync::Arc::new(std::sync::Mutex::new(PtyReplay::default()));
     app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
         id.clone(),
         PtyRecord {
@@ -2868,25 +2973,52 @@ pub(crate) async fn start_pty(
             session: session.to_string(),
             screen: screen.clone(),
             child: Some(spawned.child),
+            master: master.clone(),
+            output: output.clone(),
+            events: events.clone(),
+            replay: replay.clone(),
+            attachments: std::sync::Mutex::new(Vec::new()),
+            generation: 0,
         },
     );
+    let _ = app.bus.send(opencode_core::event::pty_created(&app.sequencer, &app.directory, &pty_view(&info)));
+    if !session.is_empty() {
+        let _ = app
+            .bus
+            .send(opencode_core::event::persistent_pty_added(&app.sequencer, session, &info));
+    }
     let app2 = app.clone();
     let reader = id.clone();
-    let master = tokio::fs::File::from_std(spawned.master);
+    let master_reader = tokio::fs::File::from_std(spawned.master);
     tokio::spawn(async move {
-        read_pty(app2, reader, master, screen).await;
+        read_pty(app2, reader, master_reader, screen, replay, output, events).await;
     });
     Ok((id, info))
 }
 
 /// Mirrors a terminal's output into its screen until the process closes the PTY.
-async fn read_pty(app: Shared, id: String, mut master: tokio::fs::File, screen: std::sync::Arc<std::sync::Mutex<String>>) {
+async fn read_pty(
+    app: Shared,
+    id: String,
+    mut master: tokio::fs::File,
+    screen: std::sync::Arc<std::sync::Mutex<String>>,
+    replay: std::sync::Arc<std::sync::Mutex<PtyReplay>>,
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    events: tokio::sync::broadcast::Sender<String>,
+) {
     let mut buffer = [0u8; 8192];
     loop {
         match master.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let text = strip_ansi(&String::from_utf8_lossy(&buffer[..read]));
+                let chunk = &buffer[..read];
+                // Pushing and broadcasting under one lock keeps a reconnecting socket from seeing a frame twice.
+                {
+                    let mut held = replay.lock().unwrap_or_else(|poison| poison.into_inner());
+                    held.push(chunk);
+                    let _ = output.send(chunk.to_vec());
+                }
+                let text = strip_ansi(&String::from_utf8_lossy(chunk));
                 let mut held = screen.lock().unwrap_or_else(|poison| poison.into_inner());
                 held.push_str(&text);
                 if held.len() > 256 * 1024 {
@@ -2899,21 +3031,32 @@ async fn read_pty(app: Shared, id: String, mut master: tokio::fs::File, screen: 
             }
         }
     }
-    let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(record) = ptys.get_mut(&id) {
+    let (code, info, session) = {
+        let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(record) = ptys.get_mut(&id) else { return };
         record.info["status"] = json!("exited");
         let code = record
             .child
             .as_mut()
             .and_then(|child| child.try_wait().ok().flatten())
-            .and_then(|status| status.code());
-        if let Some(code) = code {
-            record.info["exitCode"] = json!(code);
-        }
+            .and_then(|status| status.code())
+            .unwrap_or(0);
+        record.info["exitCode"] = json!(code);
         record.child = None;
         let tail = record.screen.lock().map(|screen| screen.len()).unwrap_or(0) as i64;
         record.info["output"]["tail"] = json!(tail);
+        (code, record.info.clone(), record.session.clone())
+    };
+    let _ = app.bus.send(opencode_core::event::pty_exited(&app.sequencer, &app.directory, &id, code as i64));
+    if !session.is_empty() {
+        let _ = app
+            .bus
+            .send(opencode_core::event::persistent_pty_updated(&app.sequencer, &session, &info));
     }
+    let end = replay.lock().map(|replay| replay.end()).unwrap_or(0);
+    let _ = events.send(
+        json!({ "type": "exited", "exitCode": code, "finalOffset": end, "exitedAt": now() as i64 }).to_string(),
+    );
 }
 
 /// Drops CSI and OSC escapes, and the carriage returns of a PTY's line discipline.
@@ -3027,7 +3170,24 @@ async fn pty_update(State(app): State<Shared>, Path(pty): Path<String>, body: Op
     if let Some(title) = input.get("title") {
         record.info["userTitle"] = if title.is_null() { Value::Null } else { title.clone() };
     }
-    Json(json!({ "data": record.info.clone() })).into_response()
+    if let (Some(cols), Some(rows)) = (
+        record.info["size"]["cols"].as_u64(),
+        record.info["size"]["rows"].as_u64(),
+    ) {
+        if let Ok(master) = record.master.lock() {
+            set_winsize(&master, cols as u16, rows as u16);
+        }
+    }
+    let info = record.info.clone();
+    let session = record.session.clone();
+    drop(ptys);
+    let _ = app.bus.send(opencode_core::event::pty_updated(&app.sequencer, &app.directory, &pty_view(&info)));
+    if !session.is_empty() {
+        let _ = app
+            .bus
+            .send(opencode_core::event::persistent_pty_updated(&app.sequencer, &session, &info));
+    }
+    Json(json!({ "data": info })).into_response()
 }
 
 /// `DELETE /api/experimental/persistent-pty/{id}`: stops the terminal and forgets it.
@@ -3036,6 +3196,15 @@ async fn pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> Statu
     let Some(mut record) = record else { return StatusCode::NOT_FOUND };
     if let Some(child) = record.child.as_mut() {
         let _ = child.start_kill();
+    }
+    for attachment in record.attachments.lock().unwrap_or_else(|poison| poison.into_inner()).iter() {
+        let _ = attachment.close.send(true);
+    }
+    let _ = app.bus.send(opencode_core::event::pty_deleted(&app.sequencer, &app.directory, &pty));
+    if !record.session.is_empty() {
+        let _ = app
+            .bus
+            .send(opencode_core::event::persistent_pty_removed(&app.sequencer, &record.session, &pty));
     }
     StatusCode::NO_CONTENT
 }
@@ -4077,10 +4246,10 @@ async fn pty_connect_token(State(app): State<Shared>, Path(pty): Path<String>) -
     }
     let ticket = opencode_core::session::id("tkt");
     let expires_in = 300i64;
-    app.pty_tickets
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(ticket.clone(), now() + (expires_in as f64) * 1000.0);
+    app.pty_tickets.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+        ticket.clone(),
+        (pty.clone(), now() + (expires_in as f64) * 1000.0),
+    );
     Json(json!({ "data": { "ticket": ticket, "expires_in": expires_in } })).into_response()
 }
 
@@ -4097,7 +4266,7 @@ async fn pty_shutdown(State(app): State<Shared>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-/// `POST /api/experimental/persistent-pty/handoff`: this server has no socket listener to hand a terminal to.
+/// `POST /api/experimental/persistent-pty/handoff`: this server does not hand a terminal to another instance.
 async fn pty_handoff() -> Json<Value> {
     Json(json!({ "handoff": Value::Null }))
 }
@@ -4193,20 +4362,29 @@ async fn api_pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> S
     if let Some(child) = record.child.as_mut() {
         let _ = child.start_kill();
     }
+    for attachment in record.attachments.lock().unwrap_or_else(|poison| poison.into_inner()).iter() {
+        let _ = attachment.close.send(true);
+    }
+    let _ = app.bus.send(opencode_core::event::pty_deleted(&app.sequencer, &app.directory, &pty));
+    if !record.session.is_empty() {
+        let _ = app
+            .bus
+            .send(opencode_core::event::persistent_pty_removed(&app.sequencer, &record.session, &pty));
+    }
     StatusCode::NO_CONTENT
 }
 
-/// `PtyConnectTokenOutput`: a short-lived ticket for the terminal socket, which has no listener yet.
+/// `PtyConnectTokenOutput`: a short-lived, single-use ticket for the terminal socket.
 async fn api_pty_token(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
     if !app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&pty) {
         return not_found("terminal");
     }
     let ticket = opencode_core::session::id("tkt");
     let expires_in = 300i64;
-    app.pty_tickets
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(ticket.clone(), now() + (expires_in as f64) * 1000.0);
+    app.pty_tickets.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+        ticket.clone(),
+        (pty.clone(), now() + (expires_in as f64) * 1000.0),
+    );
     Json(json!({
         "location": { "directory": app.directory },
         "data": { "ticket": ticket, "expires_in": expires_in },
@@ -5682,6 +5860,291 @@ async fn browser_tunnel(Query(query): Query<HashMap<String, String>>, headers: H
         .into_response()
 }
 
+/// What a terminal socket asked for in its query string.
+struct PtyConnectOptions {
+    cursor: u64,
+    role: String,
+    framed: bool,
+    attachment: String,
+    takeover: bool,
+    classic: bool,
+}
+
+/// Consumes a ticket, which is single-use and bound to one terminal.
+fn consume_pty_ticket(app: &App, ticket: &str, pty: &str) -> bool {
+    let mut tickets = app.pty_tickets.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some((bound, expires)) = tickets.remove(ticket) else { return false };
+    bound == pty && expires > now()
+}
+
+/// Applies a window size to the terminal's master side.
+fn set_winsize(file: &std::fs::File, cols: u16, rows: u16) {
+    use std::os::fd::AsRawFd;
+    use rustix::fd::BorrowedFd;
+    use rustix::termios::{tcsetwinsize, Winsize};
+    let descriptor = unsafe { BorrowedFd::borrow_raw(file.as_raw_fd()) };
+    let _ = tcsetwinsize(descriptor, Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 });
+}
+
+/// Writes input to a terminal. The write runs on the blocking pool, because a full PTY buffer blocks.
+async fn pty_write(app: &App, pty: &str, data: Vec<u8>) {
+    let master = app
+        .ptys
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(pty)
+        .map(|record| record.master.clone());
+    let Some(master) = master else { return };
+    let _ = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut file = master.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _ = file.write_all(&data);
+        let _ = file.flush();
+    })
+    .await;
+}
+
+/// Resizes a terminal, tells every attached socket, and publishes the change.
+fn resize_terminal(app: &App, pty: &str, cols: u16, rows: u16) {
+    let (info, session) = {
+        let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(record) = ptys.get_mut(pty) else { return };
+        record.info["size"] = json!({ "cols": cols, "rows": rows });
+        if let Ok(master) = record.master.lock() {
+            set_winsize(&master, cols, rows);
+        }
+        let screen = record.screen.lock().map(|screen| screen.clone()).unwrap_or_default();
+        let checkpoint = base64::engine::general_purpose::STANDARD.encode(screen.as_bytes());
+        let payload = json!({
+            "type": "resized",
+            "cols": cols,
+            "rows": rows,
+            "generation": record.generation,
+            "checkpoint": checkpoint,
+        });
+        let _ = record.events.send(payload.to_string());
+        (record.info.clone(), record.session.clone())
+    };
+    let _ = app.bus.send(opencode_core::event::pty_updated(&app.sequencer, &app.directory, &pty_view(&info)));
+    if !session.is_empty() {
+        let _ = app
+            .bus
+            .send(opencode_core::event::persistent_pty_updated(&app.sequencer, &session, &info));
+    }
+}
+
+/// `GET /api/pty/{id}/connect`: the classic terminal socket, raw chunks followed by a cursor meta frame.
+async fn api_pty_connect(
+    State(app): State<Shared>,
+    Path(pty): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Some(ticket) = query.get("ticket") {
+        if !consume_pty_ticket(&app, ticket, &pty) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid terminal ticket" }))).into_response();
+        }
+    }
+    let cursor = query.get("cursor").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+    let options = PtyConnectOptions {
+        cursor,
+        role: "controller".to_string(),
+        framed: false,
+        attachment: opencode_core::session::id("att"),
+        takeover: false,
+        classic: true,
+    };
+    ws.on_upgrade(move |socket| run_pty_socket(app, pty, options, socket))
+}
+
+/// `GET /api/experimental/persistent-pty/{id}/connect`: the framed persistent-terminal socket.
+async fn persistent_pty_connect(
+    State(app): State<Shared>,
+    Path(pty): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Some(ticket) = query.get("ticket") {
+        if !consume_pty_ticket(&app, ticket, &pty) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid terminal ticket" }))).into_response();
+        }
+    }
+    let cursor = query.get("cursor").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+    let role = if query.get("role").map(String::as_str) == Some("observer") { "observer" } else { "controller" };
+    let options = PtyConnectOptions {
+        cursor,
+        role: role.to_string(),
+        framed: query.get("input_protocol").map(String::as_str) == Some("1"),
+        attachment: query
+            .get("attachment_id")
+            .cloned()
+            .unwrap_or_else(|| opencode_core::session::id("att")),
+        takeover: query.get("takeover").map(String::as_str) == Some("true"),
+        classic: false,
+    };
+    ws.on_upgrade(move |socket| run_pty_socket(app, pty, options, socket))
+}
+
+/// One attached socket: sends replay and live output, takes input and resize frames, and detaches on close.
+async fn run_pty_socket(app: Shared, pty: String, options: PtyConnectOptions, socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    let close = |code: u16, reason: &'static str| {
+        Message::Close(Some(CloseFrame { code, reason: reason.into() }))
+    };
+
+    let attached = {
+        let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(record) = ptys.get_mut(&pty) else { return };
+        let (generation, closed) = record.attach(&options.attachment, &options.role, options.takeover);
+        (
+            record.output.clone(),
+            record.events.clone(),
+            record.replay.clone(),
+            record.info.clone(),
+            generation,
+            closed,
+        )
+    };
+    let (output, events, replay, info, generation, mut closed) = attached;
+
+    // Subscribing while the replay lock is held makes the replay and the live stream meet without a gap or a repeat.
+    let mut output_rx;
+    let mut events_rx = events.subscribe();
+    let (data, available, end, truncated) = {
+        let replay = replay.lock().unwrap_or_else(|poison| poison.into_inner());
+        output_rx = output.subscribe();
+        replay.since(options.cursor)
+    };
+
+    let initial: Result<(), axum::Error> = async {
+        if options.classic {
+            for chunk in data.chunks(64 * 1024) {
+                sink.send(Message::Text(String::from_utf8_lossy(chunk).into_owned().into())).await?;
+            }
+            let meta = json!({ "cursor": end }).to_string();
+            let mut frame = vec![0u8];
+            frame.extend_from_slice(meta.as_bytes());
+            sink.send(Message::Binary(frame.into())).await?;
+        } else {
+            let attached = json!({
+                "type": "attached",
+                "attachmentID": options.attachment,
+                "inputProtocol": if options.framed { 1 } else { 0 },
+                "info": info,
+                "role": options.role,
+                "generation": generation,
+                "replay": {
+                    "requestedOffset": options.cursor,
+                    "availableOffset": available,
+                    "endOffset": end,
+                    "truncated": truncated,
+                },
+            });
+            sink.send(Message::Text(attached.to_string().into())).await?;
+            if !data.is_empty() {
+                sink.send(Message::Binary(data.into())).await?;
+            }
+            sink.send(Message::Text(json!({ "type": "replay_complete", "endOffset": end }).to_string().into()))
+                .await?;
+        }
+        Ok(())
+    }
+    .await;
+    if initial.is_err() {
+        detach_pty(&app, &pty, &options.attachment);
+        return;
+    }
+
+    // A terminal that already exited replays its output and then reports the exit.
+    if info["status"] != json!("running") {
+        let exit = json!({
+            "type": "exited",
+            "exitCode": info["exitCode"],
+            "finalOffset": end,
+            "exitedAt": now() as i64,
+        })
+        .to_string();
+        let _ = sink.send(Message::Text(exit.into())).await;
+        let _ = sink.send(close(1000, "terminal exited")).await;
+        detach_pty(&app, &pty, &options.attachment);
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            message = stream.next() => {
+                let Some(Ok(message)) = message else { break };
+                let bytes = match message {
+                    Message::Text(text) => text.as_bytes().to_vec(),
+                    Message::Binary(bytes) => bytes.to_vec(),
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                if options.framed {
+                    if bytes.len() < 5 {
+                        continue;
+                    }
+                    let kind = bytes[0];
+                    let cols = u16::from_be_bytes([bytes[1], bytes[2]]);
+                    let rows = u16::from_be_bytes([bytes[3], bytes[4]]);
+                    if cols == 0 || rows == 0 {
+                        continue;
+                    }
+                    match kind {
+                        0 => resize_terminal(&app, &pty, cols, rows),
+                        1 => pty_write(&app, &pty, bytes[5..].to_vec()).await,
+                        _ => {}
+                    }
+                } else {
+                    pty_write(&app, &pty, bytes).await;
+                }
+            }
+            frame = output_rx.recv() => {
+                match frame {
+                    Ok(bytes) => {
+                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            event = events_rx.recv() => {
+                match event {
+                    Ok(text) => {
+                        let exited = serde_json::from_str::<Value>(&text)
+                            .map(|value| value["type"] == json!("exited"))
+                            .unwrap_or(false);
+                        if sink.send(Message::Text(text.into())).await.is_err() || exited {
+                            if exited {
+                                let _ = sink.send(close(1000, "terminal exited")).await;
+                            }
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            changed = closed.changed() => {
+                if changed.is_err() || *closed.borrow() {
+                    let _ = sink.send(close(1012, "terminal detached")).await;
+                    break;
+                }
+            }
+        }
+    }
+    detach_pty(&app, &pty, &options.attachment);
+}
+
+/// Removes a socket from a terminal's attachment list.
+fn detach_pty(app: &App, pty: &str, attachment: &str) {
+    if let Some(record) = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(pty) {
+        record.detach(attachment);
+    }
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -6533,5 +6996,217 @@ mod wire {
         let decoded: opencode_api_types::MessageListOutput = serde_json::from_str(transcript).expect("decodes");
         let opencode_api_types::SessionMessageInfo::Assistant(assistant) = &decoded.data[0] else { panic!("assistant") };
         assert!(matches!(assistant.content[0], opencode_api_types::SessionMessageAssistantContentItem::Tool(_)));
+    }
+}
+
+#[cfg(test)]
+mod pty_socket {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    fn test_app(directory: &std::path::Path) -> Shared {
+        let (bus, _) = tokio::sync::broadcast::channel(512);
+        Arc::new(App {
+            store: Store::open(directory.join("sessions.db")).expect("store"),
+            config: std::sync::RwLock::new(opencode_core::Config::default()),
+            config_directory: directory.to_path_buf(),
+            project: std::sync::Mutex::new(None),
+            directory: directory.to_string_lossy().into_owned(),
+            port: 0,
+            bus,
+            sequencer: Arc::new(opencode_core::event::Sequencer::default()),
+            turns: std::sync::Mutex::new(HashMap::new()),
+            permissions: std::sync::Mutex::new(HashMap::new()),
+            saved: std::sync::Mutex::new(Vec::new()),
+            allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
+            http: opencode_core::provider::client(),
+            mcp: tokio::sync::Mutex::new(McpState::default()),
+            shells: std::sync::Mutex::new(HashMap::new()),
+            credentials: std::sync::Mutex::new(Vec::new()),
+            pairings: std::sync::Mutex::new(HashMap::new()),
+            ptys: std::sync::Mutex::new(HashMap::new()),
+            watches: std::sync::Mutex::new(HashMap::new()),
+            blob_dir: directory.join("blobs"),
+            automations: std::sync::Mutex::new(HashMap::new()),
+            pty_tickets: std::sync::Mutex::new(HashMap::new()),
+            forms: std::sync::Mutex::new(HashMap::new()),
+            permission_requests: std::sync::Mutex::new(HashMap::new()),
+            instructions: std::sync::Mutex::new(HashMap::new()),
+            inbox: std::sync::Mutex::new(HashMap::new()),
+            shell_override: std::sync::Mutex::new(None),
+            artifacts: std::sync::Mutex::new(HashMap::new()),
+            machines: std::sync::Mutex::new(HashMap::new()),
+            push: std::sync::Mutex::new(PushState::default()),
+            spaces: std::sync::Mutex::new(HashMap::new()),
+            space_subscriptions: std::sync::Mutex::new(HashMap::new()),
+            wellknown: std::sync::Mutex::new(Vec::new()),
+            mcp_tickets: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn next_frame<S>(socket: &mut S) -> ClientMessage
+    where
+        S: futures_util::Stream<Item = Result<ClientMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+            .await
+            .expect("a frame before the timeout")
+            .expect("a frame")
+            .expect("a frame without an error")
+    }
+
+    async fn text_until<S>(socket: &mut S, needle: &str) -> String
+    where
+        S: futures_util::Stream<Item = Result<ClientMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let mut seen = String::new();
+        loop {
+            match next_frame(socket).await {
+                ClientMessage::Text(text) => {
+                    seen.push_str(&text);
+                    if seen.contains(needle) {
+                        return seen;
+                    }
+                }
+                ClientMessage::Binary(bytes) => {
+                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                    if seen.contains(needle) {
+                        return seen;
+                    }
+                }
+                ClientMessage::Close(_) => panic!("the terminal closed before {needle:?}: {seen:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Stops a test terminal even when an assertion panics, so the runtime can shut down.
+    struct KillOnDrop(Shared, String);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let removed = self.0.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&self.1);
+            if let Some(mut record) = removed {
+                if let Some(child) = record.child.as_mut() {
+                    let _ = child.start_kill();
+                }
+            }
+        }
+    }
+
+    /// A socket redeems its ticket, replays the scrollback, carries input and resize frames, and closes on delete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_socket_replays_and_carries_input_and_resize() {
+        let directory = std::env::temp_dir().join(format!("opencode-pty-{}", opencode_core::session::id("test")));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let app = test_app(&directory);
+        let mut events = app.bus.subscribe();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let router = crate::router(app.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("http client");
+        let base = format!("http://127.0.0.1:{port}");
+        let created: Value = http
+            .post(format!("{base}/api/pty"))
+            .json(&json!({ "command": "/bin/sh", "args": [], "title": "socket test" }))
+            .send()
+            .await
+            .expect("create")
+            .json()
+            .await
+            .expect("json");
+        let id = created["data"]["id"].as_str().expect("id").to_string();
+        let _guard = KillOnDrop(app.clone(), id.clone());
+
+        let created_event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(event) = events.recv().await {
+                    if event["type"] == json!("pty.created") {
+                        return event;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("pty.created");
+        assert_eq!(created_event["data"]["info"]["id"], json!(id));
+
+        let token: Value = http
+            .post(format!("{base}/api/pty/{id}/connect-token"))
+            .send()
+            .await
+            .expect("token")
+            .json()
+            .await
+            .expect("json");
+        let ticket = token["data"]["ticket"].as_str().expect("ticket").to_string();
+
+        let url = format!(
+            "ws://127.0.0.1:{port}/api/experimental/persistent-pty/{id}/connect?ticket={ticket}&input_protocol=1&attachment_id=att_1"
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.expect("socket");
+        let attached = match next_frame(&mut socket).await {
+            ClientMessage::Text(text) => serde_json::from_str::<Value>(&text).expect("attached json"),
+            other => panic!("expected the attached frame, got {other:?}"),
+        };
+        assert_eq!(attached["type"], json!("attached"));
+        assert_eq!(attached["attachmentID"], json!("att_1"));
+        assert_eq!(attached["inputProtocol"], json!(1));
+
+        let mut frame = vec![1u8];
+        frame.extend_from_slice(&80u16.to_be_bytes());
+        frame.extend_from_slice(&24u16.to_be_bytes());
+        frame.extend_from_slice(b"echo got:ping\n");
+        socket.send(ClientMessage::Binary(frame.into())).await.expect("input");
+        let output = text_until(&mut socket, "got:ping").await;
+        assert!(output.contains("got:ping"));
+
+        let mut resize = vec![0u8];
+        resize.extend_from_slice(&100u16.to_be_bytes());
+        resize.extend_from_slice(&30u16.to_be_bytes());
+        socket.send(ClientMessage::Binary(resize.into())).await.expect("resize");
+        let resized = text_until(&mut socket, "\"resized\"").await;
+        assert!(resized.contains("\"cols\":100") || resized.contains("\"cols\": 100"), "{resized}");
+
+        let info: Value = http
+            .get(format!("{base}/api/experimental/persistent-pty/{id}"))
+            .send()
+            .await
+            .expect("get")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(info["data"]["size"]["cols"], json!(100));
+        assert_eq!(info["data"]["size"]["rows"], json!(30));
+
+        // The ticket is single-use and bound to this terminal.
+        assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+
+        let status = http.delete(format!("{base}/api/pty/{id}")).send().await.expect("delete").status();
+        assert_eq!(status, reqwest::StatusCode::NO_CONTENT);
+        let deleted = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(event) = events.recv().await {
+                    if event["type"] == json!("pty.deleted") {
+                        return event;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("pty.deleted");
+        assert_eq!(deleted["data"]["id"], json!(id));
+
+        let _ = socket.close(None).await;
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }
