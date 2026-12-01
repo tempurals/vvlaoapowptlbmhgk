@@ -23,6 +23,19 @@ mod turn;
 
 const VERSION: &str = "2.4.3";
 
+pub(crate) struct McpEntry {
+    pub server: String,
+    pub tool: String,
+    /// The `tools/list` entry, kept for its description and input schema.
+    pub schema: Value,
+}
+
+#[derive(Default)]
+pub(crate) struct McpState {
+    pub entries: Vec<McpEntry>,
+    pub clients: HashMap<String, opencode_core::mcp::Client>,
+}
+
 pub(crate) struct App {
     pub(crate) store: Store,
     pub(crate) config: opencode_core::Config,
@@ -39,6 +52,8 @@ pub(crate) struct App {
     pub(crate) allowed: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The provider connection, shared so its TLS sessions are reused across turns.
     pub(crate) http: reqwest::Client,
+    /// The MCP servers that started, and the tools each one offers.
+    pub(crate) mcp: tokio::sync::Mutex<McpState>,
 }
 
 pub(crate) type Shared = Arc<App>;
@@ -63,6 +78,8 @@ async fn main() -> std::io::Result<()> {
     let paths = opencode_local::paths::Paths::from_env()?;
     let store = Store::open(paths.data.join("rust").join("sessions.db"))?;
     let config = read_config(&paths.config);
+    let mcp = start_mcp(&config).await;
+    println!("mcp: {} tools from {} servers", mcp.entries.len(), mcp.clients.len());
 
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
@@ -80,6 +97,7 @@ async fn main() -> std::io::Result<()> {
         permissions: std::sync::Mutex::new(HashMap::new()),
         allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
         http: opencode_core::provider::client(),
+        mcp: tokio::sync::Mutex::new(mcp),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -111,6 +129,69 @@ fn write_registration(file: &std::path::Path, url: &str) -> std::io::Result<()> 
         options.open(&temporary)?.write_all(body.to_string().as_bytes())?;
     }
     std::fs::rename(&temporary, file)
+}
+
+impl App {
+    /// The tool definitions a turn offers: the built-in tools, then one entry per MCP tool.
+    pub(crate) async fn definitions(&self) -> Value {
+        let mut list = opencode_core::tool::definitions().as_array().cloned().unwrap_or_default();
+        let mcp = self.mcp.lock().await;
+        for entry in &mcp.entries {
+            list.push(json!({
+                "type": "function",
+                "function": {
+                    "name": format!("mcp__{}__{}", entry.server, entry.tool),
+                    "description": entry
+                        .schema
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP tool"),
+                    "parameters": entry
+                        .schema
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                }
+            }));
+        }
+        Value::Array(list)
+    }
+
+    /// Runs a `mcp__<server>__<tool>` call; `None` when the name is not an MCP tool.
+    pub(crate) async fn call_mcp(&self, name: &str, arguments: Value) -> Option<Result<String, String>> {
+        let rest = name.strip_prefix("mcp__")?;
+        let (server, tool) = rest.split_once("__")?;
+        let mut mcp = self.mcp.lock().await;
+        let client = mcp.clients.get_mut(server)?;
+        Some(client.call(tool, arguments).await)
+    }
+}
+
+/// Starts every configured local MCP server and caches its tools. A server that fails to start is skipped with a
+/// line on stderr; it must not take the client down.
+async fn start_mcp(config: &opencode_core::Config) -> McpState {
+    let mut state = McpState::default();
+    for server in &config.mcp {
+        match opencode_core::mcp::Client::start(server).await {
+            Ok(mut client) => match client.tools().await {
+                Ok(tools) => {
+                    for tool in tools {
+                        if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                            state.entries.push(McpEntry {
+                                server: server.name.clone(),
+                                tool: name.to_string(),
+                                schema: tool.clone(),
+                            });
+                        }
+                    }
+                    state.clients.insert(server.name.clone(), client);
+                }
+                Err(error) => eprintln!("mcp {}: {error}", server.name),
+            },
+            Err(error) => eprintln!("mcp: {error}"),
+        }
+    }
+    state
 }
 
 fn router(app: Shared) -> Router {

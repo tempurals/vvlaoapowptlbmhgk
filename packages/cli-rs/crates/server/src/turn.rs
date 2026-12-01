@@ -46,7 +46,7 @@ pub async fn run(
         return;
     }
 
-    let definitions = tool::definitions();
+    let definitions = app.definitions().await;
     let ordinal = Arc::new(AtomicI64::new(0));
     let mut text = String::new();
 
@@ -118,10 +118,15 @@ pub async fn run(
             publish_snapshot(&app, &session, &message_id).await;
 
             let allowed = tool::read_only(&call.name) || ask_permission(&app, &session, &call).await;
-            let outcome = if allowed {
-                tool::execute(&call, Path::new(&app.directory)).await
-            } else {
+            let outcome = if !allowed {
                 opencode_core::tool::Outcome { output: String::new(), error: Some("rejected by the user".to_string()) }
+            } else if let Some(result) = app.call_mcp(&call.name, call.arguments.clone()).await {
+                match result {
+                    Ok(output) => opencode_core::tool::Outcome { output, error: None },
+                    Err(error) => opencode_core::tool::Outcome { output: String::new(), error: Some(error) },
+                }
+            } else {
+                tool::execute(&call, Path::new(&app.directory)).await
             };
 
             let settled = match (&outcome.error, &outcome.output) {

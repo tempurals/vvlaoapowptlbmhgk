@@ -42,6 +42,8 @@ pub struct Config {
     pub providers: Vec<Provider>,
     /// The top-level `model`, `provider/model`, chosen when a session names none.
     pub default: Option<(String, String)>,
+    /// Local MCP servers the agent may call.
+    pub mcp: Vec<crate::mcp::Server>,
 }
 
 impl Config {
@@ -97,7 +99,8 @@ impl Config {
             .and_then(|model| model.split_once('/'))
             .map(|(provider, model)| (provider.to_string(), model.to_string()))
             .filter(|(provider, model)| providers.iter().any(|entry| entry.id == *provider && entry.model(model).is_some()));
-        Self { providers, default }
+        let mcp = crate::mcp::Server::from_config(value);
+        Self { providers, default, mcp }
     }
 }
 
