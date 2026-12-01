@@ -71,6 +71,8 @@ impl Payload {
     pub fn read(text: String, wanted: &Wanted) -> Result<Self, sse::Error> {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
         }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+        }
         let hot = Hot::of(&text);
         if let Some(hot) = hot
             && !wanted.deltas()

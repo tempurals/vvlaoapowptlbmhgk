@@ -850,7 +850,10 @@ async fn event_stream(State(app): State<Shared>) -> impl IntoResponse {
         "type": "server.connected",
         "data": { "stream": "main" },
     });
-    let first = stream::once(async move { Ok::<_, std::convert::Infallible>(Event::default().data(connected.to_string())) });
+    let first = stream::iter(vec![
+        Ok::<_, std::convert::Infallible>(Event::default().data(connected.to_string())),
+        Ok(Event::default().comment("heartbeat")),
+    ]);
     let rest = stream::unfold(bus, |mut receiver| async move {
         loop {
             match receiver.recv().await {
@@ -864,7 +867,7 @@ async fn event_stream(State(app): State<Shared>) -> impl IntoResponse {
             }
         }
     });
-    Sse::new(first.chain(rest)).keep_alive(KeepAlive::default())
+    Sse::new(first.chain(rest)).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(2)).text("heartbeat"))
 }
 
 async fn log_requests(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
