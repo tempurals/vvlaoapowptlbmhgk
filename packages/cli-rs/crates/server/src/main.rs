@@ -209,6 +209,7 @@ fn router(app: Shared) -> Router {
         .route("/api/command", get(located_list))
         .route("/api/form", get(located_list))
         .route("/api/mcp", get(mcp_list))
+        .route("/api/mcp/resource", get(mcp_resources))
         .route("/api/skill", get(located_list))
         .route("/api/reference", get(located_list))
         .route("/api/shell", get(located_list))
@@ -227,6 +228,7 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/revert/commit", axum::routing::post(revert_commit))
         .route("/api/session/{id}/permission", get(permission_list))
         .route("/api/session/{id}/permission/{request}/reply", axum::routing::post(permission_reply))
+        .route("/api/experimental/migration/v1", get(migration_status))
         .route("/api/event", get(event_stream))
         .layer(axum::middleware::from_fn(log_requests))
         .fallback(unimplemented)
@@ -247,16 +249,28 @@ fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map(|text| text.trim().to_string()).unwrap_or_default()
 }
 
+/// `ConfigGetOutput` is the list of config documents the server loaded; none are tracked yet.
 async fn config_get() -> Json<Value> {
-    Json(json!({}))
-}
-
-async fn empty_list() -> Json<Value> {
     Json(json!([]))
 }
 
 async fn located_list(State(app): State<Shared>) -> Json<Value> {
     Json(json!({ "location": { "directory": app.directory }, "data": [] }))
+}
+
+/// `GET /api/experimental/migration/v1`: `{status}` is `required` or `completed`. This port keeps its own sqlite
+/// schema, so a v1 migration is always already done.
+async fn migration_status() -> Json<Value> {
+    Json(json!({ "status": "completed" }))
+}
+
+/// `McpResourceCatalogOutput`: the resources MCP servers advertise. None of the ported servers expose resources yet,
+/// so the catalog is empty rather than missing.
+async fn mcp_resources(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({
+        "location": { "directory": app.directory },
+        "data": { "resources": [], "templates": [] },
+    }))
 }
 
 /// `McpListOutput`: the local servers that started, each `connected`, since a server that failed to start was already
@@ -358,8 +372,15 @@ fn provider_json(config: &opencode_core::Config, directory: &str) -> Value {
 
 fn model_json(config: &opencode_core::Config, directory: &str) -> Value {
     let mut data = Vec::new();
+    // The configured default comes first: a client that takes the first model of the list then picks it.
+    if let Some((provider, model)) = config.default_model() {
+        data.push(model_info(provider, model));
+    }
     for provider in &config.providers {
         for model in &provider.models {
+            if Some((&provider.id, &model.id)) == config.default_model().map(|(p, m)| (&p.id, &m.id)) {
+                continue;
+            }
             data.push(model_info(provider, model));
         }
     }

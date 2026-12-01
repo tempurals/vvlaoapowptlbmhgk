@@ -6,7 +6,7 @@
 //!
 //! LSP frames are `Content-Length: <n>\r\n\r\n<json>`, so reading is length-prefixed rather than line-based.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -236,6 +236,7 @@ fn tempdir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// A fake server: answers `initialize`, then publishes one diagnostic when a document opens.
     const FAKE: &str = r#"
