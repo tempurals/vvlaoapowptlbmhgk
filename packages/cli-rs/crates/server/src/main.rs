@@ -38,7 +38,12 @@ pub(crate) struct McpState {
 
 pub(crate) struct App {
     pub(crate) store: Store,
-    pub(crate) config: opencode_core::Config,
+    /// Reloadable: `POST /api/location/reload` replaces it from disk.
+    pub(crate) config: std::sync::RwLock<opencode_core::Config>,
+    /// Where the config is read from, for the reload.
+    pub(crate) config_directory: std::path::PathBuf,
+    /// The fields `PATCH /api/project/{id}` changed, kept over the synthesized project.
+    pub(crate) project: std::sync::Mutex<Option<Value>>,
     pub(crate) directory: String,
     pub(crate) port: u16,
     /// Every event published to `/api/event`. A subscriber that falls behind misses events but never blocks a turn.
@@ -71,6 +76,13 @@ pub(crate) struct ShellRecord {
 
 pub(crate) type Shared = Arc<App>;
 
+impl App {
+    /// The config as it stands now, cloned so a handler can use it across an await without holding the lock.
+    pub(crate) fn config(&self) -> opencode_core::Config {
+        self.config.read().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let mut port: u16 = 0;
@@ -101,7 +113,9 @@ async fn main() -> std::io::Result<()> {
     let (bus, _) = tokio::sync::broadcast::channel(512);
     let app = Arc::new(App {
         store,
-        config,
+        config: std::sync::RwLock::new(config),
+        config_directory: paths.config.clone(),
+        project: std::sync::Mutex::new(None),
         directory,
         port: address.port(),
         bus,
@@ -215,7 +229,9 @@ fn router(app: Shared) -> Router {
         .route("/api/info", get(info))
         .route("/api/config", get(config_get))
         .route("/api/project", get(projects))
+        .route("/api/project/{project}", axum::routing::patch(project_update))
         .route("/api/location", get(location))
+        .route("/api/location/reload", axum::routing::post(location_reload))
         .route("/api/agent", get(agent_list))
         .route("/api/agent/{agent}", get(agent_get))
         .route("/api/provider", get(provider_list))
@@ -244,6 +260,10 @@ fn router(app: Shared) -> Router {
         .route("/api/mcp/resource", get(mcp_resources))
         .route("/api/skill", get(located_list))
         .route("/api/reference", get(located_list))
+        .route("/api/websearch/provider", get(websearch_providers))
+        .route("/api/websearch", axum::routing::post(websearch_query))
+        .route("/api/debug/location", get(debug_location_list).delete(debug_location_evict))
+        .route("/api/debug/heap-dump", axum::routing::post(debug_heap_dump))
         .route("/api/shell", get(shell_list).post(shell_create))
         .route("/api/shell/{id}", get(shell_get).delete(shell_remove))
         .route("/api/shell/{id}/output", get(shell_output))
@@ -408,7 +428,7 @@ async fn mcp_list(State(app): State<Shared>) -> Json<Value> {
 /// `AgentListOutput`: the agents this client offers. `build` writes; `plan` is read-only, which the permission rules
 /// the turn asks already express, so both list the same empty ruleset here.
 fn agent_entries(app: &App) -> Vec<Value> {
-    let model = app.config.default_model().map(|(provider, model)| {
+    let model = app.config().default_model().map(|(provider, model)| {
         json!({ "id": model.id, "providerID": provider.id })
     });
     let agent = |id: &str, description: &str| {
@@ -443,15 +463,60 @@ async fn agent_get(State(app): State<Shared>, Path(agent): Path<String>) -> Resp
     }
 }
 
-async fn projects(State(app): State<Shared>) -> Json<Value> {
-    let now = now();
-    Json(json!([{
+/// The project as it stands, with any `PATCH /api/project/{id}` fields applied.
+fn project_json(app: &App) -> Value {
+    let now = now() as i64;
+    let mut project = json!({
         "id": opencode_core::session::project_id(&app.directory),
         "worktree": app.directory,
         "canonical": app.directory,
-        "time": { "created": now as i64, "updated": now as i64, "active": now as i64 },
+        "time": { "created": now, "updated": now, "active": now },
         "sandboxes": [],
-    }]))
+    });
+    if let Some(overrides) = app.project.lock().unwrap_or_else(|poison| poison.into_inner()).as_ref() {
+        for key in ["canonical", "name", "icon", "commands"] {
+            if let Some(value) = overrides.get(key) {
+                project[key] = value.clone();
+            }
+        }
+        if let Some(updated) = overrides["time"]["updated"].as_i64() {
+            project["time"]["updated"] = json!(updated);
+        }
+    }
+    project
+}
+
+async fn projects(State(app): State<Shared>) -> Json<Value> {
+    Json(json!([project_json(&app)]))
+}
+
+/// `PATCH /api/project/{id}`: renames the project or gives it an icon or commands. The overrides live in memory.
+async fn project_update(
+    State(app): State<Shared>,
+    Path(project): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if project != opencode_core::session::project_id(&app.directory) {
+        return not_found("project");
+    }
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let mut overrides = app.project.lock().unwrap_or_else(|poison| poison.into_inner());
+    let entry = overrides.get_or_insert_with(|| json!({}));
+    for key in ["canonical", "name", "icon", "commands"] {
+        if let Some(value) = input.get(key) {
+            entry[key] = value.clone();
+        }
+    }
+    entry["time"] = json!({ "updated": now() as i64 });
+    drop(overrides);
+    Json(project_json(&app)).into_response()
+}
+
+/// `POST /api/location/reload`: re-reads the config so new providers and models are served from the next request.
+async fn location_reload(State(app): State<Shared>) -> StatusCode {
+    let config = read_config(&app.config_directory);
+    *app.config.write().unwrap_or_else(|poison| poison.into_inner()) = config;
+    StatusCode::NO_CONTENT
 }
 
 async fn location(State(app): State<Shared>) -> Json<Value> {
@@ -697,11 +762,11 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
 }
 
 async fn provider_list(State(app): State<Shared>) -> Json<Value> {
-    Json(provider_json(&app.config, &app.directory))
+    Json(provider_json(&app.config(), &app.directory))
 }
 
 async fn provider_get(State(app): State<Shared>, Path(id): Path<String>) -> Response {
-    let list = provider_json(&app.config, &app.directory);
+    let list = provider_json(&app.config(), &app.directory);
     match list["data"].as_array().and_then(|entries| entries.iter().find(|entry| entry["id"] == json!(id))).cloned() {
         Some(entry) => Json(json!({ "location": { "directory": app.directory }, "data": entry })).into_response(),
         None => not_found("provider"),
@@ -709,11 +774,11 @@ async fn provider_get(State(app): State<Shared>, Path(id): Path<String>) -> Resp
 }
 
 async fn model_list(State(app): State<Shared>) -> Json<Value> {
-    Json(model_json(&app.config, &app.directory))
+    Json(model_json(&app.config(), &app.directory))
 }
 
 async fn model_default(State(app): State<Shared>) -> Json<Value> {
-    let data = app.config.default_model().map(|(provider, model)| model_info(provider, model));
+    let data = app.config().default_model().map(|(provider, model)| model_info(provider, model));
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
 
@@ -750,7 +815,7 @@ async fn session_create(State(app): State<Shared>, body: Option<Json<Value>>) ->
         session.agent = Some("build".to_string());
     }
     if session.model.is_none() {
-        session.model = app.config.default_model().map(|(provider, model)| {
+        session.model = app.config().default_model().map(|(provider, model)| {
             json!({ "id": model.id, "providerID": provider.id })
         });
     }
@@ -974,6 +1039,7 @@ fn pick_model(
     app: &App,
     input: &Value,
 ) -> Option<(opencode_core::Provider, opencode_core::config::Model)> {
+    let config = app.config();
     let named = input
         .get("model")
         .and_then(|model| {
@@ -981,13 +1047,13 @@ fn pick_model(
             let id = model.get("modelID").and_then(Value::as_str)?;
             Some((provider.to_string(), id.to_string()))
         })
-        .or_else(|| app.config.default.clone());
+        .or_else(|| config.default.clone());
     match named {
         Some((provider, model)) => {
-            let (provider, model) = app.config.model(&provider, &model)?;
+            let (provider, model) = config.model(&provider, &model)?;
             Some((provider.clone(), model.clone()))
         }
-        None => app.config.default_model().map(|(provider, model)| (provider.clone(), model.clone())),
+        None => config.default_model().map(|(provider, model)| (provider.clone(), model.clone())),
     }
 }
 
@@ -1825,6 +1891,254 @@ async fn worktree_refresh(State(app): State<Shared>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+/// `WebsearchProvidersOutput`: the search provider this server can use. DuckDuckGo needs no key.
+async fn websearch_providers(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({
+        "location": { "directory": app.directory },
+        "data": [{ "id": "duckduckgo", "name": "DuckDuckGo" }],
+    }))
+}
+
+/// `POST /api/websearch`: a DuckDuckGo HTML search, parsed into `WebSearchResult` documents.
+async fn websearch_query(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(query) = input.get("query").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "query is required" }))).into_response();
+    };
+    if let Some(provider) = input.get("providerID").and_then(Value::as_str) {
+        if provider != "duckduckgo" {
+            return not_found("websearch provider");
+        }
+    }
+    let form = format!("q={}", encode_component(query));
+    let response = app
+        .http
+        .post("https://html.duckduckgo.com/html/")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("duckduckgo: HTTP {}", response.status()) })),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error.to_string() }))).into_response()
+        }
+    };
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(error) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error.to_string() }))).into_response()
+        }
+    };
+    let results = parse_duckduckgo(&body);
+    // DuckDuckGo answers a search it thinks is automated with an anomaly page instead of results.
+    if results.is_empty() && (body.contains("anomaly-modal") || body.contains("bots use DuckDuckGo")) {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "duckduckgo blocked the search request" })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "location": { "directory": app.directory },
+        "data": { "providerID": "duckduckgo", "results": results },
+    }))
+    .into_response()
+}
+
+/// The percent-encoding an `application/x-www-form-urlencoded` body uses.
+fn encode_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Percent-decodes a DuckDuckGo redirect target.
+fn percent_decode(text: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'%' if at + 2 < bytes.len() => {
+                if let (Some(high), Some(low)) = (hex(bytes[at + 1]), hex(bytes[at + 2])) {
+                    out.push(high * 16 + low);
+                    at += 3;
+                    continue;
+                }
+                out.push(b'%');
+                at += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                at += 1;
+            }
+            byte => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The common entities DuckDuckGo titles and snippets carry.
+fn decode_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+/// The text of an element, with any highlight tags removed.
+fn element_text(fragment: &str) -> String {
+    let mut out = String::new();
+    let mut tag = false;
+    for ch in fragment.chars() {
+        match ch {
+            '<' => tag = true,
+            '>' => tag = false,
+            _ if !tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_entities(&out).trim().to_string()
+}
+
+/// `WebSearchResult` documents from a DuckDuckGo HTML result page.
+fn parse_duckduckgo(html: &str) -> Vec<Value> {
+    let mut results = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find("class=\"result__a\"") {
+        // The anchor that opens before the class, and its href and title.
+        let anchor = match rest[..at].rfind("<a ") {
+            Some(start) => &rest[start..],
+            None => {
+                rest = &rest[at + 1..];
+                continue;
+            }
+        };
+        let ends = anchor.find("</a>").map(|end| end + 4).unwrap_or(anchor.len());
+        let block = &anchor[..ends];
+        let href = block
+            .find("href=\"")
+            .and_then(|start| block[start + 6..].find('"').map(|end| &block[start + 6..start + 6 + end]))
+            .unwrap_or_default();
+        let url = if let Some(target) = href.split("uddg=").nth(1) {
+            percent_decode(target.split('&').next().unwrap_or(target))
+        } else if let Some(path) = href.strip_prefix("//") {
+            format!("https://{path}")
+        } else {
+            href.to_string()
+        };
+        let title = block
+            .find('>')
+            .map(|start| element_text(&block[start + 1..]))
+            .unwrap_or_default();
+
+        // The snippet follows the anchor.
+        let after = &anchor[ends..];
+        let content = after.find("result__snippet").and_then(|start| {
+            after[start..]
+                .find('>')
+                .map(|open| element_text(&after[start + open + 1..].split("</a>").next().unwrap_or_default()))
+        });
+
+        if !url.is_empty() {
+            results.push(json!({ "url": url, "title": title, "content": content, "time": {} }));
+        }
+        rest = &anchor[ends..];
+        if results.len() >= 10 {
+            break;
+        }
+    }
+    results
+}
+
+/// `DebugLocationListOutput`: the one location this server serves.
+async fn debug_location_list(State(app): State<Shared>) -> Json<Value> {
+    Json(json!([{ "directory": app.directory }]))
+}
+
+/// `DELETE /api/debug/location`: forgets a location. This server has one, so only it can be evicted.
+async fn debug_location_evict(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> StatusCode {
+    match query.get("directory") {
+        Some(directory) if *directory != app.directory => StatusCode::NOT_FOUND,
+        _ => StatusCode::NO_CONTENT,
+    }
+}
+
+/// `DebugHeapDumpOutput`: writes a memory summary for this process. Rust has no V8 heap; the numbers come from
+/// `/proc/self/status` and are named as the wire fields expect.
+async fn debug_heap_dump(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let directory = input
+        .get("directory")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("opencode"));
+    if let Err(error) = tokio::fs::create_dir_all(&directory).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+    let pid = std::process::id() as i64;
+    let memory = memory_usage();
+    let path = directory.join(format!("heap-{pid}-{}.json", now() as i64));
+    let document = json!({ "pid": pid, "memory": memory, "created": now() });
+    if let Err(error) = tokio::fs::write(&path, document.to_string()).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+    let _ = app;
+    Json(json!({ "path": path.to_string_lossy(), "pid": pid, "memory": document["memory"] })).into_response()
+}
+
+/// Resident and data memory of this process, in bytes, from `/proc/self/status`.
+fn memory_usage() -> Value {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find(|line| line.starts_with(name))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            * 1024.0
+    };
+    let rss = field("VmRSS:");
+    let data = field("VmData:");
+    let swap = field("VmSwap:");
+    json!({
+        "rss": rss,
+        "heapTotal": data.max(rss),
+        "heapUsed": rss,
+        "external": swap,
+        "arrayBuffers": 0.0,
+    })
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -2061,6 +2375,59 @@ mod wire {
             serde_json::from_value(json!({ "code": "", "revision": "0", "options": {} }))
                 .expect("a plugin bundle decodes");
         assert_eq!(bundle.revision, "0");
+    }
+
+    /// The DuckDuckGo result page is parsed into the viewer's own `WebSearchResult` documents, redirect targets
+    /// decoded and highlight tags stripped.
+    #[test]
+    fn duckduckgo_results_parse_into_the_generated_type() {
+        let html = r#"<div class="result">
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2F&amp;rut=abc">Rust <b>Programming</b> Language</a>
+            <a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2F">A language empowering everyone to build reliable software.</a>
+        </div>"#;
+        let results = crate::parse_duckduckgo(html);
+        assert_eq!(results.len(), 1);
+        let decoded: opencode_api_types::WebSearchResult =
+            serde_json::from_value(results[0].clone()).expect("a result decodes");
+        assert_eq!(decoded.url, "https://www.rust-lang.org/");
+        assert_eq!(decoded.title.as_deref(), Some("Rust Programming Language"));
+        assert!(decoded.content.as_deref().unwrap_or_default().starts_with("A language"));
+
+        let output: opencode_api_types::WebsearchQueryOutput = serde_json::from_value(json!({
+            "location": { "directory": "/tmp" },
+            "data": { "providerID": "duckduckgo", "results": results },
+        }))
+        .expect("the query output decodes");
+        assert_eq!(output.data.results.len(), 1);
+    }
+
+    /// The project, websearch and debug documents decode as the client's generated types.
+    #[test]
+    fn project_websearch_and_debug_shapes_match_the_generated_types() {
+        let project: opencode_api_types::Project = serde_json::from_value(json!({
+            "id": "prj_1", "worktree": "/tmp", "canonical": "/tmp",
+            "time": { "created": 1, "updated": 2, "active": 3 }, "sandboxes": [],
+        }))
+        .expect("the project decodes");
+        assert_eq!(project.id.as_str(), "prj_1");
+
+        let providers: opencode_api_types::WebsearchProvidersOutput = serde_json::from_value(json!({
+            "location": { "directory": "/tmp" },
+            "data": [{ "id": "duckduckgo", "name": "DuckDuckGo" }],
+        }))
+        .expect("the provider list decodes");
+        assert_eq!(providers.data.len(), 1);
+
+        let locations: opencode_api_types::DebugLocationListOutput =
+            serde_json::from_value(json!([{ "directory": "/tmp" }])).expect("locations decode");
+        assert_eq!(locations.len(), 1);
+
+        let dump: opencode_api_types::DebugHeapDumpOutput = serde_json::from_value(json!({
+            "path": "/tmp/heap.json", "pid": 1,
+            "memory": { "rss": 1.0, "heapTotal": 2.0, "heapUsed": 1.0, "external": 0.0, "arrayBuffers": 0.0 },
+        }))
+        .expect("the heap dump decodes");
+        assert_eq!(dump.pid, 1);
     }
 
     #[test]

@@ -226,6 +226,41 @@ Plugins: this server loads no external plugins, so `POST /api/plugin/check` answ
 Pinned by `wire::worktree_credential_and_plugin_shapes_match_the_generated_types` (key, OAuth and external
 credential variants; worktree, check and bundle documents).
 
+## Config reload, project fields, websearch and debug
+
+`POST /api/location/reload` re-reads the config file into the app's `RwLock<Config>`; every catalog reader takes a
+clone. Verified by adding a probe provider to the config, reloading, and restoring it:
+
+```
+providers after insert:   ['flama', 'reloadprobe']
+providers after restore:  ['flama']
+```
+
+`PATCH /api/project/{id}` keeps `name`, `icon`, `commands` and `canonical` overrides in memory and returns the merged
+project; `GET /api/project` serves them.
+
+Websearch lists a keyless DuckDuckGo provider and parses its HTML result page into `WebSearchResult` documents
+(redirect targets `uddg=` percent-decoded, highlight tags stripped). From this host DuckDuckGo answers with its
+anomaly page, which the handler reports rather than returning an empty list:
+
+```
+POST /api/websearch {"query":"rust programming language"} -> 502
+{"error":"duckduckgo blocked the search request"}
+```
+
+The parser itself is pinned by `wire::duckduckgo_results_parse_into_the_generated_type` on a fixed page.
+
+Debug: `GET /api/debug/location` serves the one location, `DELETE` evicts it (404 for another directory), and
+`POST /api/debug/heap-dump` writes a process-memory summary and returns it:
+
+```
+{"path":"/tmp/opencode/heap/heap-110413-1796142199038.json","pid":110413,
+ "memory":{"rss":11157504.0,"heapTotal":12148736.0,"heapUsed":11157504.0,"external":0.0,"arrayBuffers":0.0}}
+```
+
+There is no V8 heap in Rust: the numbers are `/proc/self/status` `VmRSS`/`VmData`/`VmSwap`, named as the wire fields
+expect.
+
 ## Test rig
 
 ```sh

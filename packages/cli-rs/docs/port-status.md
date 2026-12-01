@@ -2,7 +2,7 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**78 / 195 endpoints implemented.**
+**85 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
@@ -203,11 +203,11 @@ appended to an edit.
 - [x] `DELETE /api/worktree`
 - [x] `POST /api/worktree/refresh`
 
-## debug (0/3)
+## debug (3/3)
 
-- [ ] `POST /api/debug/heap-dump`
-- [ ] `GET /api/debug/location`
-- [ ] `DELETE /api/debug/location`
+- [x] `POST /api/debug/heap-dump`
+- [x] `GET /api/debug/location`
+- [x] `DELETE /api/debug/location`
 
 ## fs (3/3)
 
@@ -225,10 +225,10 @@ appended to an edit.
 - [x] `GET /api/config`
 - [x] `GET /api/config/shell`
 
-## location (1/2)
+## location (2/2)
 
 - [x] `GET /api/location`
-- [ ] `POST /api/location/reload`
+- [x] `POST /api/location/reload`
 
 ## mcp (2/2)
 
@@ -240,20 +240,20 @@ appended to an edit.
 - [x] `GET /api/model`
 - [x] `GET /api/model/default`
 
-## project (1/2)
+## project (2/2)
 
 - [x] `GET /api/project`
-- [ ] `PATCH /api/project/:projectID`
+- [x] `PATCH /api/project/:projectID`
 
 ## provider (2/2)
 
 - [x] `GET /api/provider`
 - [x] `GET /api/provider/:providerID`
 
-## websearch (0/2)
+## websearch (2/2)
 
-- [ ] `GET /api/websearch/provider`
-- [ ] `POST /api/websearch`
+- [x] `GET /api/websearch/provider`
+- [x] `POST /api/websearch`
 
 ## command (1/1)
 
