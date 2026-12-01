@@ -312,6 +312,12 @@ pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {
     })
 }
 
+
+/// `session.renamed`: the session's title changed. The client's tab and session list take the new one from this event.
+pub fn session_renamed(sequencer: &Sequencer, session: &str, title: &str) -> Value {
+    envelope(sequencer, "session.renamed", session, json!({ "sessionID": session, "title": title }))
+}
+
 /// `session.deleted`.
 pub fn session_deleted(sequencer: &Sequencer, session: &str) -> Value {
     json!({

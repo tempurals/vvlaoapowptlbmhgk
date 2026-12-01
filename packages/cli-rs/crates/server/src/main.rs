@@ -695,6 +695,9 @@ async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<
 
     let (cancel, receiver) = tokio::sync::watch::channel(false);
     app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), cancel);
+    if app.store.get(&id).await.and_then(|session| session.get("title").and_then(Value::as_str).map(str::to_string)).is_none() {
+        tokio::spawn(generate_title(app.clone(), id.clone(), provider.clone(), model.clone(), text.clone()));
+    }
     tokio::spawn(turn::run(app.clone(), id.clone(), provider, model, receiver, assistant_id));
 
     Json(json!({ "data": {
@@ -706,6 +709,61 @@ async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<
         "delivery": "steer",
     }}))
     .into_response()
+}
+
+/// Names a fresh session from its first message, through the same provider as the turn, and publishes
+/// `session.renamed`. A model that answers with nothing leaves the session unnamed.
+async fn generate_title(
+    app: Shared,
+    session: String,
+    provider: opencode_core::Provider,
+    model: opencode_core::config::Model,
+    text: String,
+) {
+    let messages = vec![
+        json!({ "role": "system", "content": "You name conversations. Reply with the title only." }),
+        json!({
+            "role": "user",
+            "content": format!(
+                "Write a title of at most six words for a conversation that starts with this message. No quotes.\n\n{text}"
+            ),
+        }),
+    ];
+    let (_cancel, mut receiver) = tokio::sync::watch::channel(false);
+    let Ok(streamed) = opencode_core::provider::stream(
+        &app.http,
+        &provider,
+        &model,
+        &messages,
+        None,
+        &mut receiver,
+        |_| {},
+    )
+    .await
+    else {
+        return;
+    };
+    let title: String = streamed
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .trim_matches('"')
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    if title.is_empty() {
+        return;
+    }
+    let edit = {
+        let title = title.clone();
+        move |session: &mut Session| session.title = Some(title.clone())
+    };
+    if matches!(app.store.update(&session, edit).await, Ok(Some(_))) {
+        let _ = app.bus.send(opencode_core::event::session_renamed(&app.sequencer, &session, &title));
+    }
 }
 
 /// `POST /api/session/{id}/generate`: one model answer with no tools and no transcript write, for the callers that

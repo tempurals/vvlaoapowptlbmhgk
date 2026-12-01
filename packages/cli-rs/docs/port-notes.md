@@ -93,6 +93,16 @@ and with a tool round plus a permission approval:
 `crates/api/src/events.rs::a_delta_after_a_quiet_gap_reaches_the_batches` still pins the reader's flush schedule: with
 a 60 s idle timeout the deltas arrive, with 60 ms the quiet stream is reconnected and they are dropped.
 
+## Sessions name themselves
+
+`prompt` starts a title request when the session has none; the answer is stored and published as `session.renamed`.
+The TUI tab follows the event:
+
+```
+GET /api/session/{id} -> "title": "Three Word Greeting Request"
+tab: Three-Word Greeting Reques…
+```
+
 ## Test rig
 
 ```sh
