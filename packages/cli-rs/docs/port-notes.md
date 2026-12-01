@@ -794,6 +794,34 @@ Terminal lifecycle is published on the event bus: `pty.created`, `pty.updated`, 
 `pty_socket::a_terminal_socket_replays_and_carries_input_and_resize` starts a real server and PTY, redeems a ticket,
 sends framed input and resize, asserts the replay, rejects the reused ticket, and checks `pty.deleted`.
 
+## Per-turn session snapshots
+
+Every assistant turn captures the transcript at its step boundaries: step 0 when the turn starts, then step N after
+round N. The capture is a full copy of the session's messages, so it still loads after later messages are edited or
+removed; re-capturing the same `(message, step)` replaces the earlier copy. Snapshot rows live in the `snapshots`
+table (`session_id`, `message_id`, `step`, `created`, `data`).
+
+These handlers are a port extension, outside the generated client types:
+
+```
+GET  /api/session/{id}/snapshot
+-> {"data":[{"id":"snp_…","sessionID":"ses_…","messageID":"msg_…","step":0,"created":…,"count":2},
+            {"id":"snp_…","step":1,…}]}
+
+GET  /api/session/{id}/snapshot/{snapshot}
+-> {"data":{…,"messages":[… the transcript copy …]}}
+
+POST /api/session/{id}/snapshot/{snapshot}/restore   -> 204
+```
+
+The list omits transcripts; the single read includes them. Restore replaces the session transcript with the snapshot's
+copy, so anything appended after the boundary is dropped and the session resumes from that state.
+
+The end-to-end test `session_snapshots::a_turn_snapshots_the_transcript_and_a_snapshot_restores_it` runs a real turn
+against a local SSE mock provider, asserts step 0 and step 1 exist, reads the transcript copy, appends a later message,
+restores, and checks the transcript matches the snapshot and no longer contains the later message. The store contract
+is pinned by `store::tests::a_snapshot_restores_the_transcript_it_captured`.
+
 ## Test rig
 
 ```sh

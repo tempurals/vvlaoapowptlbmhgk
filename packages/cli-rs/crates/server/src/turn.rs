@@ -16,7 +16,7 @@ use opencode_core::message::ToolPart;
 use opencode_core::provider::{self, Chunk};
 use opencode_core::tool::{self, Call};
 
-use crate::App;
+use crate::{App, capture_snapshot};
 
 /// How many tool rounds one turn may run before it stops; matches the TypeScript agent's step ceiling.
 const MAX_ROUNDS: usize = 12;
@@ -61,6 +61,8 @@ pub async fn run(
     let mut reasoning_ordinal: i64 = 0;
 
     let _ = app.bus.send(event::execution_started(&app.sequencer, &session));
+    // Step 0 is the transcript as the turn found it; step N is the state after round N.
+    capture_snapshot(&app, &session, &message_id, 0).await;
 
     for _round in 0..MAX_ROUNDS {
         if *cancel.borrow() {
@@ -173,6 +175,7 @@ pub async fn run(
                     0.0,
                     0.0,
                 ));
+                capture_snapshot(&app, &session, &message_id, _round as i64 + 1).await;
                 break;
             }
         };
@@ -191,6 +194,7 @@ pub async fn run(
             streamed.output as f64,
             0.0,
         ));
+        capture_snapshot(&app, &session, &message_id, _round as i64 + 1).await;
 
         if streamed.tool_calls.is_empty() {
             break;

@@ -31,6 +31,17 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_by_session ON messages (session_id, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS messages_by_id ON messages (session_id, id);
+CREATE TABLE IF NOT EXISTS snapshots (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    step INTEGER NOT NULL,
+    created REAL NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS snapshots_by_step ON snapshots (session_id, message_id, step);
+CREATE INDEX IF NOT EXISTS snapshots_by_session ON snapshots (session_id, seq);
 ";
 
 fn other(error: rusqlite::Error) -> std::io::Error {
@@ -77,6 +88,107 @@ impl Store {
         })
         .await
         .map_err(|error| std::io::Error::other(error.to_string()))?
+    }
+
+    /// Captures the transcript as it stands at one step boundary of an assistant message.
+    ///
+    /// The whole transcript is copied, not referenced, so a snapshot still loads after later messages are edited or
+    /// removed. Re-capturing the same `(message, step)` replaces the earlier snapshot.
+    pub async fn snapshot(
+        &self,
+        session: &str,
+        message: &str,
+        step: i64,
+        messages: Vec<Value>,
+    ) -> std::io::Result<Value> {
+        let id = crate::session::id("snp");
+        let created = crate::session::now();
+        let key = session.to_string();
+        let message = message.to_string();
+        let document = serde_json::json!({
+            "id": id,
+            "sessionID": key,
+            "messageID": message,
+            "step": step,
+            "created": created,
+            "count": messages.len(),
+            "messages": messages,
+        });
+        let text = document.to_string();
+        self.query(move |db| {
+            db.execute(
+                "INSERT INTO snapshots (id, session_id, message_id, step, created, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(session_id, message_id, step)
+                 DO UPDATE SET id = excluded.id, created = excluded.created, data = excluded.data",
+                params![id, key, message, step, created, text],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(document)
+    }
+
+    /// The snapshots of a session, oldest first, without the transcript copies.
+    pub async fn snapshots(&self, session: &str) -> Vec<Value> {
+        let key = session.to_string();
+        self.query(move |db| {
+            let mut statement =
+                db.prepare("SELECT data FROM snapshots WHERE session_id = ?1 ORDER BY seq")?;
+            let rows = statement.query_map(params![key], |row| row.get::<_, String>(0))?;
+            Ok(rows
+                .flatten()
+                .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+                .map(|mut value| {
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("messages");
+                    }
+                    value
+                })
+                .collect())
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// One snapshot, transcript included.
+    pub async fn snapshot_get(&self, session: &str, id: &str) -> Option<Value> {
+        let key = session.to_string();
+        let id = id.to_string();
+        self.query(move |db| {
+            let text: Option<String> = db
+                .query_row(
+                    "SELECT data FROM snapshots WHERE session_id = ?1 AND id = ?2",
+                    params![key, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(text.and_then(|text| serde_json::from_str::<Value>(&text).ok()))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Replaces the session transcript with the one in a snapshot.
+    pub async fn snapshot_restore(&self, session: &str, id: &str) -> std::io::Result<Option<Value>> {
+        let Some(document) = self.snapshot_get(session, id).await else { return Ok(None) };
+        let messages: Vec<Value> = document["messages"].as_array().cloned().unwrap_or_default();
+        let key = session.to_string();
+        self.query(move |db| {
+            db.execute("DELETE FROM messages WHERE session_id = ?1", params![key])?;
+            for message in &messages {
+                let id = message["id"].as_str().unwrap_or_default();
+                let created = message["time"]["created"].as_f64().unwrap_or_else(crate::session::now);
+                db.execute(
+                    "INSERT INTO messages (session_id, id, created, data) VALUES (?1, ?2, ?3, ?4)",
+                    params![key, id, created, message.to_string()],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(Some(document))
     }
 
     /// Newest first, archived included: the client filters them.
@@ -682,6 +794,41 @@ mod tests {
         }
         println!("walked {rows} rows in {:?}", walk.elapsed());
         assert_eq!(rows, 10_000);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_restores_the_transcript_it_captured() {
+        let dir = std::env::temp_dir().join(format!("oc-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("db.sqlite")).unwrap();
+        let session = Session::new("/tmp/project");
+        let id = session.id.clone();
+        store.create(session).await.unwrap();
+        store.append(&id, Message::user("first")).await.unwrap();
+        let assistant = Message::assistant(serde_json::json!({ "id": "m", "providerID": "p" }));
+        let message = assistant.id().to_string();
+        store.append(&id, assistant).await.unwrap();
+
+        let snapshot = store.snapshot(&id, &message, 1, store.messages(&id).await).await.unwrap();
+        let snapshot_id = snapshot["id"].as_str().unwrap().to_string();
+        assert_eq!(snapshot["count"], serde_json::json!(2));
+
+        store.append(&id, Message::user("later")).await.unwrap();
+        assert_eq!(store.messages(&id).await.len(), 3);
+
+        let listed = store.snapshots(&id).await;
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].get("messages").is_none(), "the list omits the transcript");
+        assert_eq!(listed[0]["messageID"], serde_json::json!(message));
+
+        let restored = store.snapshot_restore(&id, &snapshot_id).await.unwrap().expect("a snapshot");
+        assert_eq!(restored["count"], serde_json::json!(2));
+        let messages = store.messages(&id).await;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["text"], serde_json::json!("first"));
+        assert!(store.snapshot_restore(&id, "snp_missing").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -12,6 +12,9 @@ appended to an edit.
 Terminal sockets redeem single-use tickets: `/api/pty/{pty}/connect` carries raw chunks with a cursor meta frame,
 and `/api/experimental/persistent-pty/{pty}/connect` carries replay, framed input, resize and exit frames.
 
+A port extension, outside the generated client: each assistant turn persists a transcript snapshot at step
+boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snapshot}/restore` reloads one.
+
 ## experimental (80/80)
 
 - [x] `GET /api/experimental/session/stats`

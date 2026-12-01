@@ -617,6 +617,12 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/revert", axum::routing::delete(revert_clear))
         .route("/api/session/{id}/revert/commit", axum::routing::post(revert_commit))
         .route("/api/session/{id}/context", get(session_context))
+        .route("/api/session/{id}/snapshot", get(session_snapshots))
+        .route("/api/session/{id}/snapshot/{snapshot}", get(session_snapshot_get))
+        .route(
+            "/api/session/{id}/snapshot/{snapshot}/restore",
+            axum::routing::post(session_snapshot_restore),
+        )
         .route("/api/session/{id}/permission", get(permission_list).post(permission_create))
         .route("/api/session/{id}/permission/{request}", get(permission_get))
         .route("/api/session/{id}/form", get(session_forms).post(session_form_create))
@@ -4392,6 +4398,45 @@ async fn api_pty_token(State(app): State<Shared>, Path(pty): Path<String>) -> Re
     .into_response()
 }
 
+/// Captures the transcript at one step boundary of an assistant turn. A failed capture never fails the turn.
+pub(crate) async fn capture_snapshot(app: &App, session: &str, message: &str, step: i64) {
+    let messages = app.store.messages(session).await;
+    if let Err(error) = app.store.snapshot(session, message, step, messages).await {
+        eprintln!("opencode-server: snapshot for {session} at step {step} failed: {error}");
+    }
+}
+
+/// `GET /api/session/{id}/snapshot`: the turn snapshots of a session, oldest first, without transcripts.
+async fn session_snapshots(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    Json(json!({ "data": app.store.snapshots(&id).await })).into_response()
+}
+
+/// `GET /api/session/{id}/snapshot/{snapshot}`: one snapshot, transcript included.
+async fn session_snapshot_get(
+    State(app): State<Shared>,
+    Path((id, snapshot)): Path<(String, String)>,
+) -> Response {
+    match app.store.snapshot_get(&id, &snapshot).await {
+        Some(value) => Json(json!({ "data": value })).into_response(),
+        None => not_found("snapshot"),
+    }
+}
+
+/// `POST /api/session/{id}/snapshot/{snapshot}/restore`: replaces the transcript with the snapshot's copy.
+async fn session_snapshot_restore(
+    State(app): State<Shared>,
+    Path((id, snapshot)): Path<(String, String)>,
+) -> Response {
+    match app.store.snapshot_restore(&id, &snapshot).await {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found("snapshot"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
 /// `SessionContextOutput`: the session's transcript rows, in data mode.
 async fn session_context(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     if app.store.get(&id).await.is_none() {
@@ -6999,18 +7044,17 @@ mod wire {
     }
 }
 
+/// Test-only construction of an `App`, shared by the server's end-to-end tests.
 #[cfg(test)]
-mod pty_socket {
+pub(crate) mod fixtures {
     use super::*;
-    use futures_util::{SinkExt, StreamExt};
-    use serde_json::json;
-    use tokio_tungstenite::tungstenite::Message as ClientMessage;
 
-    fn test_app(directory: &std::path::Path) -> Shared {
+    /// An app over `directory` with `config`; every in-memory registry starts empty.
+    pub(crate) fn test_app_with(directory: &std::path::Path, config: opencode_core::Config) -> Shared {
         let (bus, _) = tokio::sync::broadcast::channel(512);
         Arc::new(App {
             store: Store::open(directory.join("sessions.db")).expect("store"),
-            config: std::sync::RwLock::new(opencode_core::Config::default()),
+            config: std::sync::RwLock::new(config),
             config_directory: directory.to_path_buf(),
             project: std::sync::Mutex::new(None),
             directory: directory.to_string_lossy().into_owned(),
@@ -7045,6 +7089,19 @@ mod pty_socket {
             mcp_tickets: std::sync::Mutex::new(HashMap::new()),
         })
     }
+
+    pub(crate) fn test_app(directory: &std::path::Path) -> Shared {
+        test_app_with(directory, opencode_core::Config::default())
+    }
+}
+
+#[cfg(test)]
+mod pty_socket {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use crate::fixtures::test_app;
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
 
     async fn next_frame<S>(socket: &mut S) -> ClientMessage
     where
@@ -7207,6 +7264,164 @@ mod pty_socket {
         assert_eq!(deleted["data"]["id"], json!(id));
 
         let _ = socket.close(None).await;
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+}
+
+#[cfg(test)]
+mod session_snapshots {
+    use super::*;
+    use crate::fixtures::test_app_with;
+    use serde_json::json;
+
+    /// A provider that answers every completion with the same two-token SSE stream.
+    async fn mock_provider() -> u16 {
+        async fn completions() -> Response {
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+        }
+        let router = Router::new().route("/chat/completions", axum::routing::post(completions));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        port
+    }
+
+    /// A finished turn leaves step snapshots; restoring one reloads the transcript it captured.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_snapshots_the_transcript_and_a_snapshot_restores_it() {
+        let provider = mock_provider().await;
+        let directory = std::env::temp_dir().join(format!("opencode-snapshot-{}", opencode_core::session::id("test")));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let config = opencode_core::Config::parse(&format!(
+            r#"{{ "providers": {{ "mock": {{
+                 "name": "Mock Provider",
+                 "settings": {{ "baseURL": "http://127.0.0.1:{provider}", "apiKey": "k" }},
+                 "models": {{ "m": {{ "name": "M" }} }}
+            }} }} }}"#
+        ));
+        let app = test_app_with(&directory, config);
+        let mut events = app.bus.subscribe();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let router = crate::router(app.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("http client");
+        let base = format!("http://127.0.0.1:{port}");
+
+        let created: Value = http
+            .post(format!("{base}/api/session"))
+            .json(&json!({
+                "model": { "id": "m", "providerID": "mock" },
+                "title": "snapshot test",
+            }))
+            .send()
+            .await
+            .expect("create")
+            .json()
+            .await
+            .expect("json");
+        let id = created["data"]["id"].as_str().expect("id").to_string();
+
+        let prompted = http
+            .post(format!("{base}/api/session/{id}/prompt"))
+            .json(&json!({ "text": "Say hi." }))
+            .send()
+            .await
+            .expect("prompt");
+        assert_eq!(prompted.status(), reqwest::StatusCode::OK);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(event) = events.recv().await {
+                    if event["type"] == json!("session.idle") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("session.idle");
+
+        let listed: Value = http
+            .get(format!("{base}/api/session/{id}/snapshot"))
+            .send()
+            .await
+            .expect("snapshots")
+            .json()
+            .await
+            .expect("json");
+        let snapshots = listed["data"].as_array().expect("a snapshot list");
+        assert!(snapshots.len() >= 2, "a turn captures its start and its step: {snapshots:?}");
+        assert!(snapshots.iter().any(|snapshot| snapshot["step"] == json!(0)));
+        let last = snapshots.last().expect("the final step");
+        assert!(last.get("messages").is_none(), "the list omits transcripts");
+
+        let snapshot_id = last["id"].as_str().expect("snapshot id").to_string();
+        let detail: Value = http
+            .get(format!("{base}/api/session/{id}/snapshot/{snapshot_id}"))
+            .send()
+            .await
+            .expect("snapshot")
+            .json()
+            .await
+            .expect("json");
+        let captured = detail["data"]["messages"].as_array().expect("captured messages").clone();
+        assert!(captured.len() >= 2, "the snapshot holds the turn: {captured:?}");
+        assert!(captured.iter().any(|message| message["type"] == json!("assistant")
+            && message.to_string().contains("hi")));
+
+        // A message added after the snapshot disappears when the snapshot is restored.
+        app.store
+            .append(&id, opencode_core::message::Message::user("later".to_string()))
+            .await
+            .expect("append");
+        let before: Value = http
+            .get(format!("{base}/api/session/{id}/context"))
+            .send()
+            .await
+            .expect("context")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(before["data"].as_array().map(Vec::len), Some(captured.len() + 1));
+
+        let restored = http
+            .post(format!("{base}/api/session/{id}/snapshot/{snapshot_id}/restore"))
+            .send()
+            .await
+            .expect("restore");
+        assert_eq!(restored.status(), reqwest::StatusCode::NO_CONTENT);
+        let after: Value = http
+            .get(format!("{base}/api/session/{id}/context"))
+            .send()
+            .await
+            .expect("context")
+            .json()
+            .await
+            .expect("json");
+        let after = after["data"].as_array().cloned().expect("messages");
+        assert_eq!(after.len(), captured.len());
+        assert!(!after.iter().any(|message| message.to_string().contains("later")));
+        assert!(after.iter().any(|message| message.to_string().contains("hi")));
+
+        let missing = http
+            .post(format!("{base}/api/session/{id}/snapshot/snp_missing/restore"))
+            .send()
+            .await
+            .expect("restore");
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&directory);
     }
 }
