@@ -2,14 +2,14 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**119 / 195 endpoints implemented.**
+**123 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
 `session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
 appended to an edit.
 
-## experimental (30/80)
+## experimental (34/80)
 
 - [ ] `GET /api/experimental/session/stats`
 - [ ] `POST /api/experimental/session/import`
@@ -40,13 +40,13 @@ appended to an edit.
 - [x] `GET /api/experimental/session/:sessionID/terminal/read`
 - [x] `GET /api/experimental/session/:sessionID/terminal`
 - [x] `POST /api/experimental/session/:sessionID/terminal`
-- [ ] `POST /api/experimental/persistent-pty/shutdown`
-- [ ] `POST /api/experimental/persistent-pty/handoff`
+- [x] `POST /api/experimental/persistent-pty/shutdown`
+- [x] `POST /api/experimental/persistent-pty/handoff`
 - [x] `GET /api/experimental/persistent-pty/:ptyID`
 - [x] `PUT /api/experimental/persistent-pty/:ptyID`
-- [ ] `GET /api/experimental/persistent-pty/:ptyID/snapshot`
+- [x] `GET /api/experimental/persistent-pty/:ptyID/snapshot`
 - [x] `DELETE /api/experimental/persistent-pty/:ptyID`
-- [ ] `POST /api/experimental/persistent-pty/:ptyID/connect-token`
+- [x] `POST /api/experimental/persistent-pty/:ptyID/connect-token`
 - [x] `GET /api/experimental/media/:hash`
 - [x] `GET /api/experimental/blob`
 - [x] `POST /api/experimental/blob`

@@ -1392,6 +1392,7 @@ name = "opencode-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "futures-util",
  "notify",
  "opencode-api-types",

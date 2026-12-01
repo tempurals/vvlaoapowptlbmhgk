@@ -12,6 +12,7 @@ use axum::Json;
 
 mod pty;
 
+use base64::Engine;
 use notify::Watcher;
 use sha1::Digest;
 use tokio::io::AsyncReadExt;
@@ -81,6 +82,8 @@ pub(crate) struct App {
     pub(crate) blob_dir: std::path::PathBuf,
     /// The automations a client created, by id, each with its scheduler task polling the record.
     pub(crate) automations: std::sync::Mutex<HashMap<String, Value>>,
+    /// Terminal connect tickets and when each expires. Issued for the socket protocol, which has no listener yet.
+    pub(crate) pty_tickets: std::sync::Mutex<HashMap<String, f64>>,
 }
 
 /// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
@@ -158,6 +161,7 @@ async fn main() -> std::io::Result<()> {
         watches: std::sync::Mutex::new(HashMap::new()),
         blob_dir: paths.data.join("blobs"),
         automations: std::sync::Mutex::new(HashMap::new()),
+        pty_tickets: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -316,6 +320,13 @@ fn router(app: Shared) -> Router {
             "/api/experimental/persistent-pty/{pty}",
             get(pty_get).put(pty_update).delete(pty_remove),
         )
+        .route("/api/experimental/persistent-pty/{pty}/snapshot", get(pty_snapshot))
+        .route(
+            "/api/experimental/persistent-pty/{pty}/connect-token",
+            axum::routing::post(pty_connect_token),
+        )
+        .route("/api/experimental/persistent-pty/shutdown", axum::routing::post(pty_shutdown))
+        .route("/api/experimental/persistent-pty/handoff", axum::routing::post(pty_handoff))
         .route("/api/reference", get(located_list))
         .route("/api/websearch/provider", get(websearch_providers))
         .route("/api/websearch", axum::routing::post(websearch_query))
@@ -3731,6 +3742,64 @@ fn mcp_prompt_text(result: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// `PersistentPtySnapshot`: the terminal's screen, and a checkpoint a client can write into its own emulator.
+async fn pty_snapshot(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
+    let found = {
+        let ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+        ptys.get(&pty).map(|record| {
+            let info = record.info.clone();
+            let text = record.screen.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+            (info, text)
+        })
+    };
+    let Some((info, text)) = found else { return not_found("terminal") };
+    let cols = info["size"]["cols"].as_i64().unwrap_or(80).max(1) as usize;
+    let rows = info["size"]["rows"].as_i64().unwrap_or(24).max(1) as usize;
+    let screen = screen_text(&text, cols, rows);
+    let checkpoint = base64::engine::general_purpose::STANDARD.encode(screen.as_bytes());
+    Json(json!({
+        "data": {
+            "info": info,
+            "text": screen,
+            "checkpoint": checkpoint,
+            "cursor": { "x": 0, "y": rows.saturating_sub(1) },
+        },
+    }))
+    .into_response()
+}
+
+/// `POST /api/experimental/persistent-pty/{id}/connect-token`: issues a short-lived terminal ticket.
+async fn pty_connect_token(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
+    if !app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&pty) {
+        return not_found("terminal");
+    }
+    let ticket = opencode_core::session::id("tkt");
+    let expires_in = 300i64;
+    app.pty_tickets
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(ticket.clone(), now() + (expires_in as f64) * 1000.0);
+    Json(json!({ "data": { "ticket": ticket, "expires_in": expires_in } })).into_response()
+}
+
+/// `POST /api/experimental/persistent-pty/shutdown`: stops every terminal.
+async fn pty_shutdown(State(app): State<Shared>) -> StatusCode {
+    let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+    for record in ptys.values_mut() {
+        if let Some(child) = record.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+    ptys.clear();
+    app.pty_tickets.lock().unwrap_or_else(|poison| poison.into_inner()).clear();
+    StatusCode::NO_CONTENT
+}
+
+/// `POST /api/experimental/persistent-pty/handoff`: this server has no socket listener to hand a terminal to.
+async fn pty_handoff() -> Json<Value> {
+    Json(json!({ "handoff": Value::Null }))
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -4228,6 +4297,34 @@ mod wire {
         assert_eq!(crate::mcp_prompt_arguments(None, "x"), json!({ "input": "x" }));
         let expanded = json!({ "messages": [{ "content": { "type": "text", "text": "Hello Bob" } }] });
         assert_eq!(crate::mcp_prompt_text(&expanded), "Hello Bob");
+    }
+
+    /// The terminal snapshot, connect token and handoff decode as the client's generated types.
+    #[test]
+    fn terminal_socket_shapes_match_the_generated_types() {
+        let info = json!({
+            "id": "pty_1", "title": "T", "command": "/bin/sh", "args": [], "cwd": "/tmp",
+            "status": "running", "pid": 1, "sessionID": "ses_1", "userTitle": null,
+            "foregroundProcess": null, "size": { "cols": 80, "rows": 24 },
+            "output": { "head": 0, "tail": 0 },
+        });
+        let snapshot: opencode_api_types::PersistentPtySnapshot = serde_json::from_value(json!({
+            "info": info,
+            "text": "snap\n",
+            "checkpoint": "c25hcAo=",
+            "cursor": { "x": 0, "y": 23 },
+        }))
+        .expect("the snapshot decodes");
+        assert_eq!(snapshot.text, "snap\n");
+
+        let token: opencode_api_types::ExperimentalPersistentPtyConnectTokenOutput =
+            serde_json::from_value(json!({ "ticket": "tkt_1", "expires_in": 300 }))
+                .expect("the token decodes");
+        assert_eq!(token.expires_in, 300);
+
+        let handoff: opencode_api_types::ExperimentalPersistentPtyHandoffOutput =
+            serde_json::from_value(json!({ "handoff": null })).expect("the handoff decodes");
+        assert!(handoff.handoff.is_none());
     }
 
     #[test]

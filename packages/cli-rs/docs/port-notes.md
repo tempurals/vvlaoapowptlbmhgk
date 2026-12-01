@@ -438,6 +438,24 @@ connect (configured)   -> 204; unknown server -> 404
 Pinned by `wire::mcp_and_command_shapes_match_the_generated_types` and the core fake-server test
 `mcp::tests::lists_resources_and_prompts`.
 
+## Terminal socket endpoints
+
+`GET .../persistent-pty/{id}/snapshot` returns the terminal's screen and a base64 checkpoint the pane can write into
+its emulator; `POST .../connect-token` issues a five-minute ticket; `POST .../handoff` has no socket listener to hand
+a terminal to and answers `{"handoff": null}`; `POST .../shutdown` kills and forgets every terminal.
+
+```
+snapshot      -> {"text":"snap\n","checkpoint":"c25hcAo=","cursor":{"x":0,"y":23}}
+connect-token -> {"data":{"ticket":"tkt_dd42cc…","expires_in":300}}
+handoff       -> {"handoff":null}
+shutdown      -> 204; terminal list is []
+```
+
+The socket that would consume the ticket and carry keystrokes is still missing, so live interactive input remains
+unimplemented; the snapshot/checkpoint path gives a client the current screen.
+
+Pinned by `wire::terminal_socket_shapes_match_the_generated_types`.
+
 ## Test rig
 
 ```sh
