@@ -729,6 +729,31 @@ a ticket in the query string is refused with 403, as in the reference route.
 Pinned by `wire::machine_push_and_space_shapes_match_the_generated_types` and
 `wire::wellknown_client_token_and_tunnel_shapes_match_the_generated_types`.
 
+## Session model and variants
+
+`/api/model` reports every `variants` entry a model declares:
+
+```
+[('deepseek-v4.1-flash-1017', ['low','medium','high','xhigh','max']),
+ ('gemini-4-neon',            ['low','medium','high','xhigh','max']), …]
+```
+
+A session pins `{id, providerID, variant}` through `POST /api/session/{id}/model`, and that pin is what a turn runs
+with — prompt, synthetic message, command turn, inbox drain, compaction and automation all resolve the session ref
+before falling back to the configured default. Pinning `gemini-4-neon` makes the assistant message report
+`gemini-4-neon`; before this the prompt endpoint ignored the session and always used the default. A pinned
+`deepseek-v4.1-flash-1017` with `variant: "low"` answers normally:
+
+```
+assistant model: deepseek-v4.1-flash-1017
+variant-low reply: ok
+```
+
+A variant's `body` fields override the request body and its `headers` are added to the request. For an
+OpenAI-compatible provider, `settings.reasoningEffort` becomes `reasoning_effort`; other protocols ignore the
+settings block while still applying any explicit body fields and headers. Variant resolution is pinned by
+`wire::a_model_ref_selects_its_variant_and_the_list_reports_it` and `provider::tests::a_selected_variant_overrides_body_fields`.
+
 ## Test rig
 
 ```sh

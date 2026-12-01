@@ -494,14 +494,14 @@ pub async fn stream(
     let key = provider.api_key.as_deref().ok_or(Error::MissingKey)?;
     let style = kind(provider);
 
-    let (request, parse): (reqwest::RequestBuilder, fn(&str) -> Option<Chunk>) = match style {
+    let (url, mut body, parse): (String, Value, fn(&str) -> Option<Chunk>) = match style {
         Kind::OpenAi => {
             let mut body = json!({ "model": model.id, "messages": messages, "stream": true });
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
                 body["tool_choice"] = json!("auto");
             }
-            (http.post(format!("{}/chat/completions", provider.base_url)).json(&body), openai_chunk)
+            (format!("{}/chat/completions", provider.base_url), body, openai_chunk)
         }
         Kind::Anthropic => {
             let (system, conversation) = anthropic_messages(messages);
@@ -515,7 +515,7 @@ pub async fn stream(
             if let Some(declarations) = tools.and_then(anthropic_tools) {
                 body["tools"] = declarations;
             }
-            (http.post(format!("{}/messages", provider.base_url)).json(&body), anthropic_chunk)
+            (format!("{}/messages", provider.base_url), body, anthropic_chunk)
         }
         Kind::Gemini => {
             let mut body = json!({ "contents": gemini_contents(messages) });
@@ -523,10 +523,17 @@ pub async fn stream(
                 body["tools"] = declarations;
             }
             let url = format!("{}/models/{}:streamGenerateContent?alt=sse&key={key}", provider.base_url, model.id);
-            (http.post(url).json(&body), gemini_chunk)
+            (url, body, gemini_chunk)
         }
     };
 
+    apply_variant(model, style, &mut body);
+    let mut request = http.post(url).json(&body);
+    if let Some(variant) = &model.variant {
+        for (header, value) in &variant.headers {
+            request = request.header(header, value);
+        }
+    }
     let response = send(request, key, style).await?;
     let mut reader = Reader { stream: Box::pin(response.bytes_stream()), cancel: cancel.clone(), interrupted: false };
     let mut lines = Lines::default();
@@ -547,6 +554,22 @@ pub async fn stream(
     Ok(turn.finish(reader.interrupted))
 }
 
+/// Merges a selected variant into the request body: its body fields, plus the protocol options a variant settings
+/// block carries (`reasoningEffort` for an OpenAI-compatible chat request). The model's own fields are the defaults.
+fn apply_variant(model: &Model, style: Kind, body: &mut Value) {
+    let Some(variant) = &model.variant else { return };
+    let Some(body) = body.as_object_mut() else { return };
+    for (key, value) in &variant.body {
+        body.insert(key.clone(), value.clone());
+    }
+    if style != Kind::OpenAi {
+        return;
+    }
+    if let Some(effort) = variant.settings.as_ref().and_then(|settings| settings.get("reasoningEffort")).and_then(Value::as_str) {
+        body.insert("reasoning_effort".to_string(), json!(effort));
+    }
+}
+
 /// The client the server shares across turns. The workspace builds reqwest against rustls with no default provider,
 /// so `ring` is installed once, before the first client exists.
 pub fn client() -> reqwest::Client {
@@ -560,6 +583,46 @@ pub fn client() -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selected_variant_overrides_body_fields() {
+        let mut model = Model {
+            id: "m".to_string(),
+            name: "M".to_string(),
+            context: 1,
+            output: 1,
+            tools: true,
+            input: vec![],
+            output_modalities: vec![],
+            reasoning: false,
+            temperature: true,
+            variants: vec![],
+            variant: Some(crate::config::Variant {
+                id: "fast".to_string(),
+                headers: vec![],
+                body: [("reasoning_effort".to_string(), json!("low"))].into_iter().collect(),
+                settings: None,
+            }),
+        };
+        let mut body = json!({ "model": "m", "reasoning_effort": "high" });
+        apply_variant(&model, Kind::OpenAi, &mut body);
+        assert_eq!(body["reasoning_effort"], json!("low"));
+        assert_eq!(body["model"], json!("m"));
+
+        model.variant.as_mut().unwrap().settings = Some(json!({ "reasoningEffort": "xhigh" }));
+        apply_variant(&model, Kind::OpenAi, &mut body);
+        assert_eq!(body["reasoning_effort"], json!("xhigh"));
+
+        model.variant.as_mut().unwrap().body.clear();
+        let mut anthropic = json!({ "model": "m" });
+        apply_variant(&model, Kind::Anthropic, &mut anthropic);
+        assert!(anthropic.get("reasoning_effort").is_none());
+
+        model.variant = None;
+        let mut plain = json!({ "reasoning_effort": "high" });
+        apply_variant(&model, Kind::OpenAi, &mut plain);
+        assert_eq!(plain["reasoning_effort"], json!("high"));
+    }
 
     #[test]
     fn splits_chunks_across_lines() {

@@ -1154,7 +1154,7 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
             "temperature": model.temperature,
         },
         "type": "chat",
-        "variants": [],
+        "variants": model.variants.iter().map(variant_info).collect::<Vec<_>>(),
         "package": provider.package,
         "settings": { "baseURL": provider.base_url, "provider": provider.id },
         "compatibility": if model.reasoning {
@@ -1167,6 +1167,18 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
         "status": "active",
         "enabled": true,
         "limit": { "context": model.context, "output": model.output },
+    })
+}
+
+/// `ModelVariant`: the id, headers, body and settings of one selectable request shape.
+fn variant_info(variant: &opencode_core::config::Variant) -> Value {
+    let headers: serde_json::Map<String, Value> =
+        variant.headers.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+    json!({
+        "id": variant.id,
+        "headers": headers,
+        "body": variant.body,
+        "settings": variant.settings,
     })
 }
 
@@ -1337,16 +1349,16 @@ async fn message_list(
 
 /// `POST /api/session/{id}/prompt`. The turn runs beside the reply, so the client is answered at once.
 async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
-    if app.store.get(&id).await.is_none() {
+    let Some(session) = app.store.get(&id).await else {
         return not_found("session");
-    }
+    };
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(text) = input.get("text").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "text is required" }))).into_response();
     };
     let text = text.to_string();
 
-    let Some((provider, model)) = pick_model(&app, &input) else {
+    let Some((provider, model)) = pick_model(&app, &input, session.get("model")) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
     };
 
@@ -1467,12 +1479,13 @@ async fn generate_title(
 
 /// `POST /api/session/{id}/generate`: one model answer with no tools and no transcript write, for the callers that
 /// want a completion rather than a turn (titles, summaries, plugin prompts).
-async fn session_generate(State(app): State<Shared>, Path(_id): Path<String>, body: Option<Json<Value>>) -> Response {
+async fn session_generate(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(prompt) = input.get("prompt").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "prompt is required" }))).into_response();
     };
-    let Some((provider, model)) = pick_model(&app, &input) else {
+    let session_model = app.store.get(&id).await.and_then(|row| row.get("model").cloned());
+    let Some((provider, model)) = pick_model(&app, &input, session_model.as_ref()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
     };
 
@@ -1501,26 +1514,39 @@ async fn session_generate(State(app): State<Shared>, Path(_id): Path<String>, bo
 }
 
 /// The provider and model a turn uses: the request's `model`, else the configured default.
+/// Resolves a `ModelRef` (`{providerID, id|modelID, variant?}`) against the configured providers.
+fn resolve_model_ref(
+    config: &opencode_core::Config,
+    reference: &Value,
+) -> Option<(opencode_core::Provider, opencode_core::config::Model)> {
+    let provider = reference.get("providerID").and_then(Value::as_str)?;
+    let id = reference.get("id").or_else(|| reference.get("modelID")).and_then(Value::as_str)?;
+    let (provider, model) = config.model(provider, id)?;
+    let mut model = model.clone();
+    if let Some(variant) = reference.get("variant").and_then(Value::as_str) {
+        model.variant = model.variants.iter().find(|entry| entry.id == variant).cloned();
+    }
+    Some((provider.clone(), model))
+}
+
+/// The model a turn runs with: the request's ref, else the session's pinned ref, else the configured default.
 fn pick_model(
     app: &App,
     input: &Value,
+    session_model: Option<&Value>,
 ) -> Option<(opencode_core::Provider, opencode_core::config::Model)> {
     let config = app.config();
-    let named = input
-        .get("model")
-        .and_then(|model| {
-            let provider = model.get("providerID").and_then(Value::as_str)?;
-            let id = model.get("modelID").and_then(Value::as_str)?;
-            Some((provider.to_string(), id.to_string()))
-        })
-        .or_else(|| config.default.clone());
-    match named {
-        Some((provider, model)) => {
-            let (provider, model) = config.model(&provider, &model)?;
-            Some((provider.clone(), model.clone()))
+    if let Some(reference) = input.get("model").filter(|model| model.is_object()) {
+        if let Some(resolved) = resolve_model_ref(&config, reference) {
+            return Some(resolved);
         }
-        None => config.default_model().map(|(provider, model)| (provider.clone(), model.clone())),
     }
+    if let Some(reference) = session_model.filter(|model| model.is_object()) {
+        if let Some(resolved) = resolve_model_ref(&config, reference) {
+            return Some(resolved);
+        }
+    }
+    config.default_model().map(|(provider, model)| (provider.clone(), model.clone()))
 }
 
 /// `POST /api/session/{id}/fork`: a copy of the session, optionally cut before a message.
@@ -3353,12 +3379,12 @@ async fn blob_remove(State(app): State<Shared>, Path(blob): Path<String>) -> Sta
 
 /// `POST /api/session/{id}/compact`: starts a summary of the conversation and answers with the inbox row.
 async fn session_compact(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
-    if app.store.get(&id).await.is_none() {
+    let Some(session) = app.store.get(&id).await else {
         return not_found("session");
-    }
+    };
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let delivery = input.get("delivery").and_then(Value::as_str).unwrap_or("queue").to_string();
-    let Some((provider, model)) = pick_model(&app, &Value::Null) else {
+    let Some((provider, model)) = pick_model(&app, &Value::Null, session.get("model")) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
     };
     let message = opencode_core::message::Message::compaction(opencode_core::session::id("msg"), "manual");
@@ -3696,7 +3722,8 @@ async fn fire_automation(app: &Shared, info: &Value) -> (String, Option<String>)
             let Some(session) = info["sessionID"].as_str() else {
                 return ("failed".to_string(), Some("the automation has no session".to_string()));
             };
-            let Some((provider, model)) = pick_model(app, &Value::Null) else {
+            let session_model = app.store.get(session).await.and_then(|row| row.get("model").cloned());
+            let Some((provider, model)) = pick_model(app, &Value::Null, session_model.as_ref()) else {
                 return ("failed".to_string(), Some("no model configured".to_string()));
             };
             let prompt = info["action"]["prompt"].as_str().unwrap_or_default().to_string();
@@ -3807,7 +3834,8 @@ async fn session_synthetic(State(app): State<Shared>, Path(id): Path<String>, bo
         metadata.clone(),
     ));
 
-    if let Some((provider, model)) = pick_model(&app, &Value::Null) {
+    let session_model = app.store.get(&id).await.and_then(|row| row.get("model").cloned());
+    if let Some((provider, model)) = pick_model(&app, &Value::Null, session_model.as_ref()) {
         let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
         let assistant_id = assistant.id().to_string();
         let _ = app.store.append(&id, assistant).await;
@@ -3965,7 +3993,8 @@ async fn session_shell(State(app): State<Shared>, Path(id): Path<String>, body: 
 
 /// Starts the turn a command expands into.
 async fn start_command_turn(app: &Shared, session: &str, prompt: String) -> Response {
-    let Some((provider, model)) = pick_model(app, &Value::Null) else {
+    let session_model = app.store.get(session).await.and_then(|row| row.get("model").cloned());
+    let Some((provider, model)) = pick_model(app, &Value::Null, session_model.as_ref()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
     };
     let user = opencode_core::message::Message::user(prompt);
@@ -4825,7 +4854,8 @@ pub(crate) async fn drain_inbox(app: Shared, session: String) {
         item
     };
     let Some(item) = item else { return };
-    let Some((provider, model)) = pick_model(&app, &Value::Null) else { return };
+    let session_model = app.store.get(&session).await.and_then(|row| row.get("model").cloned());
+    let Some((provider, model)) = pick_model(&app, &Value::Null, session_model.as_ref()) else { return };
     let inbox_id = item["id"].as_str().unwrap_or_default().to_string();
     let text = item["payload"]["text"].as_str().unwrap_or_default().to_string();
     let created = item["time"]["created"].as_f64().unwrap_or_else(now);
@@ -5064,11 +5094,8 @@ async fn artifacts_view(
 /// The model a generate request names, else the configured default.
 fn generate_model(app: &App, input: &Value) -> Option<(opencode_core::Provider, opencode_core::config::Model)> {
     if let Some(model) = input.get("model").filter(|model| model.is_object()) {
-        let provider = model.get("providerID").and_then(Value::as_str)?;
-        let id = model.get("id").or_else(|| model.get("modelID")).and_then(Value::as_str)?;
         let config = app.config();
-        let (provider, model) = config.model(provider, id)?;
-        return Some((provider.clone(), model.clone()));
+        return resolve_model_ref(&config, model);
     }
     app.config().default_model().map(|(provider, model)| (provider.clone(), model.clone()))
 }
@@ -5667,7 +5694,7 @@ mod wire {
     use opencode_api_types::{ModelListOutput, ProviderListOutput};
     use serde_json::json;
 
-    use crate::{model_json, provider_json};
+    use crate::{model_info, model_json, provider_json, resolve_model_ref};
 
     const CONFIG: &str = r#"{
       "providers": {
@@ -5726,6 +5753,28 @@ mod wire {
         assert_eq!(decoded.data.len(), 1);
         assert_eq!(decoded.data[0].model_id, "deepseek-v4.1-flash-1017");
         assert_eq!(decoded.data[0].limit.context, 1_000_000);
+    }
+
+    #[test]
+    fn a_model_ref_selects_its_variant_and_the_list_reports_it() {
+        let config = opencode_core::Config::parse(
+            r#"{ "providers": { "flama": {
+                 "settings": { "baseURL": "https://ai.tryflama.com/v1", "apiKey": "k" },
+                 "models": { "deepseek": { "name": "DeepSeek",
+                    "variants": [ { "id": "low", "settings": { "reasoningEffort": "low" } } ] } } } } }"#,
+        );
+        let selected = json!({ "providerID": "flama", "id": "deepseek", "variant": "low" });
+        let (_, model) = resolve_model_ref(&config, &selected).expect("the ref resolves");
+        assert_eq!(model.variant.as_ref().map(|variant| variant.id.as_str()), Some("low"));
+
+        let base = json!({ "providerID": "flama", "modelID": "deepseek" });
+        let (_, plain) = resolve_model_ref(&config, &base).expect("the ref resolves");
+        assert!(plain.variant.is_none());
+
+        let (provider, _) = config.default_model().expect("a provider");
+        let info = model_info(provider, &plain);
+        assert_eq!(info["variants"][0]["id"], json!("low"));
+        assert_eq!(info["variants"][0]["settings"]["reasoningEffort"], json!("low"));
     }
 
     #[test]

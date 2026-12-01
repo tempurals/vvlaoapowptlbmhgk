@@ -18,6 +18,19 @@ pub struct Model {
     pub output_modalities: Vec<String>,
     pub reasoning: bool,
     pub temperature: bool,
+    /// Alternate request shapes a session may select by id (extra body fields and headers).
+    pub variants: Vec<Variant>,
+    /// The variant this handle selected; `None` sends the model as configured.
+    pub variant: Option<Variant>,
+}
+
+/// One selectable request shape for a model: extra body fields, headers, and provider settings.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Variant {
+    pub id: String,
+    pub headers: Vec<(String, String)>,
+    pub body: serde_json::Map<String, Value>,
+    pub settings: Option<Value>,
 }
 
 /// One configured provider and its models.
@@ -128,8 +141,39 @@ impl Model {
                 .map(|reasoning| reasoning.get("supported").and_then(Value::as_bool).unwrap_or(true))
                 .unwrap_or(false),
             temperature: capabilities.and_then(|caps| caps.get("temperature")).and_then(Value::as_bool).unwrap_or(true),
+            variants: variants_from(value),
+            variant: None,
         })
     }
+}
+
+/// The `variants` array of a model entry: each names extra body fields, headers and settings.
+fn variants_from(value: &Value) -> Vec<Variant> {
+    value
+        .get("variants")
+        .and_then(Value::as_array)
+        .map(|variants| {
+            variants
+                .iter()
+                .filter_map(|variant| {
+                    let id = variant.get("id").and_then(Value::as_str)?;
+                    let headers = variant
+                        .get("headers")
+                        .and_then(Value::as_object)
+                        .map(|headers| {
+                            headers
+                                .iter()
+                                .filter_map(|(name, value)| value.as_str().map(|value| (name.clone(), value.to_string())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let body = variant.get("body").and_then(Value::as_object).cloned().unwrap_or_default();
+                    let settings = variant.get("settings").filter(|settings| settings.is_object()).cloned();
+                    Some(Variant { id: id.to_string(), headers, body, settings })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Removes `//` and `/* */` comments outside string literals. JSONC has no other extension this file needs.
@@ -215,6 +259,23 @@ mod tests {
         assert_eq!(model.context, 1_000_000);
         assert!(model.reasoning && model.tools);
         assert_eq!(config.default.as_ref().map(|(provider, _)| provider.as_str()), Some("flama"));
+    }
+
+    #[test]
+    fn reads_model_variants() {
+        let config = Config::parse(
+            r#"{ "providers": { "p": { "settings": { "baseURL": "https://x" },
+                 "models": { "m": { "variants": [
+                    { "id": "fast", "body": { "reasoning_effort": "low" },
+                      "headers": { "x-mode": "fast" }, "settings": { "encoding": "json" } }
+                 ] } } } } }"#,
+        );
+        let (_, model) = config.default_model().expect("a model");
+        assert_eq!(model.variants.len(), 1);
+        assert_eq!(model.variants[0].id, "fast");
+        assert_eq!(model.variants[0].body["reasoning_effort"], serde_json::json!("low"));
+        assert_eq!(model.variants[0].headers, vec![("x-mode".to_string(), "fast".to_string())]);
+        assert!(model.variant.is_none());
     }
 
     #[test]
