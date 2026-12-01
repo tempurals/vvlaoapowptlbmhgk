@@ -208,7 +208,10 @@ fn router(app: Shared) -> Router {
         .route("/api/plugin", get(located_list))
         .route("/api/command", get(located_list))
         .route("/api/form", get(located_list))
-        .route("/api/mcp", get(located_list))
+        .route("/api/mcp", get(mcp_list))
+        .route("/api/skill", get(located_list))
+        .route("/api/reference", get(located_list))
+        .route("/api/shell", get(located_list))
         .route("/api/vcs", get(vcs))
         .route("/api/fs/list", get(fs_list))
         .route("/api/fs/find", get(fs_find))
@@ -250,6 +253,18 @@ async fn empty_list() -> Json<Value> {
 
 async fn located_list(State(app): State<Shared>) -> Json<Value> {
     Json(json!({ "location": { "directory": app.directory }, "data": [] }))
+}
+
+/// `McpListOutput`: the local servers that started, each `connected`, since a server that failed to start was already
+/// logged and is not part of this client's world.
+async fn mcp_list(State(app): State<Shared>) -> Json<Value> {
+    let mcp = app.mcp.lock().await;
+    let data: Vec<Value> = mcp
+        .clients
+        .keys()
+        .map(|name| json!({ "name": name, "status": "connected" }))
+        .collect();
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
 
 async fn projects(State(app): State<Shared>) -> Json<Value> {
