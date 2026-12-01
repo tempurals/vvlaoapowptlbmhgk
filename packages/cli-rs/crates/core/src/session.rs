@@ -53,6 +53,8 @@ pub struct Session {
     pub created: f64,
     pub updated: f64,
     pub archived: Option<f64>,
+    /// A staged revert (`SessionRevert`), cleared once committed or discarded.
+    pub revert: Option<Value>,
 }
 
 impl Session {
@@ -68,6 +70,7 @@ impl Session {
             created: now,
             updated: now,
             archived: None,
+            revert: None,
         }
     }
 
@@ -82,6 +85,7 @@ impl Session {
             created: value["time"]["created"].as_f64().unwrap_or_default(),
             updated: value["time"]["updated"].as_f64().unwrap_or_default(),
             archived: value["time"].get("archived").and_then(Value::as_f64),
+            revert: value.get("revert").cloned(),
         })
     }
 
@@ -114,6 +118,9 @@ impl Session {
         }
         if let Some(model) = &self.model {
             object.insert("model".into(), model.clone());
+        }
+        if let Some(revert) = &self.revert {
+            object.insert("revert".into(), revert.clone());
         }
         Value::Object(object)
     }

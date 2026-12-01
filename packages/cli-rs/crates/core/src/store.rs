@@ -386,6 +386,85 @@ impl Store {
             }
         }
     }
+    /// Copies a session and its transcript (`session.fork`). `before` keeps only the messages older than it, which
+    /// is how a branch starts from an earlier point.
+    pub async fn fork(&self, session: &str, before: Option<&str>) -> std::io::Result<Option<Value>> {
+        let source = session.to_string();
+        let boundary = before.map(str::to_string);
+        self.query(move |db| {
+            let text: Option<String> =
+                db.query_row("SELECT data FROM sessions WHERE id = ?1", params![source], |row| row.get(0)).optional()?;
+            let Some(text) = text else { return Ok(None) };
+            let Some(original) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Session::from_value) else {
+                return Ok(None);
+            };
+            let fork = Session {
+                id: crate::session::id("ses"),
+                parent_id: Some(original.id.clone()),
+                title: original.title.clone().map(|title| format!("{title} (fork)")),
+                created: crate::session::now(),
+                updated: crate::session::now(),
+                revert: None,
+                ..original
+            };
+            let value = fork.to_value();
+            db.execute(
+                "INSERT INTO sessions (id, updated, data) VALUES (?1, ?2, ?3)",
+                params![fork.id, fork.updated, value.to_string()],
+            )?;
+            match boundary {
+                Some(before) => {
+                    db.execute(
+                        "INSERT INTO messages (session_id, id, created, data)
+                         SELECT ?1, id, created, data FROM messages
+                         WHERE session_id = ?2 AND seq < (SELECT seq FROM messages WHERE session_id = ?2 AND id = ?3)
+                         ORDER BY seq",
+                        params![fork.id, source, before],
+                    )?;
+                }
+                None => {
+                    db.execute(
+                        "INSERT INTO messages (session_id, id, created, data)
+                         SELECT ?1, id, created, data FROM messages WHERE session_id = ?2 ORDER BY seq",
+                        params![fork.id, source],
+                    )?;
+                }
+            }
+            Ok(Some(value))
+        })
+        .await
+    }
+
+    /// Stages a revert to `message` (or clears it with `None`).
+    pub async fn stage_revert(&self, session: &str, message: Option<&str>) -> std::io::Result<Option<Value>> {
+        let marker = message.map(|message| serde_json::json!({ "messageID": message }));
+        self.update(session, move |session: &mut Session| session.revert = marker).await
+    }
+
+    /// Commits a staged revert: the messages from the marker onward are removed and the marker clears.
+    pub async fn commit_revert(&self, session: &str) -> std::io::Result<Option<Value>> {
+        let marker = self
+            .get(session)
+            .await
+            .and_then(|value| value.get("revert").and_then(|revert| revert["messageID"].as_str()).map(str::to_string));
+        let Some(message) = marker else { return Ok(None) };
+        let key = session.to_string();
+        self.query(move |db| {
+            let seq: Option<i64> = db
+                .query_row(
+                    "SELECT seq FROM messages WHERE session_id = ?1 AND id = ?2",
+                    params![key, message],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(seq) = seq else { return Ok(()) };
+            db.execute("DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2", params![key, seq])?;
+            Ok(())
+        })
+        .await?;
+        self.update(session, |session: &mut Session| session.revert = None).await
+    }
+
 }
 
 #[cfg(test)]
@@ -449,6 +528,48 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["state"]["status"], "completed");
         assert_eq!(tools[0]["state"]["content"][0]["text"], "contents");
+    }
+
+    #[tokio::test]
+    async fn forks_a_transcript_before_a_message() {
+        let (store, _dir) = store();
+        let session = Session::new("/tmp/project");
+        let id = session.id.clone();
+        store.create(session).await.unwrap();
+        for index in 0..3 {
+            store.append(&id, Message::user(format!("m{index}"))).await.unwrap();
+        }
+        let second = store.messages(&id).await[1]["id"].as_str().unwrap().to_string();
+
+        let fork = store.fork(&id, Some(&second)).await.unwrap().expect("fork");
+        let fork_id = fork["id"].as_str().unwrap().to_string();
+        assert_eq!(fork["parentID"].as_str(), Some(id.as_str()));
+        assert_eq!(store.messages(&fork_id).await.len(), 1, "only the messages older than the cut");
+        assert_eq!(store.messages(&id).await.len(), 3, "the source is untouched");
+
+        let whole = store.fork(&id, None).await.unwrap().expect("fork");
+        assert_eq!(store.messages(whole["id"].as_str().unwrap()).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn commits_a_staged_revert() {
+        let (store, _dir) = store();
+        let session = Session::new("/tmp/project");
+        let id = session.id.clone();
+        store.create(session).await.unwrap();
+        for index in 0..3 {
+            store.append(&id, Message::user(format!("m{index}"))).await.unwrap();
+        }
+        let cut = store.messages(&id).await[1]["id"].as_str().unwrap().to_string();
+
+        let staged = store.stage_revert(&id, Some(&cut)).await.unwrap().expect("session");
+        assert_eq!(staged["revert"]["messageID"].as_str(), Some(cut.as_str()));
+
+        store.commit_revert(&id).await.unwrap().expect("committed");
+        assert_eq!(store.messages(&id).await.len(), 1, "the marker and everything after it are gone");
+        assert!(store.get(&id).await.unwrap().get("revert").is_none(), "the marker clears");
+
+        assert!(store.commit_revert(&id).await.unwrap().is_none(), "nothing staged, nothing to commit");
     }
 
     #[tokio::test]

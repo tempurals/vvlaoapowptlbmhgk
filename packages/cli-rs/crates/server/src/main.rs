@@ -221,6 +221,10 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/message", get(message_list))
         .route("/api/session/{id}/prompt", axum::routing::post(prompt))
         .route("/api/session/{id}/interrupt", axum::routing::post(interrupt))
+        .route("/api/session/{id}/fork", axum::routing::post(session_fork))
+        .route("/api/session/{id}/revert/stage", axum::routing::post(revert_stage))
+        .route("/api/session/{id}/revert", axum::routing::delete(revert_clear))
+        .route("/api/session/{id}/revert/commit", axum::routing::post(revert_commit))
         .route("/api/session/{id}/permission", get(permission_list))
         .route("/api/session/{id}/permission/{request}/reply", axum::routing::post(permission_reply))
         .route("/api/event", get(event_stream))
@@ -535,6 +539,48 @@ fn pick_model(
             Some((provider.clone(), model.clone()))
         }
         None => app.config.default_model().map(|(provider, model)| (provider.clone(), model.clone())),
+    }
+}
+
+/// `POST /api/session/{id}/fork`: a copy of the session, optionally cut before a message.
+async fn session_fork(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let before = input.get("before").and_then(Value::as_str);
+    match app.store.fork(&id, before).await {
+        Ok(Some(value)) => Json(value).into_response(),
+        Ok(None) => not_found("session"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `POST /api/session/{id}/revert/stage`: mark where a revert would cut the transcript.
+async fn revert_stage(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(message) = input.get("messageID").and_then(Value::as_str) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "messageID is required" }))).into_response();
+    };
+    match app.store.stage_revert(&id, Some(message)).await {
+        Ok(Some(value)) => Json(json!({ "messageID": message, "session": value })).into_response(),
+        Ok(None) => not_found("session"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `DELETE /api/session/{id}/revert`: discard a staged revert.
+async fn revert_clear(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    match app.store.stage_revert(&id, None).await {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found("session"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
+}
+
+/// `POST /api/session/{id}/revert/commit`: apply the staged revert, dropping the messages it covers.
+async fn revert_commit(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    match app.store.commit_revert(&id).await {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found("revert"),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
 }
 
