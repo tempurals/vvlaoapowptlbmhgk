@@ -29,6 +29,7 @@ pub async fn run(
     provider: opencode_core::Provider,
     model: opencode_core::config::Model,
     mut cancel: tokio::sync::watch::Receiver<bool>,
+    message_id: String,
 ) {
     let reference = json!({ "id": model.id, "providerID": provider.id });
     let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": provider::SYSTEM })];
@@ -39,12 +40,6 @@ pub async fn run(
         messages.push(json!({ "role": role, "content": text }));
     }
 
-    let assistant = Message::assistant(reference);
-    let message_id = assistant.id().to_string();
-    if let Err(error) = app.store.append(&session, assistant).await {
-        eprintln!("turn: appending the assistant message failed: {error}");
-        return;
-    }
 
     let definitions = app.definitions().await;
     let ordinal = Arc::new(AtomicI64::new(0));

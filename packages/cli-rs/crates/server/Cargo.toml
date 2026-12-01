@@ -9,10 +9,8 @@ publish.workspace = true
 name = "opencode-server"
 path = "src/main.rs"
 
-[dev-dependencies]
-opencode-api-types = { path = "../api-types" }
-
 [dependencies]
+opencode-api-types = { path = "../api-types" }
 opencode-core = { path = "../core" }
 opencode-local = { path = "../local" }
 axum = { version = "0.8", features = ["json"] }

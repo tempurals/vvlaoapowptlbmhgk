@@ -569,9 +569,15 @@ async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
     }
 
+    let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
+    let assistant_id = assistant.id().to_string();
+    if let Err(error) = app.store.append(&id, assistant).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
+    }
+
     let (cancel, receiver) = tokio::sync::watch::channel(false);
     app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), cancel);
-    tokio::spawn(turn::run(app.clone(), id.clone(), provider, model, receiver));
+    tokio::spawn(turn::run(app.clone(), id.clone(), provider, model, receiver, assistant_id));
 
     Json(json!({ "data": {
         "id": user_id,
