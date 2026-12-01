@@ -2,14 +2,14 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**103 / 195 endpoints implemented.**
+**111 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
 `session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
 appended to an edit.
 
-## experimental (19/80)
+## experimental (26/80)
 
 - [ ] `GET /api/experimental/session/stats`
 - [ ] `POST /api/experimental/session/import`
@@ -55,12 +55,12 @@ appended to an edit.
 - [x] `PATCH /api/experimental/blob/:blobID`
 - [x] `DELETE /api/experimental/blob/:blobID`
 - [ ] `GET /api/experimental/browser/tunnel`
-- [ ] `POST /api/experimental/automation`
-- [ ] `GET /api/experimental/automation`
-- [ ] `GET /api/experimental/automation/:automationID`
-- [ ] `POST /api/experimental/automation/:automationID/pause`
-- [ ] `POST /api/experimental/automation/:automationID/resume`
-- [ ] `DELETE /api/experimental/automation/:automationID`
+- [x] `POST /api/experimental/automation`
+- [x] `GET /api/experimental/automation`
+- [x] `GET /api/experimental/automation/:automationID`
+- [x] `POST /api/experimental/automation/:automationID/pause`
+- [x] `POST /api/experimental/automation/:automationID/resume`
+- [x] `DELETE /api/experimental/automation/:automationID`
 - [ ] `GET /api/experimental/artifacts/providers`
 - [ ] `GET /api/experimental/artifacts`
 - [ ] `POST /api/experimental/artifacts`
@@ -69,7 +69,7 @@ appended to an edit.
 - [ ] `DELETE /api/experimental/artifacts/:artifactID`
 - [ ] `GET /api/experimental/artifacts/:artifactID/view/*`
 - [x] `GET /api/experimental/job`
-- [ ] `POST /api/experimental/job/:id/cancel`
+- [x] `POST /api/experimental/job/:id/cancel`
 - [ ] `GET /api/experimental/machine`
 - [ ] `POST /api/experimental/machine`
 - [ ] `DELETE /api/experimental/machine/:name`
@@ -92,7 +92,7 @@ appended to an edit.
 - [ ] `GET /api/experimental/flag`
 - [ ] `PATCH /api/experimental/config`
 
-## session (24/39)
+## session (25/39)
 
 - [x] `GET /api/session`
 - [x] `POST /api/session`
@@ -108,7 +108,7 @@ appended to an edit.
 - [ ] `POST /api/session/:sessionID/command`
 - [ ] `POST /api/session/:sessionID/synthetic`
 - [ ] `POST /api/session/:sessionID/shell`
-- [ ] `POST /api/session/:sessionID/compact`
+- [x] `POST /api/session/:sessionID/compact`
 - [x] `POST /api/session/:sessionID/revert/stage`
 - [x] `DELETE /api/session/:sessionID/revert`
 - [x] `POST /api/session/:sessionID/revert/commit`

@@ -229,7 +229,7 @@ impl Store {
             .await
             .iter()
             .filter_map(Message::from_value)
-            .filter(|message| message.role() != "shell")
+            .filter(|message| matches!(message.role(), "user" | "assistant"))
             .map(|message| (message.role().to_string(), message.text()))
             .collect()
     }
@@ -349,6 +349,23 @@ impl Store {
                 *exit = info["exit"].as_f64();
                 *completed = info["time"]["completed"].as_f64();
                 *held = Some(output);
+            })
+            .await;
+    }
+
+    /// Finishes a stored compaction row with its summary, or its failure.
+    pub async fn finish_compaction(&self, session: &str, id: &str, summary: &str, error: Option<&str>) {
+        let summary = summary.to_string();
+        let error = error.map(str::to_string);
+        let _ = self
+            .mutate(session, id, move |stored| {
+                let Message::Compaction { completed, status, summary: held, error: held_error, .. } = stored else {
+                    return;
+                };
+                *status = if error.is_some() { "failed".to_string() } else { "completed".to_string() };
+                *completed = Some(crate::session::now());
+                *held = summary;
+                *held_error = error;
             })
             .await;
     }

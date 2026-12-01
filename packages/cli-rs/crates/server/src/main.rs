@@ -79,6 +79,8 @@ pub(crate) struct App {
     pub(crate) watches: std::sync::Mutex<HashMap<String, notify::RecommendedWatcher>>,
     /// Where blob contents and their metadata live, sharded by hash.
     pub(crate) blob_dir: std::path::PathBuf,
+    /// The automations a client created, by id, each with its scheduler task polling the record.
+    pub(crate) automations: std::sync::Mutex<HashMap<String, Value>>,
 }
 
 /// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
@@ -155,6 +157,7 @@ async fn main() -> std::io::Result<()> {
         ptys: std::sync::Mutex::new(HashMap::new()),
         watches: std::sync::Mutex::new(HashMap::new()),
         blob_dir: paths.data.join("blobs"),
+        automations: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -333,6 +336,7 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/prompt", axum::routing::post(prompt))
         .route("/api/session/{id}/generate", axum::routing::post(session_generate))
         .route("/api/session/{id}/interrupt", axum::routing::post(interrupt))
+        .route("/api/session/{id}/compact", axum::routing::post(session_compact))
         .route("/api/session/{id}/environment", axum::routing::put(environment))
         .route("/api/session/{id}/model", axum::routing::post(switch_model))
         .route("/api/session/{id}/agent", axum::routing::post(switch_agent))
@@ -353,7 +357,21 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/permission/{request}/reply", axum::routing::post(permission_reply))
         .route("/api/experimental/migration/v1", get(migration_status))
         .route("/api/session/{id}/form", get(located_list))
-        .route("/api/experimental/job", get(located_list))
+        .route("/api/experimental/job", get(job_list))
+        .route("/api/experimental/job/{id}/cancel", axum::routing::post(job_cancel))
+        .route("/api/experimental/automation", get(automation_list).post(automation_create))
+        .route(
+            "/api/experimental/automation/{automation}",
+            get(automation_get).delete(automation_delete),
+        )
+        .route(
+            "/api/experimental/automation/{automation}/pause",
+            axum::routing::post(automation_pause),
+        )
+        .route(
+            "/api/experimental/automation/{automation}/resume",
+            axum::routing::post(automation_resume),
+        )
         .route("/api/rpc/{rpc}/{method}", axum::routing::post(rpc_call))
         .route("/api/event", get(event_stream))
         .layer(axum::middleware::from_fn(log_requests))
@@ -2893,6 +2911,421 @@ async fn blob_remove(State(app): State<Shared>, Path(blob): Path<String>) -> Sta
     StatusCode::NO_CONTENT
 }
 
+/// `POST /api/session/{id}/compact`: starts a summary of the conversation and answers with the inbox row.
+async fn session_compact(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
+    if app.store.get(&id).await.is_none() {
+        return not_found("session");
+    }
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let delivery = input.get("delivery").and_then(Value::as_str).unwrap_or("queue").to_string();
+    let Some((provider, model)) = pick_model(&app, &Value::Null) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
+    };
+    let message = opencode_core::message::Message::compaction(opencode_core::session::id("msg"), "manual");
+    let message_id = message.id().to_string();
+    let _ = app.store.append(&id, message).await;
+    let created = now();
+    tokio::spawn(compact(app.clone(), id.clone(), message_id.clone(), provider, model));
+    Json(json!({
+        "data": {
+            "id": message_id,
+            "sessionID": id,
+            "time": { "created": created },
+            "type": "compaction",
+            "payload": {},
+            "delivery": delivery,
+        },
+    }))
+    .into_response()
+}
+
+/// Summarises a session's conversation and publishes the compaction events.
+async fn compact(
+    app: Shared,
+    session: String,
+    message: String,
+    provider: opencode_core::Provider,
+    model: opencode_core::config::Model,
+) {
+    let _ = app.bus.send(opencode_core::event::compaction_started(&app.sequencer, &session, "manual"));
+    let conversation = app.store.conversation(&session).await;
+    let transcript: String = conversation
+        .iter()
+        .map(|(role, text)| format!("{role}: {text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let messages = vec![
+        json!({
+            "role": "system",
+            "content": "You compact a coding conversation. Write a dense summary that keeps the user's goals, the decisions, the files and commands touched, and the open work, so the task can continue from it.",
+        }),
+        json!({
+            "role": "user",
+            "content": if transcript.trim().is_empty() { "(empty conversation)".to_string() } else { transcript },
+        }),
+    ];
+    let (_cancel, mut receiver) = tokio::sync::watch::channel(false);
+    match opencode_core::provider::stream(&app.http, &provider, &model, &messages, None, &mut receiver, |_| {}).await {
+        Ok(streamed) if !streamed.text.trim().is_empty() => {
+            let text = streamed.text.trim().to_string();
+            let _ = app.bus.send(opencode_core::event::compaction_delta(&app.sequencer, &session, &text));
+            let _ = app.bus.send(opencode_core::event::compaction_ended(
+                &app.sequencer,
+                &session,
+                "manual",
+                &provider.id,
+                &model.id,
+                &text,
+            ));
+            app.store.finish_compaction(&session, &message, &text, None).await;
+        }
+        Ok(_) => {
+            let error = "the model returned an empty summary";
+            let _ = app.bus.send(opencode_core::event::compaction_failed(&app.sequencer, &session, "manual", error));
+            app.store.finish_compaction(&session, &message, "", Some(error)).await;
+        }
+        Err(error) => {
+            let message_text = error.to_string();
+            let _ = app.bus.send(opencode_core::event::compaction_failed(&app.sequencer, &session, "manual", &message_text));
+            app.store.finish_compaction(&session, &message, "", Some(&message_text)).await;
+        }
+    }
+}
+
+/// `ExperimentalJobListOutput`: the shells that belong to a session.
+async fn job_list(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let filter = query.get("sessionID").cloned();
+    let data: Vec<Value> = app
+        .shells
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .filter_map(|record| {
+            let session = record.info["metadata"]["sessionID"].as_str()?;
+            if filter.as_deref().is_some_and(|filter| filter != session) {
+                return None;
+            }
+            let status = if record.info["status"] == json!("running") { "running" } else { "completed" };
+            let mut time = json!({ "started": record.info["time"]["started"] });
+            if let Some(completed) = record.info["time"]["completed"].as_f64() {
+                time["completed"] = json!(completed);
+            }
+            Some(json!({
+                "kind": "shell",
+                "id": record.info["id"],
+                "sessionID": session,
+                "status": status,
+                "time": time,
+                "shellID": record.info["id"],
+                "command": record.info["command"],
+            }))
+        })
+        .collect();
+    Json(json!({ "data": data }))
+}
+
+/// `POST /api/experimental/job/{id}/cancel`: stops a running shell job.
+async fn job_cancel(State(app): State<Shared>, Path(id): Path<String>) -> StatusCode {
+    let record = app.shells.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&id);
+    let Some(mut record) = record else { return StatusCode::NOT_FOUND };
+    if let Some(child) = record.child.as_mut() {
+        let _ = child.start_kill();
+    }
+    let _ = tokio::fs::remove_file(&record.file).await;
+    StatusCode::NO_CONTENT
+}
+
+/// A duration such as `30 seconds`, `5 minutes`, `2 hours` or `1 day`, in milliseconds.
+fn parse_duration(text: &str) -> Option<f64> {
+    let text = text.trim().to_lowercase();
+    let (number, unit) = text.split_once(' ')?;
+    let number: f64 = number.parse().ok()?;
+    let milliseconds = match unit.trim_end_matches('s') {
+        "second" => 1_000.0,
+        "minute" => 60_000.0,
+        "hour" => 3_600_000.0,
+        "day" => 86_400_000.0,
+        _ => return None,
+    };
+    Some(number * milliseconds)
+}
+
+/// A delay from `in 30 seconds` / `30 seconds` for an `at` trigger, in milliseconds.
+fn parse_delay(text: &str) -> Option<f64> {
+    parse_duration(text.trim().strip_prefix("in ").unwrap_or(text.trim()))
+}
+
+/// The project id of one automation's directory.
+fn automation_project(app: &App, directory: &str) -> String {
+    if directory == app.directory {
+        opencode_core::session::project_id(&app.directory)
+    } else {
+        opencode_core::session::project_id(directory)
+    }
+}
+
+/// `AutomationInfo`: what an automation looks like after `create`.
+async fn automation_create(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(name) = input.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name is required" }))).into_response();
+    };
+    let directory = input.get("directory").and_then(Value::as_str).unwrap_or(&app.directory).to_string();
+    let trigger = match input.get("trigger") {
+        Some(trigger) => trigger.clone(),
+        None => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "trigger is required" }))).into_response(),
+    };
+    let every = match trigger["type"].as_str() {
+        Some("every") => match trigger["every"].as_str().and_then(parse_duration) {
+            Some(every) => Some(every),
+            None => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "every must be a duration" }))).into_response()
+            }
+        },
+        Some("at") => match trigger["at"].as_str().and_then(parse_delay) {
+            Some(delay) => Some(delay),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "at must be a delay such as \"in 30 seconds\"" })),
+                )
+                    .into_response()
+            }
+        },
+        Some(kind) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("{kind} triggers are not supported") })),
+            )
+                .into_response()
+        }
+        None => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "trigger.type is required" }))).into_response(),
+    };
+
+    // A prompt action needs a session; one is created when the caller names none.
+    let session = match input.get("sessionID").and_then(Value::as_str) {
+        Some(session) => Some(session.to_string()),
+        None => {
+            let mut session = Session::new(directory.clone());
+            session.title = Some(format!("{name} (automation)"));
+            let id = session.id.clone();
+            let _ = app.store.create(session).await;
+            Some(id)
+        }
+    };
+
+    let action = match input.get("action") {
+        Some(action) => match action["type"].as_str() {
+            Some("shell") if action["command"].as_str().is_some_and(|command| !command.trim().is_empty()) => {
+                json!({ "type": "shell", "command": action["command"] })
+            }
+            Some("prompt") if action["prompt"].as_str().is_some_and(|prompt| !prompt.trim().is_empty()) => {
+                let to = action.get("to").cloned().unwrap_or_else(|| json!({ "session": session }));
+                json!({ "type": "prompt", "prompt": action["prompt"], "to": to })
+            }
+            Some("code") => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "code actions are not supported" }))).into_response()
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "action must be a shell command or a prompt" })),
+                )
+                    .into_response()
+            }
+        },
+        None => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "action is required" }))).into_response(),
+    };
+
+    let id = opencode_core::session::id("aut");
+    let now = now();
+    let due = now + every.unwrap_or(0.0);
+    let info = json!({
+        "id": id,
+        "name": name,
+        "projectID": automation_project(&app, &directory),
+        "sessionID": session,
+        "directory": directory,
+        "trigger": trigger,
+        "tz": "UTC",
+        "action": action,
+        "expires": Value::Null,
+        "status": "active",
+        "nextDueAt": due,
+        "runCount": 0,
+        "lastRunAt": Value::Null,
+        "lastOutcome": Value::Null,
+        "lastOutput": Value::Null,
+        "time": { "created": now, "updated": now },
+    });
+    app.automations
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(id.clone(), info.clone());
+    let app2 = app.clone();
+    tokio::spawn(async move {
+        run_automation(app2, id).await;
+    });
+    Json(json!({ "data": info })).into_response()
+}
+
+/// `GET /api/experimental/automation`: the automations, filtered by session or directory.
+async fn automation_list(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let session = query.get("sessionID");
+    let directory = query.get("directory");
+    let data: Vec<Value> = app
+        .automations
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .filter(|info| session.is_none_or(|session| info["sessionID"] == json!(session)))
+        .filter(|info| directory.is_none_or(|directory| info["directory"] == json!(directory)))
+        .cloned()
+        .collect();
+    Json(json!({ "data": data }))
+}
+
+/// `GET /api/experimental/automation/{id}`.
+async fn automation_get(State(app): State<Shared>, Path(automation): Path<String>) -> Response {
+    let info = app
+        .automations
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&automation)
+        .cloned();
+    match info {
+        Some(info) => Json(json!({ "data": info })).into_response(),
+        None => not_found("automation"),
+    }
+}
+
+/// `POST /api/experimental/automation/{id}/pause`.
+async fn automation_pause(State(app): State<Shared>, Path(automation): Path<String>) -> Response {
+    match edit_automation(&app, &automation, |info| {
+        info["status"] = json!("paused");
+        info["nextDueAt"] = Value::Null;
+    }) {
+        Some(info) => Json(json!({ "data": info })).into_response(),
+        None => not_found("automation"),
+    }
+}
+
+/// `POST /api/experimental/automation/{id}/resume`.
+async fn automation_resume(State(app): State<Shared>, Path(automation): Path<String>) -> Response {
+    match edit_automation(&app, &automation, |info| {
+        info["status"] = json!("active");
+        let due = info["trigger"]["every"].as_str().and_then(parse_duration).map(|every| now() + every);
+        info["nextDueAt"] = due.map_or_else(|| json!(now()), |due| json!(due));
+    }) {
+        Some(info) => Json(json!({ "data": info })).into_response(),
+        None => not_found("automation"),
+    }
+}
+
+/// `DELETE /api/experimental/automation/{id}`.
+async fn automation_delete(State(app): State<Shared>, Path(automation): Path<String>) -> StatusCode {
+    let removed = app.automations.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&automation);
+    if removed.is_some() { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+/// Edits one automation's document, bumping `time.updated`.
+fn edit_automation(app: &App, id: &str, edit: impl FnOnce(&mut Value)) -> Option<Value> {
+    let mut automations = app.automations.lock().unwrap_or_else(|poison| poison.into_inner());
+    let info = automations.get_mut(id)?;
+    edit(info);
+    info["time"]["updated"] = json!(now());
+    Some(info.clone())
+}
+
+/// Runs an automation's action once and records the outcome.
+async fn fire_automation(app: &Shared, info: &Value) -> (String, Option<String>) {
+    match info["action"]["type"].as_str() {
+        Some("shell") => {
+            let command = info["action"]["command"].as_str().unwrap_or_default();
+            match tokio::process::Command::new("sh").arg("-c").arg(command).output().await {
+                Ok(output) => {
+                    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                    text.push_str(&String::from_utf8_lossy(&output.stderr));
+                    let outcome = if output.status.success() { "fired" } else { "failed" };
+                    (outcome.to_string(), Some(text))
+                }
+                Err(error) => ("failed".to_string(), Some(error.to_string())),
+            }
+        }
+        Some("prompt") => {
+            let Some(session) = info["sessionID"].as_str() else {
+                return ("failed".to_string(), Some("the automation has no session".to_string()));
+            };
+            let Some((provider, model)) = pick_model(app, &Value::Null) else {
+                return ("failed".to_string(), Some("no model configured".to_string()));
+            };
+            let prompt = info["action"]["prompt"].as_str().unwrap_or_default().to_string();
+            let user = opencode_core::message::Message::user(prompt);
+            let _ = app.store.append(session, user).await;
+            let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
+            let assistant_id = assistant.id().to_string();
+            let _ = app.store.append(session, assistant).await;
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(session.to_string(), cancel);
+            crate::turn::run(
+                app.clone(),
+                session.to_string(),
+                provider,
+                model,
+                receiver,
+                assistant_id,
+            )
+            .await;
+            let conversation = app.store.conversation(session).await;
+            let text = conversation.last().map(|(_, text)| text.clone()).unwrap_or_default();
+            if text.contains("[provider error]") {
+                ("failed".to_string(), Some(text))
+            } else {
+                ("fired".to_string(), Some(text))
+            }
+        }
+        _ => ("skipped".to_string(), None),
+    }
+}
+
+/// The scheduler of one automation: checks its due time every quarter second.
+async fn run_automation(app: Shared, id: String) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let info = {
+            let automations = app.automations.lock().unwrap_or_else(|poison| poison.into_inner());
+            match automations.get(&id) {
+                Some(info) => info.clone(),
+                None => return,
+            }
+        };
+        if info["status"] != json!("active") {
+            continue;
+        }
+        let Some(due) = info["nextDueAt"].as_f64() else { continue };
+        if now() < due {
+            continue;
+        }
+        let (outcome, output) = fire_automation(&app, &info).await;
+        let every = info["trigger"]["every"].as_str().and_then(parse_duration);
+        let output = output.map(|output| output.chars().take(2_000).collect::<String>());
+        edit_automation(&app, &id, |info| {
+            info["runCount"] = json!(info["runCount"].as_i64().unwrap_or(0) + 1);
+            info["lastRunAt"] = json!(now());
+            info["lastOutcome"] = json!(outcome);
+            if let Some(output) = &output {
+                info["lastOutput"] = json!(output);
+            }
+            if let Some(every) = every {
+                info["nextDueAt"] = json!(now() + every);
+            } else {
+                info["status"] = json!("done");
+                info["nextDueAt"] = Value::Null;
+            }
+        });
+    }
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -3289,6 +3722,49 @@ mod wire {
         assert_eq!(crate::mime_of(Some("a.bin"), b"plain"), "application/octet-stream");
         assert!(crate::is_blob_id(&crate::blob_id(b"x")));
         assert!(!crate::is_blob_id("../../etc/passwd"));
+    }
+
+    /// Compaction events, the inbox row, automations and jobs decode as the client's generated types.
+    #[test]
+    fn compaction_automation_and_job_shapes_match_the_generated_types() {
+        use opencode_core::event::*;
+
+        let sequencer = Sequencer::default();
+        for (value, kind) in [
+            (compaction_started(&sequencer, "ses_1", "manual"), "session.compaction.started"),
+            (compaction_delta(&sequencer, "ses_1", "hi"), "session.compaction.delta"),
+            (compaction_ended(&sequencer, "ses_1", "manual", "flama", "m", "hi"), "session.compaction.ended"),
+            (compaction_failed(&sequencer, "ses_1", "manual", "boom"), "session.compaction.failed"),
+        ] {
+            let decoded: opencode_api_types::V2Event = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
+            assert_eq!(decoded.tag(), kind);
+        }
+
+        let inbox: opencode_api_types::SessionCompactOutput = serde_json::from_value(json!({
+            "id": "msg_1", "sessionID": "ses_1", "time": { "created": 1.0 },
+            "type": "compaction", "payload": {}, "delivery": "queue",
+        }))
+        .expect("the inbox row decodes");
+        assert_eq!(inbox.session_id.as_str(), "ses_1");
+
+        let automation: opencode_api_types::AutomationInfo = serde_json::from_value(json!({
+            "id": "aut_1", "name": "tick", "projectID": "prj_1", "sessionID": "ses_1",
+            "directory": "/tmp", "trigger": { "type": "every", "every": "2 seconds" }, "tz": "UTC",
+            "action": { "type": "shell", "command": "echo tick" }, "status": "active",
+            "runCount": 2, "lastOutcome": "fired", "lastOutput": "tick\n",
+            "nextDueAt": 123.0, "time": { "created": 1.0, "updated": 2.0 },
+        }))
+        .expect("the automation decodes");
+        assert_eq!(automation.name, "tick");
+        assert_eq!(automation.run_count, 2);
+
+        let job: opencode_api_types::JobInfo = serde_json::from_value(json!({
+            "kind": "shell", "id": "sh_1", "sessionID": "ses_1", "status": "running",
+            "time": { "started": 1.0 }, "shellID": "sh_1", "command": "sleep 1",
+        }))
+        .expect("the job decodes");
+        assert!(matches!(job, opencode_api_types::JobInfo::Shell(_)));
     }
 
     #[test]

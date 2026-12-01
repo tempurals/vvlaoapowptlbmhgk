@@ -60,6 +60,16 @@ impl ToolPart {
 pub enum Message {
     User { id: String, created: f64, text: String },
     Assistant { id: String, created: f64, completed: Option<f64>, agent: String, model: Value, parts: Vec<Part> },
+    /// A compaction (`SessionMessageCompaction`): the summary that replaces the earlier transcript.
+    Compaction {
+        id: String,
+        created: f64,
+        completed: Option<f64>,
+        reason: String,
+        status: String,
+        summary: String,
+        error: Option<String>,
+    },
     /// A shell a turn ran (`SessionMessageShell`): its own transcript row, replayed on reload like a tool part.
     Shell {
         id: String,
@@ -111,16 +121,32 @@ impl Message {
         }
     }
 
+    /// A running compaction row; `finish_compaction` gives it its summary.
+    pub fn compaction(id: String, reason: &str) -> Self {
+        Self::Compaction {
+            id,
+            created: now(),
+            completed: None,
+            reason: reason.to_string(),
+            status: "running".to_string(),
+            summary: String::new(),
+            error: None,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
-            Self::User { id, .. } | Self::Assistant { id, .. } | Self::Shell { id, .. } => id,
+            Self::User { id, .. }
+            | Self::Assistant { id, .. }
+            | Self::Shell { id, .. }
+            | Self::Compaction { id, .. } => id,
         }
     }
 
     pub fn parts_mut(&mut self) -> Option<&mut Vec<Part>> {
         match self {
             Self::Assistant { parts, .. } => Some(parts),
-            Self::User { .. } | Self::Shell { .. } => None,
+            Self::User { .. } | Self::Shell { .. } | Self::Compaction { .. } => None,
         }
     }
 
@@ -139,6 +165,7 @@ impl Message {
             Self::Shell { output, .. } => {
                 output.as_ref().and_then(|output| output["output"].as_str()).unwrap_or_default().to_string()
             }
+            Self::Compaction { summary, .. } => summary.clone(),
         }
     }
 
@@ -147,6 +174,7 @@ impl Message {
             Self::User { .. } => "user",
             Self::Assistant { .. } => "assistant",
             Self::Shell { .. } => "shell",
+            Self::Compaction { .. } => "compaction",
         }
     }
 
@@ -155,6 +183,24 @@ impl Message {
         match self {
             Self::User { id, created, text } => {
                 json!({ "id": id, "time": { "created": created }, "type": "user", "text": text })
+            }
+            Self::Compaction { id, created, completed, reason, status, summary, error } => {
+                let mut time = json!({ "created": created });
+                if let Some(completed) = completed {
+                    time["completed"] = json!(completed);
+                }
+                let mut value = json!({
+                    "id": id,
+                    "time": time,
+                    "type": "compaction",
+                    "status": status,
+                    "reason": reason,
+                    "summary": summary,
+                });
+                if let Some(error) = error {
+                    value["error"] = json!({ "type": "unknown", "message": error });
+                }
+                value
             }
             Self::Shell { id, created, completed, shell, command, status, exit, output } => {
                 let mut time = json!({ "created": created });
@@ -222,6 +268,15 @@ impl Message {
                     parts,
                 })
             }
+            "compaction" => Some(Self::Compaction {
+                id,
+                created,
+                completed: value["time"].get("completed").and_then(Value::as_f64),
+                reason: value.get("reason")?.as_str()?.to_string(),
+                status: value.get("status")?.as_str()?.to_string(),
+                summary: value.get("summary")?.as_str()?.to_string(),
+                error: value["error"]["message"].as_str().map(str::to_string),
+            }),
             "shell" => Some(Self::Shell {
                 id,
                 created,

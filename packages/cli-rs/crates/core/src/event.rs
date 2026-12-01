@@ -368,6 +368,68 @@ pub fn filesystem_changed(sequencer: &Sequencer, location: &str, file: &str, eve
     value
 }
 
+
+/// `session.compaction.started`: a compaction began. The client inserts the running compaction row from this event.
+pub fn compaction_started(sequencer: &Sequencer, session: &str, reason: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.compaction.started",
+        session,
+        json!({ "sessionID": session, "reason": reason }),
+    )
+}
+
+/// `session.compaction.delta`: a chunk of the summary as it streams.
+pub fn compaction_delta(sequencer: &Sequencer, session: &str, text: &str) -> Value {
+    let mut value = envelope(
+        sequencer,
+        "session.compaction.delta",
+        session,
+        json!({ "sessionID": session, "text": text }),
+    );
+    // `SessionCompactionDelta` has no durable field.
+    value.as_object_mut().map(|object| object.remove("durable"));
+    value
+}
+
+/// `session.compaction.ended`: the finished summary.
+pub fn compaction_ended(
+    sequencer: &Sequencer,
+    session: &str,
+    reason: &str,
+    provider: &str,
+    model: &str,
+    text: &str,
+) -> Value {
+    envelope(
+        sequencer,
+        "session.compaction.ended",
+        session,
+        json!({
+            "sessionID": session,
+            "reason": reason,
+            "model": { "id": model, "providerID": provider },
+            "text": text,
+            "cost": 0.0,
+            "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+        }),
+    )
+}
+
+/// `session.compaction.failed`: compaction could not finish.
+pub fn compaction_failed(sequencer: &Sequencer, session: &str, reason: &str, message: &str) -> Value {
+    envelope(
+        sequencer,
+        "session.compaction.failed",
+        session,
+        json!({
+            "sessionID": session,
+            "reason": reason,
+            "error": { "type": "unknown", "message": message },
+        }),
+    )
+}
+
 /// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
 /// prompt submitted before it arrives waits.
 pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {

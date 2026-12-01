@@ -344,6 +344,39 @@ DELETE .../blob/{id}              -> 204; GET -> 404
 MIME comes from the name's extension, else from the first bytes (PNG/JPEG/GIF/PDF signatures). Blob ids are validated
 as 40 hex characters before touching the disk, so an id cannot traverse out of the store.
 
+## Compaction, automations and jobs
+
+`POST /api/session/{id}/compact` answers immediately with the `SessionInboxCompaction` row, then summarises the
+conversation through the default model and publishes the compaction events; the summary is stored as a transcript row:
+
+```
+session.compaction.started x1, session.compaction.delta x1, session.compaction.ended x1
+transcript: compaction completed "## Conversation Summary …"
+```
+
+Automations are scheduled in process. `every` and relative `at` triggers are supported; `cron`/`event` triggers and
+`code` actions answer 400 rather than pretending. `shell` and `prompt` actions run.
+
+```
+POST /api/experimental/automation
+  {"name":"tick","trigger":{"type":"every","every":"2 seconds"},
+   "action":{"type":"shell","command":"echo tick"}}
+after 5 s: status active, runCount 2, lastOutcome fired, lastOutput "tick\n"
+pause:     runCount 2 -> 2 over six seconds
+resume:    runCount 3
+delete:    204, then GET 404
+```
+
+Jobs are the session's shells; cancelling one stops it:
+
+```
+GET  /api/experimental/job?sessionID=…  -> [{"kind":"shell","id":"sh_…","status":"running",…}]
+POST /api/experimental/job/{id}/cancel  -> 204, list is []
+```
+
+Pinned by `wire::compaction_automation_and_job_shapes_match_the_generated_types` (all four compaction events, the
+inbox row, `AutomationInfo` and `JobInfo`).
+
 ## Test rig
 
 ```sh
