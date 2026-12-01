@@ -218,6 +218,7 @@ fn router(app: Shared) -> Router {
         .route("/api/fs/find", get(fs_find))
         .route("/api/fs/read/{*path}", get(fs_read))
         .route("/api/session", get(session_list).post(session_create))
+        .route("/api/session/active", get(active_sessions))
         .route("/api/session/{id}", get(session_get).patch(session_update).delete(session_delete))
         .route("/api/session/{id}/message", get(message_list))
         .route("/api/session/{id}/prompt", axum::routing::post(prompt))
@@ -229,6 +230,10 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/permission", get(permission_list))
         .route("/api/session/{id}/permission/{request}/reply", axum::routing::post(permission_reply))
         .route("/api/experimental/migration/v1", get(migration_status))
+        .route("/api/session/{id}/form", get(located_list))
+        .route("/api/experimental/job", get(located_list))
+        .route("/api/experimental/session/{id}/terminal", get(located_list))
+        .route("/api/rpc/{rpc}/{method}", axum::routing::post(rpc_call))
         .route("/api/event", get(event_stream))
         .layer(axum::middleware::from_fn(log_requests))
         .fallback(unimplemented)
@@ -262,6 +267,12 @@ async fn located_list(State(app): State<Shared>) -> Json<Value> {
 /// schema, so a v1 migration is always already done.
 async fn migration_status() -> Json<Value> {
     Json(json!({ "status": "completed" }))
+}
+
+/// `POST /api/rpc/{rpc}/{method}`: a plugin RPC. No RPC provider is registered in this port yet, so every call
+/// answers with no output rather than failing the caller.
+async fn rpc_call() -> Json<Value> {
+    Json(json!({ "output": Value::Null }))
 }
 
 /// `McpResourceCatalogOutput`: the resources MCP servers advertise. None of the ported servers expose resources yet,
@@ -316,7 +327,14 @@ async fn agent_list(State(app): State<Shared>) -> Json<Value> {
 }
 
 async fn projects(State(app): State<Shared>) -> Json<Value> {
-    Json(json!([{ "id": opencode_core::session::project_id(&app.directory), "worktree": app.directory }]))
+    let now = now();
+    Json(json!([{
+        "id": opencode_core::session::project_id(&app.directory),
+        "worktree": app.directory,
+        "canonical": app.directory,
+        "time": { "created": now as i64, "updated": now as i64, "active": now as i64 },
+        "sandboxes": [],
+    }]))
 }
 
 async fn location(State(app): State<Shared>) -> Json<Value> {
@@ -421,6 +439,12 @@ async fn model_default(State(app): State<Shared>) -> Json<Value> {
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
 
+/// `SessionActiveOutput`: which sessions are running, keyed by session id. A turn runs in a task, so nothing is
+/// reported here yet; the map is empty rather than missing.
+async fn active_sessions() -> Json<Value> {
+    Json(json!({ "data": {} }))
+}
+
 async fn session_list(State(app): State<Shared>) -> Json<Value> {
     Json(json!({ "data": app.store.list().await, "cursor": {} }))
 }
@@ -442,9 +466,22 @@ async fn session_create(State(app): State<Shared>, body: Option<Json<Value>>) ->
     session.title = input.get("title").and_then(Value::as_str).map(str::to_string);
     session.agent = input.get("agent").and_then(Value::as_str).map(str::to_string);
     session.model = input.get("model").filter(|model| !model.is_null()).cloned();
+    // The TypeScript server hands back a session that already names an agent and a model; a client that reads them
+    // (the composer does, to decide what a prompt means) refuses to send without them.
+    if session.agent.is_none() {
+        session.agent = Some("build".to_string());
+    }
+    if session.model.is_none() {
+        session.model = app.config.default_model().map(|(provider, model)| {
+            json!({ "id": model.id, "providerID": provider.id })
+        });
+    }
 
     match app.store.create(session).await {
-        Ok(value) => Json(value).into_response(),
+        Ok(value) => {
+            let _ = app.bus.send(opencode_core::event::session_created(&app.sequencer, &value));
+            Json(value).into_response()
+        }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
 }
@@ -481,7 +518,10 @@ async fn session_update(State(app): State<Shared>, Path(id): Path<String>, body:
 
 async fn session_delete(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     match app.store.delete(&id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            let _ = app.bus.send(opencode_core::event::session_deleted(&app.sequencer, &id));
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => not_found("session"),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
@@ -568,7 +608,10 @@ async fn session_fork(State(app): State<Shared>, Path(id): Path<String>, body: O
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let before = input.get("before").and_then(Value::as_str);
     match app.store.fork(&id, before).await {
-        Ok(Some(value)) => Json(value).into_response(),
+        Ok(Some(value)) => {
+            let _ = app.bus.send(opencode_core::event::session_created(&app.sequencer, &value));
+            Json(value).into_response()
+        }
         Ok(None) => not_found("session"),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
@@ -754,6 +797,8 @@ async fn event_stream(State(app): State<Shared>) -> impl IntoResponse {
     let connected = json!({
         "id": opencode_core::session::id("evt"),
         "created": opencode_core::session::now(),
+        "version": 1,
+        "durable": { "aggregateID": "server", "seq": 0, "version": 1 },
         "type": "server.connected",
         "data": { "stream": "main" },
     });

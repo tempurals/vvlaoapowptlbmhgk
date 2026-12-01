@@ -37,6 +37,7 @@ fn envelope(sequencer: &Sequencer, kind: &str, session: &str, data: Value) -> Va
     json!({
         "id": id("evt"),
         "created": sequencer.tick(),
+        "version": 1,
         "type": kind,
         "durable": { "aggregateID": session, "seq": sequencer.next(session), "version": 1 },
         "data": data,
@@ -112,4 +113,41 @@ pub fn permission_replied(sequencer: &Sequencer, session: &str, request: &str, r
     );
     event.as_object_mut().map(|object| object.remove("durable"));
     event
+}
+
+/// `session.created`: the client's store learns a session exists from this event, not from the POST's reply, so a
+/// prompt submitted before it arrives waits.
+pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {
+    let mut data = json!({
+        "sessionID": session["id"],
+        "projectID": session["projectID"],
+        "location": session["location"],
+        "slug": session["id"],
+    });
+    if let Some(parent) = session.get("parentID") {
+        data["parentID"] = parent.clone();
+    }
+    if let Some(title) = session.get("title") {
+        data["title"] = title.clone();
+    }
+    json!({
+        "id": id("evt"),
+        "created": sequencer.tick(),
+        "version": 1,
+        "type": "session.created",
+        "durable": { "aggregateID": session["id"], "seq": sequencer.next(session["id"].as_str().unwrap_or_default()), "version": 1 },
+        "data": data,
+    })
+}
+
+/// `session.deleted`.
+pub fn session_deleted(sequencer: &Sequencer, session: &str) -> Value {
+    json!({
+        "id": id("evt"),
+        "created": sequencer.tick(),
+        "version": 1,
+        "type": "session.deleted",
+        "durable": { "aggregateID": session, "seq": sequencer.next(session), "version": 1 },
+        "data": { "sessionID": session },
+    })
 }

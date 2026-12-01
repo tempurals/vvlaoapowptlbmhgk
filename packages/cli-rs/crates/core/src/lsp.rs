@@ -224,7 +224,7 @@ impl Drop for Client {
 
 /// A path for a temporary project, used by the tests.
 #[cfg(test)]
-fn tempdir() -> PathBuf {
+fn tempdir() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir()
@@ -236,7 +236,6 @@ fn tempdir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// A fake server: answers `initialize`, then publishes one diagnostic when a document opens.
     const FAKE: &str = r#"
