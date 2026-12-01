@@ -391,7 +391,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{Message, Part};
+    use crate::message::Message;
 
     fn store() -> (Store, PathBuf) {
         let path = std::env::temp_dir().join(format!(
