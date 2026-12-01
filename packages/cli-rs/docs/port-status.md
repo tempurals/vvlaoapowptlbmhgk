@@ -2,14 +2,14 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**158 / 195 endpoints implemented.**
+**168 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
 `session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
 appended to an edit.
 
-## experimental (43/80)
+## experimental (53/80)
 
 - [x] `GET /api/experimental/session/stats`
 - [x] `POST /api/experimental/session/import`
@@ -61,13 +61,13 @@ appended to an edit.
 - [x] `POST /api/experimental/automation/:automationID/pause`
 - [x] `POST /api/experimental/automation/:automationID/resume`
 - [x] `DELETE /api/experimental/automation/:automationID`
-- [ ] `GET /api/experimental/artifacts/providers`
-- [ ] `GET /api/experimental/artifacts`
-- [ ] `POST /api/experimental/artifacts`
-- [ ] `GET /api/experimental/artifacts/:artifactID`
-- [ ] `PATCH /api/experimental/artifacts/:artifactID`
-- [ ] `DELETE /api/experimental/artifacts/:artifactID`
-- [ ] `GET /api/experimental/artifacts/:artifactID/view/*`
+- [x] `GET /api/experimental/artifacts/providers`
+- [x] `GET /api/experimental/artifacts`
+- [x] `POST /api/experimental/artifacts`
+- [x] `GET /api/experimental/artifacts/:artifactID`
+- [x] `PATCH /api/experimental/artifacts/:artifactID`
+- [x] `DELETE /api/experimental/artifacts/:artifactID`
+- [x] `GET /api/experimental/artifacts/:artifactID/view/*`
 - [x] `GET /api/experimental/job`
 - [x] `POST /api/experimental/job/:id/cancel`
 - [ ] `GET /api/experimental/machine`
@@ -88,9 +88,9 @@ appended to an edit.
 - [ ] `POST /api/experimental/space/unsubscribe`
 - [ ] `POST /api/experimental/space/reset`
 - [x] `GET /api/experimental/migration/v1`
-- [ ] `GET /api/experimental/usage/limits`
-- [ ] `GET /api/experimental/flag`
-- [ ] `PATCH /api/experimental/config`
+- [x] `GET /api/experimental/usage/limits`
+- [x] `GET /api/experimental/flag`
+- [x] `PATCH /api/experimental/config`
 
 ## session (39/39)
 

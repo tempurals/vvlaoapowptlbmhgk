@@ -608,6 +608,28 @@ POST .../background               -> 204 (drains when no turn is running)
 Events: `session.inbox.enqueued`, `.delivered`, `.cancelled`, `.delivery.changed`, all pinned by
 `wire::inbox_shapes_match_the_generated_types`.
 
+## Usage, flags, config shell, artifacts
+
+`GET /api/experimental/usage/limits` answers `data: null` (no usage service is configured), `GET /api/experimental/flag`
+answers an empty flag map, and `PATCH /api/experimental/config {"shell": "…"}` makes new shell commands and terminals
+default to that shell — verified by running `echo shell-is:$0` and seeing `/bin/dash`.
+
+Artifacts use a static local provider (`{"id":"local","capabilities":["static"],"default":true}`). Create stores the
+file map and answers with the `ArtifactInfo`; list filters by session/provider; get returns `{info, files}`; update
+replaces title/files/entry/session; delete removes it; view serves one file raw with a MIME type.
+
+```
+POST /api/experimental/artifacts {"title":"Demo","files":{"index.html":"<h1>hi</h1>","app.js":"…"}}
+  -> {"data":{"id":"art_9645…","provider":"local","entry":"index.html",
+              "url":"/api/experimental/artifacts/art_9645…/view/index.html",…}}
+GET  …/artifacts/{id}/view/index.html -> <h1>hi</h1>  (text/html; charset=utf-8)
+GET  …/artifacts/{id}/view/nope.html  -> 404
+PATCH …/artifacts/{id} {"title":"Renamed","files":{…}} -> updated info
+DELETE …/artifacts/{id} -> 204; GET -> 404
+```
+
+Pinned by `wire::usage_flag_and_artifact_shapes_match_the_generated_types`.
+
 ## Test rig
 
 ```sh

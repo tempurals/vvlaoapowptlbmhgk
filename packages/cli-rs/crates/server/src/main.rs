@@ -92,6 +92,10 @@ pub(crate) struct App {
     pub(crate) instructions: std::sync::Mutex<HashMap<String, HashMap<String, Value>>>,
     /// Prompts queued behind a running turn, by session, oldest first.
     pub(crate) inbox: std::sync::Mutex<HashMap<String, Vec<Value>>>,
+    /// The shell a client chose through `PATCH /api/experimental/config`.
+    pub(crate) shell_override: std::sync::Mutex<Option<String>>,
+    /// Artifacts, by id, as `{info, files}` documents.
+    pub(crate) artifacts: std::sync::Mutex<HashMap<String, Value>>,
 }
 
 /// One persistent terminal: its `PersistentPtyInfo` document, the text screen its output is mirrored into, and the
@@ -174,6 +178,8 @@ async fn main() -> std::io::Result<()> {
         permission_requests: std::sync::Mutex::new(HashMap::new()),
         instructions: std::sync::Mutex::new(HashMap::new()),
         inbox: std::sync::Mutex::new(HashMap::new()),
+        shell_override: std::sync::Mutex::new(None),
+        artifacts: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -355,6 +361,16 @@ fn router(app: Shared) -> Router {
         )
         .route("/api/pair", axum::routing::post(server_pair))
         .route("/auth/connect/{code}", get(server_connect))
+        .route("/api/experimental/usage/limits", get(usage_limits))
+        .route("/api/experimental/flag", get(flag_get))
+        .route("/api/experimental/config", axum::routing::patch(config_update))
+        .route("/api/experimental/artifacts/providers", get(artifacts_providers))
+        .route("/api/experimental/artifacts", get(artifacts_list).post(artifacts_create))
+        .route(
+            "/api/experimental/artifacts/{artifact}",
+            get(artifacts_get).patch(artifacts_update).delete(artifacts_delete),
+        )
+        .route("/api/experimental/artifacts/{artifact}/view/{*path}", get(artifacts_view))
         .route("/api/experimental/session/stats", get(session_stats))
         .route("/api/experimental/session/import", axum::routing::post(session_import))
         .route("/api/experimental/session/{id}/export", get(session_export))
@@ -1806,7 +1822,7 @@ pub(crate) async fn start_shell(
     let file = directory.join(format!("{id}.log"));
     let log = std::fs::File::create(&file).map_err(|error| error.to_string())?;
     let errors = log.try_clone().map_err(|error| error.to_string())?;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let shell = default_shell(app);
     let child = tokio::process::Command::new(&shell)
         .arg("-c")
         .arg(command)
@@ -2675,7 +2691,7 @@ async fn pty_create(State(app): State<Shared>, Path(session): Path<String>, body
         .get("command")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()));
+        .unwrap_or_else(|| default_shell(&app));
     let args: Vec<String> = input
         .get("args")
         .and_then(Value::as_array)
@@ -4018,7 +4034,7 @@ async fn api_pty_create(State(app): State<Shared>, body: Option<Json<Value>>) ->
         .get("command")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()));
+        .unwrap_or_else(|| default_shell(&app));
     let args: Vec<String> = input
         .get("args")
         .and_then(Value::as_array)
@@ -4807,6 +4823,161 @@ pub(crate) fn start_turn(
     Box::pin(crate::turn::run(app, session, provider, model, receiver, assistant))
 }
 
+/// `ExperimentalUsageLimitsOutput`: no usage service is configured, so the limits are unknown.
+async fn usage_limits(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({ "location": { "directory": app.directory }, "data": Value::Null }))
+}
+
+/// `ExperimentalFlagGetOutput`: this server has no feature flags; the map is empty.
+async fn flag_get(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({ "location": { "directory": app.directory }, "data": {} }))
+}
+
+/// `PATCH /api/experimental/config`: stores the shell new terminals and shell commands default to.
+async fn config_update(State(app): State<Shared>, body: Option<Json<Value>>) -> StatusCode {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    if let Some(shell) = input.get("shell").and_then(Value::as_str) {
+        *app.shell_override.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(shell.to_string());
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// The shell a terminal or shell command starts with: the client's choice, else `$SHELL`.
+fn default_shell(app: &App) -> String {
+    app.shell_override
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+        .or_else(|| std::env::var("SHELL").ok())
+        .unwrap_or_else(|| "/bin/sh".to_string())
+}
+
+/// `ExperimentalArtifactsProvidersOutput`: this server's static local artifact provider.
+async fn artifacts_providers(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({
+        "location": { "directory": app.directory },
+        "data": [{
+            "id": "local",
+            "name": "Local",
+            "capabilities": ["static"],
+            "default": true,
+        }],
+    }))
+}
+
+/// The `ArtifactInfo` of a stored artifact document.
+fn artifact_info(doc: &Value) -> Value {
+    doc["info"].clone()
+}
+
+/// `ExperimentalArtifactsListOutput`: stored artifacts, filtered by session or provider.
+async fn artifacts_list(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let session = query.get("sessionID");
+    let provider = query.get("provider");
+    let data: Vec<Value> = app
+        .artifacts
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .filter(|doc| session.is_none_or(|session| doc["info"]["sessionID"] == json!(session)))
+        .filter(|doc| provider.is_none_or(|provider| doc["info"]["provider"] == json!(provider)))
+        .map(artifact_info)
+        .collect();
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+/// `POST /api/experimental/artifacts`: stores the files and answers with the `ArtifactInfo`.
+async fn artifacts_create(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(title) = input.get("title").and_then(Value::as_str).filter(|title| !title.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "title is required" }))).into_response();
+    };
+    let Some(files) = input.get("files").filter(|files| files.is_object()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "files are required" }))).into_response();
+    };
+    let id = opencode_core::session::id("art");
+    let entry = input.get("entry").and_then(Value::as_str).unwrap_or("index.html").to_string();
+    let provider = input.get("provider").and_then(Value::as_str).unwrap_or("local").to_string();
+    let created = now();
+    let mut info = json!({
+        "id": id,
+        "provider": provider,
+        "title": title,
+        "entry": entry,
+        "url": format!("/api/experimental/artifacts/{id}/view/{entry}"),
+        "time": { "created": created, "updated": created },
+    });
+    if let Some(session) = input.get("sessionID").and_then(Value::as_str) {
+        info["sessionID"] = json!(session);
+    }
+    app.artifacts
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(id, json!({ "info": info, "files": files }));
+    Json(json!({ "location": { "directory": app.directory }, "data": info })).into_response()
+}
+
+/// `ExperimentalArtifactsGetOutput`: the info and all files.
+async fn artifacts_get(State(app): State<Shared>, Path(artifact): Path<String>) -> Response {
+    let doc = app.artifacts.lock().unwrap_or_else(|poison| poison.into_inner()).get(&artifact).cloned();
+    match doc {
+        Some(doc) => Json(json!({ "location": { "directory": app.directory }, "data": doc })).into_response(),
+        None => not_found("artifact"),
+    }
+}
+
+/// `PATCH /api/experimental/artifacts/{id}`: replaces the title, files, entry or session.
+async fn artifacts_update(
+    State(app): State<Shared>,
+    Path(artifact): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let mut artifacts = app.artifacts.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(doc) = artifacts.get_mut(&artifact) else { return not_found("artifact") };
+    for key in ["title", "entry"] {
+        if let Some(value) = input.get(key).and_then(Value::as_str) {
+            doc["info"][key] = json!(value);
+        }
+    }
+    if let Some(session) = input.get("sessionID") {
+        doc["info"]["sessionID"] = session.clone();
+    }
+    if let Some(files) = input.get("files").filter(|files| files.is_object()) {
+        doc["files"] = files.clone();
+    }
+    doc["info"]["time"]["updated"] = json!(now());
+    Json(json!({ "location": { "directory": app.directory }, "data": artifact_info(doc) })).into_response()
+}
+
+/// `DELETE /api/experimental/artifacts/{id}`.
+async fn artifacts_delete(State(app): State<Shared>, Path(artifact): Path<String>) -> StatusCode {
+    let removed = app.artifacts.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&artifact);
+    if removed.is_some() { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+/// `GET /api/experimental/artifacts/{id}/view/{path}`: one file of the artifact, raw.
+async fn artifacts_view(
+    State(app): State<Shared>,
+    Path((artifact, path)): Path<(String, String)>,
+) -> Response {
+    let doc = app.artifacts.lock().unwrap_or_else(|poison| poison.into_inner()).get(&artifact).cloned();
+    let Some(doc) = doc else { return not_found("artifact") };
+    let key = path.trim_start_matches('/');
+    let Some(content) = doc["files"].get(key).and_then(Value::as_str) else {
+        return not_found("artifact file");
+    };
+    let mime = match key.rsplit('.').next() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        _ => "text/plain; charset=utf-8",
+    };
+    ([(axum::http::header::CONTENT_TYPE, mime)], content.as_bytes().to_vec()).into_response()
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -5492,6 +5663,40 @@ mod wire {
                 .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
             assert_eq!(decoded.tag(), kind);
         }
+    }
+
+    /// Usage limits, flags and artifact documents decode as the client's generated types.
+    #[test]
+    fn usage_flag_and_artifact_shapes_match_the_generated_types() {
+        let usage: opencode_api_types::ExperimentalUsageLimitsOutput =
+            serde_json::from_value(json!({ "location": { "directory": "/tmp" }, "data": null }))
+                .expect("the limits decode");
+        assert!(usage.data.is_none());
+
+        let flags: opencode_api_types::ExperimentalFlagGetOutput =
+            serde_json::from_value(json!({ "location": { "directory": "/tmp" }, "data": {} }))
+                .expect("the flags decode");
+        assert!(flags.data.is_empty());
+
+        let provider: opencode_api_types::ArtifactProvider = serde_json::from_value(json!({
+            "id": "local", "name": "Local", "capabilities": ["static"], "default": true,
+        }))
+        .expect("the provider decodes");
+        assert!(provider.default);
+
+        let info = json!({
+            "id": "art_1", "provider": "local", "title": "Demo", "entry": "index.html",
+            "url": "/api/experimental/artifacts/art_1/view/index.html",
+            "time": { "created": 1.0, "updated": 2.0 },
+        });
+        let decoded: opencode_api_types::ArtifactInfo = serde_json::from_value(info.clone())
+            .expect("the artifact decodes");
+        assert_eq!(decoded.title, "Demo");
+
+        let content: opencode_api_types::ArtifactContent =
+            serde_json::from_value(json!({ "info": info, "files": { "index.html": "<h1>hi</h1>" } }))
+                .expect("the artifact content decodes");
+        assert_eq!(content.files.get("index.html").map(String::as_str), Some("<h1>hi</h1>"));
     }
 
     #[test]
