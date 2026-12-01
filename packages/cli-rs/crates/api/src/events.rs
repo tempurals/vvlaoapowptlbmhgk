@@ -362,7 +362,9 @@ impl<E: Event, S: Source<E>> Runner<E, S> {
             batch.push(event);
         }
         match self.batches.try_send(batch) {
-            Ok(()) => None,
+            Ok(()) => {
+                None
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => Some(End::Stopped),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 Some(End::Failed { error: "Event queue full".to_owned(), connected_at, forced: false })
@@ -580,6 +582,29 @@ mod tests {
         ] {
             assert!(records.contains(&disconnected(attempt, error)), "{error}: {records:?}");
         }
+    }
+
+    /// A delta that arrives after the stream has been quiet must reach the batches: this is the shape of a turn
+    /// (connected, then a pause, then `session.text.delta`), and the store applies the reply only if it does.
+    #[tokio::test(start_paused = true)]
+    async fn a_delta_after_a_quiet_gap_reaches_the_batches() {
+        let fake = Fake::default();
+        let (connection, mut batches) = connect(fake.clone(), options(60_000));
+        until(|| fake.count() == 1).await;
+        fake.at(0).push(ev(CONNECTED, 1));
+        until(|| connection.state().status == Status::Connected).await;
+
+        // quiet longer than the flush interval, shorter than the idle timeout
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        fake.at(0).push(ev("session.text.delta", 2));
+        fake.at(0).push(ev("session.text.delta", 3));
+
+        let mut events = Vec::new();
+        drain(&mut batches, &mut events).await;
+        assert!(
+            events.iter().any(|event| event.kind == "session.text.delta"),
+            "the delta never reached the batches: {events:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -28,6 +28,31 @@ render is not reliable yet (see below).
 (`server.connected`, `session.created`, `session.text.delta`, `session.idle`, `session.status`) and pins the
 `session.created` schema-version failure.
 
+## The stream does not stall in the API loop
+
+`crates/api/src/events.rs` now has a test that mirrors a turn: `server.connected`, a quiet gap longer than the flush
+interval, then two `session.text.delta` frames.
+
+```
+cargo test -p opencode-api a_delta_after_a_quiet_gap  →  ok
+```
+
+With a 60 s idle timeout the deltas reach the batches, so the runner's flush scheduling is correct. With a 60 ms idle
+timeout the same test fails — a quiet stream is reconnected and the deltas are dropped — which is the mechanism to
+watch in production.
+
+The client log meanwhile shows the real disconnect reason:
+
+```
+level=INFO message="event stream disconnected: attempt 1: MalformedResponse: missing field `sessionID`"
+```
+
+So a frame the server sends is rejected for lacking `sessionID`, the stream reconnects, and the delta that belonged to
+the old stream is gone. Every event builder in `crates/core/src/event.rs` carries `sessionID` except `server.connected`,
+which does not need one — so the suspect is a frame produced elsewhere (the SSE `id:`-bearing envelope) or a variant
+whose struct nests `sessionID` differently. Next: capture the server's `/api/event` bytes during a run that logs this
+error and match the offending frame by order.
+
 ## Open — the client's event consumer stalls
 
 Instrumented `crates/store/src/connection.rs::run` and `Payload::read` while a real turn ran against the server:
