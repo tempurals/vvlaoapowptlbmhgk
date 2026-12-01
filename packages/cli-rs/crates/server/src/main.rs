@@ -223,6 +223,7 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/message", get(message_list))
         .route("/api/session/{id}/message/{message}", get(message_get))
         .route("/api/session/{id}/prompt", axum::routing::post(prompt))
+        .route("/api/session/{id}/generate", axum::routing::post(session_generate))
         .route("/api/session/{id}/interrupt", axum::routing::post(interrupt))
         .route("/api/session/{id}/environment", axum::routing::put(environment))
         .route("/api/session/{id}/model", axum::routing::post(switch_model))
@@ -604,6 +605,41 @@ async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<
         "delivery": "steer",
     }}))
     .into_response()
+}
+
+/// `POST /api/session/{id}/generate`: one model answer with no tools and no transcript write, for the callers that
+/// want a completion rather than a turn (titles, summaries, plugin prompts).
+async fn session_generate(State(app): State<Shared>, Path(_id): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(prompt) = input.get("prompt").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "prompt is required" }))).into_response();
+    };
+    let Some((provider, model)) = pick_model(&app, &input) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
+    };
+
+    let messages = vec![
+        json!({ "role": "system", "content": opencode_core::provider::SYSTEM }),
+        json!({ "role": "user", "content": prompt }),
+    ];
+    let (_cancel, mut receiver) = tokio::sync::watch::channel(false);
+    match opencode_core::provider::stream(&app.http, &provider, &model, &messages, None, &mut receiver, |_| {}).await
+    {
+        Ok(streamed) => Json(json!({
+            "data": {
+                "text": streamed.text,
+                "tokens": {
+                    "input": streamed.input,
+                    "output": streamed.output,
+                    "reasoning": 0,
+                    "cache": { "read": 0, "write": 0 },
+                },
+                "cost": 0.0,
+            }
+        }))
+        .into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
 }
 
 /// The provider and model a turn uses: the request's `model`, else the configured default.

@@ -2,7 +2,7 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**50 / 195 endpoints implemented.**
+**51 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
@@ -92,7 +92,7 @@ appended to an edit.
 - [ ] `GET /api/experimental/flag`
 - [ ] `PATCH /api/experimental/config`
 
-## session (22/39)
+## session (23/39)
 
 - [x] `GET /api/session`
 - [x] `POST /api/session`
@@ -117,7 +117,7 @@ appended to an edit.
 - [x] `GET /api/session/:sessionID/inbox`
 - [ ] `DELETE /api/session/:sessionID/inbox/:inboxID`
 - [ ] `PATCH /api/session/:sessionID/inbox/:inboxID`
-- [ ] `POST /api/session/:sessionID/generate`
+- [x] `POST /api/session/:sessionID/generate`
 - [x] `POST /api/session/:sessionID/interrupt`
 - [ ] `POST /api/session/:sessionID/background`
 - [x] `GET /api/session/:sessionID/message/:messageID`
