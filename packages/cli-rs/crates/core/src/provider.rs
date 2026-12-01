@@ -191,6 +191,16 @@ pub fn gemini_chunk(line: &str) -> Option<Chunk> {
         .as_array()
         .map(|parts| parts.iter().filter_map(|part| part["text"].as_str()).collect::<String>())
         .unwrap_or_default();
+    for part in candidate["content"]["parts"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        if let Some(call) = part.get("functionCall") {
+            return Some(Chunk::ToolCall {
+                index: 0,
+                id: None,
+                name: call["name"].as_str().map(str::to_string),
+                arguments: call.get("args").map(|args| args.to_string()).unwrap_or_else(|| "{}".to_string()),
+            });
+        }
+    }
     if !text.is_empty() {
         return Some(Chunk::Text(text));
     }
@@ -285,6 +295,172 @@ impl Turn {
     }
 }
 
+/// OpenAI tool definitions → Anthropic `{name, description, input_schema}`.
+fn anthropic_tools(tools: &Value) -> Option<Value> {
+    let list = tools.as_array()?;
+    let mapped: Vec<Value> = list
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function")?;
+            Some(json!({
+                "name": function.get("name")?.as_str()?,
+                "description": function.get("description").and_then(Value::as_str).unwrap_or_default(),
+                "input_schema": function
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            }))
+        })
+        .collect();
+    (!mapped.is_empty()).then_some(Value::Array(mapped))
+}
+
+/// OpenAI tool definitions → Gemini `functionDeclarations`.
+fn gemini_tools(tools: &Value) -> Option<Value> {
+    let list = tools.as_array()?;
+    let declarations: Vec<Value> = list
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function")?;
+            Some(json!({
+                "name": function.get("name")?.as_str()?,
+                "description": function.get("description").and_then(Value::as_str).unwrap_or_default(),
+                "parameters": function
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            }))
+        })
+        .collect();
+    (!declarations.is_empty()).then(|| json!([{ "functionDeclarations": declarations }]))
+}
+
+/// The id → tool name mapping of a transcript, which Gemini needs to name a `functionResponse`.
+fn tool_names(messages: &[Value]) -> std::collections::HashMap<String, String> {
+    let mut names = std::collections::HashMap::new();
+    for message in messages {
+        let calls = message.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+        for call in calls {
+            let id = call["id"].as_str().unwrap_or_default().to_string();
+            let name = call["function"]["name"].as_str().unwrap_or_default().to_string();
+            names.insert(id, name);
+        }
+    }
+    names
+}
+
+/// The transcript in Anthropic's shape: a `system` string, and `messages` whose assistant turns carry `tool_use`
+/// blocks and whose tool results are `tool_result` blocks merged into one user turn.
+fn anthropic_messages(messages: &[Value]) -> (String, Vec<Value>) {
+    let system = messages
+        .iter()
+        .find(|message| message["role"] == "system")
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or(SYSTEM)
+        .to_string();
+
+    let mut out: Vec<Value> = Vec::new();
+    for message in messages {
+        match message["role"].as_str().unwrap_or_default() {
+            "user" => {
+                let text = message["content"].as_str().unwrap_or_default();
+                out.push(json!({ "role": "user", "content": [{ "type": "text", "text": text }] }));
+            }
+            "assistant" => {
+                let mut content: Vec<Value> = Vec::new();
+                if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
+                    content.push(json!({ "type": "text", "text": text }));
+                }
+                let calls = message.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+                for call in calls {
+                    let input = call["function"]["arguments"]
+                        .as_str()
+                        .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+                        .unwrap_or_else(|| json!({}));
+                    content.push(json!({
+                        "type": "tool_use",
+                        "id": call["id"].as_str().unwrap_or_default(),
+                        "name": call["function"]["name"].as_str().unwrap_or_default(),
+                        "input": input,
+                    }));
+                }
+                if !content.is_empty() {
+                    out.push(json!({ "role": "assistant", "content": content }));
+                }
+            }
+            "tool" => {
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": message["tool_call_id"].as_str().unwrap_or_default(),
+                    "content": message["content"].as_str().unwrap_or_default(),
+                });
+                let merge = matches!(out.last(), Some(last)
+                    if last["role"] == "user"
+                        && last["content"].as_array().map(|blocks| blocks.iter().all(|block| block["type"] == "tool_result")).unwrap_or(false));
+                if merge {
+                    if let Some(blocks) = out.last_mut().and_then(|last| last["content"].as_array_mut()) {
+                        blocks.push(block);
+                    }
+                } else {
+                    out.push(json!({ "role": "user", "content": [block] }));
+                }
+            }
+            _ => {}
+        }
+    }
+    (system, out)
+}
+
+/// The transcript in Gemini's shape: `contents` of `parts`, with `functionCall` and `functionResponse` parts.
+fn gemini_contents(messages: &[Value]) -> Vec<Value> {
+    let names = tool_names(messages);
+    let mut out: Vec<Value> = Vec::new();
+    for message in messages {
+        match message["role"].as_str().unwrap_or_default() {
+            "user" => {
+                let text = message["content"].as_str().unwrap_or_default();
+                out.push(json!({ "role": "user", "parts": [{ "text": text }] }));
+            }
+            "assistant" => {
+                let mut parts: Vec<Value> = Vec::new();
+                if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
+                    parts.push(json!({ "text": text }));
+                }
+                let calls = message.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+                for call in calls {
+                    let args = call["function"]["arguments"]
+                        .as_str()
+                        .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+                        .unwrap_or_else(|| json!({}));
+                    parts.push(json!({
+                        "functionCall": { "name": call["function"]["name"].as_str().unwrap_or_default(), "args": args }
+                    }));
+                }
+                if !parts.is_empty() {
+                    out.push(json!({ "role": "model", "parts": parts }));
+                }
+            }
+            "tool" => {
+                let id = message["tool_call_id"].as_str().unwrap_or_default();
+                let name = names.get(id).cloned().unwrap_or_else(|| "tool".to_string());
+                let result = message["content"].as_str().unwrap_or_default();
+                let part = json!({ "functionResponse": { "name": name, "response": { "result": result } } });
+                let merge = matches!(out.last(), Some(last) if last["role"] == "user"
+                    && last["parts"].as_array().map(|parts| parts.iter().all(|part| part.get("functionResponse").is_some())).unwrap_or(false));
+                if merge {
+                    if let Some(parts) = out.last_mut().and_then(|last| last["parts"].as_array_mut()) {
+                        parts.push(part);
+                    }
+                } else {
+                    out.push(json!({ "role": "user", "parts": [part] }));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 async fn send(request: reqwest::RequestBuilder, key: &str, style: Kind) -> Result<reqwest::Response, Error> {
     let request = match style {
         Kind::Anthropic => request
@@ -328,42 +504,24 @@ pub async fn stream(
             (http.post(format!("{}/chat/completions", provider.base_url)).json(&body), openai_chunk)
         }
         Kind::Anthropic => {
-            let system = messages
-                .iter()
-                .find(|message| message["role"] == "system")
-                .and_then(|message| message["content"].as_str())
-                .unwrap_or(SYSTEM);
-            let conversation: Vec<Value> = messages
-                .iter()
-                .filter(|message| message["role"] == "user" || message["role"] == "assistant")
-                .map(|message| {
-                    json!({
-                        "role": message["role"],
-                        "content": [{ "type": "text", "text": message["content"].as_str().unwrap_or_default() }]
-                    })
-                })
-                .collect();
-            let body = json!({
+            let (system, conversation) = anthropic_messages(messages);
+            let mut body = json!({
                 "model": model.id,
                 "max_tokens": model.output.min(8_192),
                 "system": system,
                 "messages": conversation,
                 "stream": true,
             });
+            if let Some(declarations) = tools.and_then(anthropic_tools) {
+                body["tools"] = declarations;
+            }
             (http.post(format!("{}/messages", provider.base_url)).json(&body), anthropic_chunk)
         }
         Kind::Gemini => {
-            let contents: Vec<Value> = messages
-                .iter()
-                .filter(|message| message["role"] == "user" || message["role"] == "assistant")
-                .map(|message| {
-                    json!({
-                        "role": if message["role"] == "assistant" { "model" } else { "user" },
-                        "parts": [{ "text": message["content"].as_str().unwrap_or_default() }]
-                    })
-                })
-                .collect();
-            let body = json!({ "contents": contents });
+            let mut body = json!({ "contents": gemini_contents(messages) });
+            if let Some(declarations) = tools.and_then(gemini_tools) {
+                body["tools"] = declarations;
+            }
             let url = format!("{}/models/{}:streamGenerateContent?alt=sse&key={key}", provider.base_url, model.id);
             (http.post(url).json(&body), gemini_chunk)
         }
@@ -483,6 +641,80 @@ mod tests {
         assert_eq!(gemini_chunk(usage), Some(Chunk::Usage { input: 3, output: 5 }));
         let done = "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[]}}]}";
         assert_eq!(gemini_chunk(done), Some(Chunk::Done));
+    }
+
+    fn openai_tools() -> Value {
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }
+        }])
+    }
+
+    #[test]
+    fn translates_tool_definitions_per_shape() {
+        let anthropic = anthropic_tools(&openai_tools()).expect("anthropic tools");
+        assert_eq!(anthropic[0]["name"], "read");
+        assert_eq!(anthropic[0]["input_schema"]["properties"]["path"]["type"], "string");
+
+        let gemini = gemini_tools(&openai_tools()).expect("gemini tools");
+        assert_eq!(gemini[0]["functionDeclarations"][0]["name"], "read");
+    }
+
+    #[test]
+    fn translates_a_tool_round_trip_for_anthropic() {
+        let messages = vec![
+            json!({ "role": "system", "content": "be brief" }),
+            json!({ "role": "user", "content": "read a.txt" }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": { "name": "read", "arguments": "{\"path\":\"a.txt\"}" }
+            }]}),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "hello" }),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "again" }),
+        ];
+        let (system, conversation) = anthropic_messages(&messages);
+        assert_eq!(system, "be brief");
+        assert_eq!(conversation.len(), 3, "system is lifted out and results merge into one user turn");
+        assert_eq!(conversation[1]["content"][0]["type"], "tool_use");
+        assert_eq!(conversation[1]["content"][0]["input"]["path"], "a.txt");
+        let results = conversation[2]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 2, "consecutive tool results share one user message");
+        assert_eq!(results[0]["type"], "tool_result");
+    }
+
+    #[test]
+    fn translates_a_tool_round_trip_for_gemini() {
+        let messages = vec![
+            json!({ "role": "user", "content": "read a.txt" }),
+            json!({ "role": "assistant", "content": "Reading.", "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": { "name": "read", "arguments": "{\"path\":\"a.txt\"}" }
+            }]}),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "hello" }),
+        ];
+        let contents = gemini_contents(&messages);
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], "read");
+        assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], "read");
+        assert_eq!(contents[2]["parts"][0]["functionResponse"]["response"]["result"], "hello");
+    }
+
+    #[test]
+    fn reads_a_gemini_function_call() {
+        let line = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}}]}}]}";
+        assert_eq!(
+            gemini_chunk(line),
+            Some(Chunk::ToolCall {
+                index: 0,
+                id: None,
+                name: Some("read".to_string()),
+                arguments: "{\"path\":\"a.txt\"}".to_string()
+            })
+        );
     }
 
     #[test]
