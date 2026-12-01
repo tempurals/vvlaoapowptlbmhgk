@@ -46,8 +46,10 @@ pub(crate) struct App {
     pub(crate) sequencer: std::sync::Arc<opencode_core::event::Sequencer>,
     /// The running turn of each session, so `interrupt` can stop it between chunks.
     pub(crate) turns: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
-    /// Permission requests waiting for a reply, by request id.
-    pub(crate) permissions: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
+    /// Permission requests waiting for a reply, by request id, with the action and resources they ask for.
+    pub(crate) permissions: std::sync::Mutex<HashMap<String, (tokio::sync::oneshot::Sender<String>, String, Vec<String>)>>,
+    /// The permission rules the user chose to keep: `PermissionSavedInfo` documents.
+    pub(crate) saved: std::sync::Mutex<Vec<Value>>,
     /// Tool names the user allowed for the rest of the session.
     pub(crate) allowed: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The provider connection, shared so its TLS sessions are reused across turns.
@@ -95,6 +97,7 @@ async fn main() -> std::io::Result<()> {
         sequencer: std::sync::Arc::new(opencode_core::event::Sequencer::default()),
         turns: std::sync::Mutex::new(HashMap::new()),
         permissions: std::sync::Mutex::new(HashMap::new()),
+        saved: std::sync::Mutex::new(Vec::new()),
         allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
         http: opencode_core::provider::client(),
         mcp: tokio::sync::Mutex::new(mcp),
@@ -201,7 +204,9 @@ fn router(app: Shared) -> Router {
         .route("/api/project", get(projects))
         .route("/api/location", get(location))
         .route("/api/agent", get(agent_list))
+        .route("/api/agent/{agent}", get(agent_get))
         .route("/api/provider", get(provider_list))
+        .route("/api/provider/{provider}", get(provider_get))
         .route("/api/model", get(model_list))
         .route("/api/model/default", get(model_default))
         .route("/api/integration", get(located_list))
@@ -214,6 +219,7 @@ fn router(app: Shared) -> Router {
         .route("/api/reference", get(located_list))
         .route("/api/shell", get(located_list))
         .route("/api/vcs", get(vcs))
+        .route("/api/vcs/branch", get(vcs_branch_list))
         .route("/api/fs/list", get(fs_list))
         .route("/api/fs/find", get(fs_find))
         .route("/api/fs/read/{*path}", get(fs_read))
@@ -236,7 +242,12 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/view", axum::routing::post(session_view))
         .route("/api/session/{id}/inbox", get(session_inbox))
         .route("/api/permission/request", get(located_list))
-        .route("/api/permission/saved", get(data_list))
+        .route("/api/config/shell", get(config_shells))
+        .route("/api/permission/saved", get(permission_saved_list))
+        .route(
+            "/api/permission/saved/{id}",
+            axum::routing::patch(permission_saved_update).delete(permission_saved_remove),
+        )
         .route("/api/session/{id}/permission/{request}/reply", axum::routing::post(permission_reply))
         .route("/api/experimental/migration/v1", get(migration_status))
         .route("/api/session/{id}/form", get(located_list))
@@ -261,6 +272,61 @@ async fn info(State(app): State<Shared>) -> Json<Value> {
 
 fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map(|text| text.trim().to_string()).unwrap_or_default()
+}
+
+/// `ConfigShellsOutput`: the shells present on this machine, as the settings picker lists them.
+async fn config_shells() -> Json<Value> {
+    let mut data: Vec<Value> = Vec::new();
+    for path in ["/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/zsh", "/usr/bin/zsh", "/usr/bin/fish", "/bin/fish"] {
+        let file = std::path::Path::new(path);
+        if !file.is_file() {
+            continue;
+        }
+        let name = file.file_name().and_then(|name| name.to_str()).unwrap_or(path).to_string();
+        if data.iter().any(|entry| entry["name"] == json!(name)) {
+            continue;
+        }
+        data.push(json!({ "path": path, "name": name, "acceptable": true }));
+    }
+    Json(Value::Array(data))
+}
+
+/// `PermissionSavedListOutput`: the rules kept across turns.
+async fn permission_saved_list(State(app): State<Shared>) -> Json<Value> {
+    let data = app.saved.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+/// `PATCH /api/permission/saved/{id}`: edits the action or resource of a kept rule.
+async fn permission_saved_update(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let mut saved = app.saved.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(entry) = saved.iter_mut().find(|entry| entry["id"] == json!(id)) else {
+        return not_found("permission");
+    };
+    if let Some(action) = input.get("action").and_then(Value::as_str) {
+        entry["action"] = json!(action);
+    }
+    if let Some(resource) = input.get("resource").and_then(Value::as_str) {
+        entry["resource"] = json!(resource);
+    }
+    if let Some(time) = entry.get_mut("time").and_then(Value::as_object_mut) {
+        time.insert("updated".into(), json!(now()));
+    }
+    Json(json!({ "data": entry.clone() })).into_response()
+}
+
+/// `DELETE /api/permission/saved/{id}`: forgets a rule.
+async fn permission_saved_remove(State(app): State<Shared>, Path(id): Path<String>) -> StatusCode {
+    app.saved
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .retain(|entry| entry["id"] != json!(id));
+    StatusCode::NO_CONTENT
 }
 
 /// `ConfigGetOutput` is the list of config documents the server loaded; none are tracked yet.
@@ -307,7 +373,7 @@ async fn mcp_list(State(app): State<Shared>) -> Json<Value> {
 
 /// `AgentListOutput`: the agents this client offers. `build` writes; `plan` is read-only, which the permission rules
 /// the turn asks already express, so both list the same empty ruleset here.
-async fn agent_list(State(app): State<Shared>) -> Json<Value> {
+fn agent_entries(app: &App) -> Vec<Value> {
     let model = app.config.default_model().map(|(provider, model)| {
         json!({ "id": model.id, "providerID": provider.id })
     });
@@ -326,13 +392,21 @@ async fn agent_list(State(app): State<Shared>) -> Json<Value> {
         }
         entry
     };
-    Json(json!({
-        "location": { "directory": app.directory },
-        "data": [
-            agent("build", "The default agent. Executes tools based on configured permissions."),
-            agent("plan", "Plan mode. Read-only exploration before changing anything."),
-        ],
-    }))
+    vec![
+        agent("build", "The default agent. Executes tools based on configured permissions."),
+        agent("plan", "Plan mode. Read-only exploration before changing anything."),
+    ]
+}
+
+async fn agent_list(State(app): State<Shared>) -> Json<Value> {
+    Json(json!({ "location": { "directory": app.directory }, "data": agent_entries(&app) }))
+}
+
+async fn agent_get(State(app): State<Shared>, Path(agent): Path<String>) -> Response {
+    match agent_entries(&app).into_iter().find(|entry| entry["id"] == json!(agent)) {
+        Some(entry) => Json(json!({ "location": { "directory": app.directory }, "data": entry })).into_response(),
+        None => not_found("agent"),
+    }
 }
 
 async fn projects(State(app): State<Shared>) -> Json<Value> {
@@ -352,6 +426,25 @@ async fn location(State(app): State<Shared>) -> Json<Value> {
         "directory": app.directory,
         "project": { "id": project_id, "directory": app.directory, "canonical": app.directory },
     }))
+}
+
+async fn vcs_branch_list(State(app): State<Shared>) -> Json<Value> {
+    let data = git_lines(&app.directory, &["branch", "--format=%(refname:short)"]).await;
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+/// The non-empty lines `git` prints in `directory`; empty when the directory is not a repository.
+async fn git_lines(directory: &str, args: &[&str]) -> Vec<String> {
+    let output = tokio::process::Command::new("git").arg("-C").arg(directory).args(args).output().await;
+    match output {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 async fn vcs(State(app): State<Shared>) -> Json<Value> {
@@ -437,6 +530,14 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
 
 async fn provider_list(State(app): State<Shared>) -> Json<Value> {
     Json(provider_json(&app.config, &app.directory))
+}
+
+async fn provider_get(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    let list = provider_json(&app.config, &app.directory);
+    match list["data"].as_array().and_then(|entries| entries.iter().find(|entry| entry["id"] == json!(id))).cloned() {
+        Some(entry) => Json(json!({ "location": { "directory": app.directory }, "data": entry })).into_response(),
+        None => not_found("provider"),
+    }
 }
 
 async fn model_list(State(app): State<Shared>) -> Json<Value> {
@@ -753,10 +854,6 @@ async fn session_inbox() -> Json<Value> {
 }
 
 /// A list endpoint whose reply is `{data: …}` only.
-async fn data_list() -> Json<Value> {
-    Json(json!({ "data": [] }))
-}
-
 /// `PUT /api/session/{id}/environment`: the client uploads the environment a prompt runs in before sending it. The
 /// port runs tools with the server's own environment, so the upload is accepted and dropped.
 async fn environment() -> StatusCode {
@@ -793,10 +890,23 @@ async fn permission_reply(
         .and_then(Value::as_str)
         .unwrap_or("reject")
         .to_string();
-    let sender = app.permissions.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&request);
-    let Some(sender) = sender else {
+    let pending = app.permissions.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&request);
+    let Some((sender, action, resources)) = pending else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "permission request not found" }))).into_response();
     };
+    if decision == "always" {
+        let mut saved = app.saved.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !saved.iter().any(|entry| entry["action"] == json!(action)) {
+            let created = now();
+            saved.push(json!({
+                "id": opencode_core::session::id("per"),
+                "projectID": opencode_core::session::project_id(&app.directory),
+                "action": action.clone(),
+                "resource": resources.first().cloned().unwrap_or_else(|| "*".to_string()),
+                "time": { "created": created, "updated": created },
+            }));
+        }
+    }
     let _ = app.bus.send(opencode_core::event::permission_replied(&app.sequencer, &id, &request, &decision));
     let _ = sender.send(decision);
     StatusCode::NO_CONTENT.into_response()

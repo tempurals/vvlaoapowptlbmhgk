@@ -296,12 +296,12 @@ async fn ask_permission(app: &Arc<App>, session: &str, call: &Call) -> bool {
 
     let request = opencode_core::session::id("per");
     let (sender, receiver) = tokio::sync::oneshot::channel();
+    let resources = resources(call);
     {
         let mut permissions = app.permissions.lock().unwrap_or_else(|poison| poison.into_inner());
-        permissions.insert(request.clone(), sender);
+        permissions.insert(request.clone(), (sender, action.clone(), resources.clone()));
     }
 
-    let resources = resources(call);
     let summary = format!("{}: {}", call.name, resources.join(", "));
     let _ = app.bus.send(event::permission_asked(
         &app.sequencer,

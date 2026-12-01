@@ -2,7 +2,7 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**51 / 195 endpoints implemented.**
+**57 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
@@ -157,13 +157,13 @@ appended to an edit.
 - [ ] `DELETE /api/pty/:ptyID`
 - [ ] `POST /api/pty/:ptyID/connect-token`
 
-## vcs (1/6)
+## vcs (2/6)
 
 - [ ] `POST /api/vcs/init`
 - [x] `GET /api/vcs`
 - [ ] `GET /api/vcs/base`
 - [ ] `GET /api/vcs/status`
-- [ ] `GET /api/vcs/branch`
+- [x] `GET /api/vcs/branch`
 - [ ] `GET /api/vcs/diff`
 
 ## credential (0/5)
@@ -182,12 +182,12 @@ appended to an edit.
 - [ ] `GET /api/shell/:id/output`
 - [ ] `DELETE /api/shell/:id`
 
-## permission (2/4)
+## permission (4/4)
 
 - [x] `GET /api/permission/request`
 - [x] `GET /api/permission/saved`
-- [ ] `PATCH /api/permission/saved/:id`
-- [ ] `DELETE /api/permission/saved/:id`
+- [x] `PATCH /api/permission/saved/:id`
+- [x] `DELETE /api/permission/saved/:id`
 
 ## plugin (1/4)
 
@@ -215,15 +215,15 @@ appended to an edit.
 - [x] `GET /api/fs/list`
 - [x] `GET /api/fs/find`
 
-## agent (1/2)
+## agent (2/2)
 
 - [x] `GET /api/agent`
-- [ ] `GET /api/agent/:agentID`
+- [x] `GET /api/agent/:agentID`
 
-## config (1/2)
+## config (2/2)
 
 - [x] `GET /api/config`
-- [ ] `GET /api/config/shell`
+- [x] `GET /api/config/shell`
 
 ## location (1/2)
 
@@ -245,10 +245,10 @@ appended to an edit.
 - [x] `GET /api/project`
 - [ ] `PATCH /api/project/:projectID`
 
-## provider (1/2)
+## provider (2/2)
 
 - [x] `GET /api/provider`
-- [ ] `GET /api/provider/:providerID`
+- [x] `GET /api/provider/:providerID`
 
 ## websearch (0/2)
 
