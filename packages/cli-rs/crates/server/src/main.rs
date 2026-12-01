@@ -231,6 +231,7 @@ fn router(app: Shared) -> Router {
         .route("/api/shell/{id}", get(shell_get).delete(shell_remove))
         .route("/api/shell/{id}/output", get(shell_output))
         .route("/api/vcs/diff", get(vcs_diff))
+        .route("/api/vcs/init", axum::routing::post(vcs_init))
         .route("/api/vcs/base", get(vcs_base))
         .route("/api/vcs/status", get(vcs_status))
         .route("/api/session/{id}/diff", get(session_diff))
@@ -1452,6 +1453,12 @@ async fn shell_remove(State(app): State<Shared>, Path(id): Path<String>) -> Stat
     }
     let _ = tokio::fs::remove_file(&record.file).await;
     let _ = app.bus.send(opencode_core::event::shell_deleted(&app.sequencer, &app.directory, &id));
+    StatusCode::NO_CONTENT
+}
+
+/// `POST /api/vcs/init`: makes the location a git repository, which the diff viewer needs before it can answer.
+async fn vcs_init(State(app): State<Shared>) -> StatusCode {
+    let _ = tokio::process::Command::new("git").arg("-C").arg(&app.directory).arg("init").output().await;
     StatusCode::NO_CONTENT
 }
 
