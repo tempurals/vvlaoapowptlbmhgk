@@ -411,6 +411,33 @@ transcript: shell exited "echo session-shell-ok" output "session-shell-ok\n"
 
 Pinned by `wire::synthetic_and_moved_shapes_match_the_generated_types`.
 
+## MCP breadth and commands
+
+The MCP client now speaks `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and
+`prompts/get` on top of tools. `GET /api/mcp/resource` aggregates the connected servers, tagging each entry with the
+server it came from; `GET /api/command` lists the project/config markdown commands plus MCP prompts as
+`server:name`; executing one goes through `prompts/get` and starts a turn with the returned text.
+
+Servers can be added and removed at runtime: `PUT /api/experimental/mcp/{server}` starts a local server and caches its
+tools, `connect` restarts a configured one, `disconnect`/`DELETE` drop it.
+
+Live, against a fake stdio server:
+
+```
+PUT .../mcp/fake {"config":{"type":"local","command":["python3","/tmp/fake_mcp.py"]}} -> 204
+GET /api/mcp           -> [{"name":"fake","status":"connected"}]
+GET /api/mcp/resource  -> resources [{"server":"fake","name":"readme","uri":"mem://readme"}],
+                          templates [{"server":"fake","uriTemplate":"mem://item/{id}"}]
+GET /api/command       -> [{"name":"fake:greet","description":"Greet someone"}]
+POST /api/session/{id}/command {"name":"fake:greet","text":"Bob"} -> 204
+                          user message: "Hello Bob"
+disconnect             -> 204, list is []
+connect (configured)   -> 204; unknown server -> 404
+```
+
+Pinned by `wire::mcp_and_command_shapes_match_the_generated_types` and the core fake-server test
+`mcp::tests::lists_resources_and_prompts`.
+
 ## Test rig
 
 ```sh

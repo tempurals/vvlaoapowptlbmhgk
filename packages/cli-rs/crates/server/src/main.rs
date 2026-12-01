@@ -284,10 +284,16 @@ fn router(app: Shared) -> Router {
             get(worktree_list).post(worktree_create).delete(worktree_remove),
         )
         .route("/api/worktree/refresh", axum::routing::post(worktree_refresh))
-        .route("/api/command", get(located_list))
+        .route("/api/command", get(command_list))
         .route("/api/form", get(located_list))
         .route("/api/mcp", get(mcp_list))
         .route("/api/mcp/resource", get(mcp_resources))
+        .route(
+            "/api/experimental/mcp/{server}",
+            axum::routing::put(mcp_add).delete(mcp_remove),
+        )
+        .route("/api/experimental/mcp/{server}/connect", axum::routing::post(mcp_connect))
+        .route("/api/experimental/mcp/{server}/disconnect", axum::routing::post(mcp_disconnect))
         .route("/api/skill", get(skill_list))
         .route("/api/experimental/skill/{skill}/file/{*path}", get(skill_file))
         .route("/api/experimental/blob", get(blob_list).post(blob_create))
@@ -473,13 +479,159 @@ async fn rpc_call() -> Json<Value> {
     Json(json!({ "output": Value::Null }))
 }
 
-/// `McpResourceCatalogOutput`: the resources MCP servers advertise. None of the ported servers expose resources yet,
-/// so the catalog is empty rather than missing.
+/// `McpResourceCatalogOutput`: what the connected MCP servers advertise, with the server each entry came from.
 async fn mcp_resources(State(app): State<Shared>) -> Json<Value> {
+    let mut resources = Vec::new();
+    let mut templates = Vec::new();
+    let mut mcp = app.mcp.lock().await;
+    for (server, client) in mcp.clients.iter_mut() {
+        if let Ok(list) = client.resources().await {
+            for item in list {
+                resources.push(json!({
+                    "server": server,
+                    "name": item["name"],
+                    "uri": item["uri"],
+                    "description": item.get("description"),
+                    "mimeType": item.get("mimeType"),
+                }));
+            }
+        }
+        if let Ok(list) = client.resource_templates().await {
+            for item in list {
+                templates.push(json!({
+                    "server": server,
+                    "name": item["name"],
+                    "uriTemplate": item["uriTemplate"],
+                    "description": item.get("description"),
+                    "mimeType": item.get("mimeType"),
+                }));
+            }
+        }
+    }
     Json(json!({
         "location": { "directory": app.directory },
-        "data": { "resources": [], "templates": [] },
+        "data": { "resources": resources, "templates": templates },
     }))
+}
+
+/// `CommandListOutput`: the markdown commands in the project and config directories, plus MCP prompts (`server:name`).
+async fn command_list(State(app): State<Shared>) -> Json<Value> {
+    let mut data = Vec::new();
+    for root in command_roots(&app) {
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !matches!(path.extension().and_then(|extension| extension.to_str()), Some("md") | Some("txt")) {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|name| name.to_str()) else { continue };
+            let description = std::fs::read_to_string(&path).ok().and_then(|text| {
+                text.lines()
+                    .find(|line| !line.trim().is_empty())
+                    .map(|line| line.trim().trim_start_matches('#').trim().to_string())
+            });
+            data.push(json!({ "name": name, "description": description }));
+        }
+    }
+    let mut mcp = app.mcp.lock().await;
+    for (server, client) in mcp.clients.iter_mut() {
+        let Ok(prompts) = client.prompts().await else { continue };
+        for prompt in prompts {
+            if let Some(name) = prompt["name"].as_str() {
+                data.push(json!({
+                    "name": format!("{server}:{name}"),
+                    "description": prompt.get("description"),
+                }));
+            }
+        }
+    }
+    drop(mcp);
+    data.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+    data.dedup_by(|left, right| left["name"] == right["name"]);
+    Json(json!({ "location": { "directory": app.directory }, "data": data }))
+}
+
+/// The command directories: the project's and the config's, singular and plural.
+fn command_roots(app: &App) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    for folder in ["command", "commands"] {
+        roots.push(std::path::Path::new(&app.directory).join(".opencode").join(folder));
+        roots.push(app.config_directory.join(folder));
+    }
+    roots
+}
+
+/// `PUT /api/experimental/mcp/{server}`: starts a local MCP server and caches its tools.
+async fn mcp_add(State(app): State<Shared>, Path(server): Path<String>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let config = input.get("config").cloned().unwrap_or(Value::Null);
+    if config["type"].as_str() != Some("local") {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "only local MCP servers can be added" }))).into_response();
+    }
+    let Some(command) = config["command"].as_array().map(|parts| {
+        parts.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()
+    }) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.command is required" }))).into_response();
+    };
+    if command.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.command is empty" }))).into_response();
+    }
+    let environment = config["environment"]
+        .as_object()
+        .map(|env| env.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string()))).collect())
+        .unwrap_or_default();
+    let server = opencode_core::mcp::Server { name: server, command, environment };
+    match connect_mcp(&app, &server).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+/// `DELETE /api/experimental/mcp/{server}`: drops the client and its tools.
+async fn mcp_remove(State(app): State<Shared>, Path(server): Path<String>) -> StatusCode {
+    let mut mcp = app.mcp.lock().await;
+    mcp.clients.remove(&server);
+    mcp.entries.retain(|entry| entry.server != server);
+    StatusCode::NO_CONTENT
+}
+
+/// `POST /api/experimental/mcp/{server}/connect`: starts a configured server.
+async fn mcp_connect(State(app): State<Shared>, Path(server): Path<String>) -> Response {
+    let config = app.config();
+    let Some(server) = config.mcp.into_iter().find(|entry| entry.name == server) else {
+        return not_found("mcp server");
+    };
+    match connect_mcp(&app, &server).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+/// `POST /api/experimental/mcp/{server}/disconnect`: drops the client but keeps the configuration.
+async fn mcp_disconnect(State(app): State<Shared>, Path(server): Path<String>) -> StatusCode {
+    let mut mcp = app.mcp.lock().await;
+    mcp.clients.remove(&server);
+    mcp.entries.retain(|entry| entry.server != server);
+    StatusCode::NO_CONTENT
+}
+
+/// Starts `server`, then publishes its tools in the MCP state.
+async fn connect_mcp(app: &Shared, server: &opencode_core::mcp::Server) -> Result<(), String> {
+    let mut client = opencode_core::mcp::Client::start(server).await?;
+    let tools = client.tools().await?;
+    let mut mcp = app.mcp.lock().await;
+    mcp.clients.insert(server.name.clone(), client);
+    mcp.entries.retain(|entry| entry.server != server.name);
+    for tool in tools {
+        if let Some(name) = tool["name"].as_str() {
+            mcp.entries.push(McpEntry {
+                server: server.name.clone(),
+                tool: name.to_string(),
+                schema: tool.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `McpListOutput`: the local servers that started, each `connected`, since a server that failed to start was already
@@ -3428,6 +3580,38 @@ async fn session_command(State(app): State<Shared>, Path(id): Path<String>, body
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name is required" }))).into_response();
     };
     let arguments = input.get("text").and_then(Value::as_str).unwrap_or_default();
+
+    // An MCP prompt is addressed as `server:name`; its arguments and text come from the server.
+    if let Some((server, prompt_name)) = name.split_once(':') {
+        let mut mcp = app.mcp.lock().await;
+        let Some(client) = mcp.clients.get_mut(server) else {
+            drop(mcp);
+            return not_found("command");
+        };
+        let definition = client
+            .prompts()
+            .await
+            .ok()
+            .and_then(|prompts| prompts.into_iter().find(|prompt| prompt["name"] == json!(prompt_name)));
+        let prompt_arguments = mcp_prompt_arguments(definition.as_ref(), arguments);
+        let expanded = client.prompt(prompt_name, prompt_arguments).await;
+        drop(mcp);
+        let prompt = match expanded {
+            Ok(result) => mcp_prompt_text(&result),
+            Err(error) => {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response()
+            }
+        };
+        if prompt.trim().is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "the MCP prompt returned no text" })),
+            )
+                .into_response();
+        }
+        return start_command_turn(&app, &id, prompt).await;
+    }
+
     let directory = session_directory(&app, &id).await.unwrap_or_else(|| app.directory.clone());
     let Some((template, _)) = command_template(&app, &directory, name) else {
         return not_found("command");
@@ -3436,18 +3620,7 @@ async fn session_command(State(app): State<Shared>, Path(id): Path<String>, body
     if prompt.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "the command is empty" }))).into_response();
     }
-    let Some((provider, model)) = pick_model(&app, &Value::Null) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
-    };
-    let user = opencode_core::message::Message::user(prompt);
-    let _ = app.store.append(&id, user).await;
-    let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
-    let assistant_id = assistant.id().to_string();
-    let _ = app.store.append(&id, assistant).await;
-    let (cancel, receiver) = tokio::sync::watch::channel(false);
-    app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), cancel);
-    tokio::spawn(crate::turn::run(app.clone(), id.clone(), provider, model, receiver, assistant_id));
-    StatusCode::NO_CONTENT.into_response()
+    start_command_turn(&app, &id, prompt).await
 }
 
 /// `POST /api/session/{id}/move`: moves the session to another directory.
@@ -3504,6 +3677,58 @@ async fn session_shell(State(app): State<Shared>, Path(id): Path<String>, body: 
     app.store.finish_shell(&id, &shell_id, info.clone(), output.clone()).await;
     let _ = app.bus.send(opencode_core::event::session_shell_ended(&app.sequencer, &id, &info, output));
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Starts the turn a command expands into.
+async fn start_command_turn(app: &Shared, session: &str, prompt: String) -> Response {
+    let Some((provider, model)) = pick_model(app, &Value::Null) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
+    };
+    let user = opencode_core::message::Message::user(prompt);
+    let _ = app.store.append(session, user).await;
+    let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
+    let assistant_id = assistant.id().to_string();
+    let _ = app.store.append(session, assistant).await;
+    let (cancel, receiver) = tokio::sync::watch::channel(false);
+    app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(session.to_string(), cancel);
+    tokio::spawn(crate::turn::run(app.clone(), session.to_string(), provider, model, receiver, assistant_id));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The arguments for an MCP prompt: the text goes to its first argument when it declares any.
+fn mcp_prompt_arguments(definition: Option<&Value>, text: &str) -> Value {
+    let name = definition
+        .and_then(|definition| definition["arguments"].as_array())
+        .and_then(|arguments| {
+            arguments
+                .iter()
+                .find(|argument| argument["required"] == json!(true))
+                .or_else(|| arguments.first())
+        })
+        .and_then(|argument| argument["name"].as_str());
+    match name {
+        Some(name) => {
+            let mut map = serde_json::Map::new();
+            map.insert(name.to_string(), json!(text));
+            Value::Object(map)
+        }
+        None if !text.is_empty() => json!({ "input": text }),
+        None => json!({}),
+    }
+}
+
+/// The text of a `prompts/get` result, its messages joined.
+fn mcp_prompt_text(result: &Value) -> String {
+    result["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| message["content"]["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+        .unwrap_or_default()
 }
 
 fn not_found(what: &str) -> Response {
@@ -3974,6 +4199,35 @@ mod wire {
         let decoded: opencode_api_types::SessionMessageInfo =
             serde_json::from_value(stored).expect("the stored synthetic message decodes");
         assert!(matches!(decoded, opencode_api_types::SessionMessageInfo::Synthetic(_)));
+    }
+
+    /// The MCP catalog, the command list and the prompt helpers decode and behave as the endpoints use them.
+    #[test]
+    fn mcp_and_command_shapes_match_the_generated_types() {
+        let catalog: opencode_api_types::McpResourceCatalogOutput = serde_json::from_value(json!({
+            "location": { "directory": "/tmp" },
+            "data": {
+                "resources": [{ "server": "fake", "name": "readme", "uri": "mem://readme",
+                                "mimeType": "text/plain" }],
+                "templates": [{ "server": "fake", "name": "item", "uriTemplate": "mem://item/{id}" }],
+            },
+        }))
+        .expect("the catalog decodes");
+        assert_eq!(catalog.data.resources.len(), 1);
+        assert_eq!(catalog.data.templates[0].uri_template, "mem://item/{id}");
+
+        let commands: opencode_api_types::CommandListOutput = serde_json::from_value(json!({
+            "location": { "directory": "/tmp" },
+            "data": [{ "name": "fake:greet", "description": "Greet someone" }],
+        }))
+        .expect("the command list decodes");
+        assert_eq!(commands.data[0].name, "fake:greet");
+
+        let definition = json!({ "arguments": [{ "name": "who", "required": true }] });
+        assert_eq!(crate::mcp_prompt_arguments(Some(&definition), "Bob"), json!({ "who": "Bob" }));
+        assert_eq!(crate::mcp_prompt_arguments(None, "x"), json!({ "input": "x" }));
+        let expanded = json!({ "messages": [{ "content": { "type": "text", "text": "Hello Bob" } }] });
+        assert_eq!(crate::mcp_prompt_text(&expanded), "Hello Bob");
     }
 
     #[test]

@@ -2,14 +2,14 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**115 / 195 endpoints implemented.**
+**119 / 195 endpoints implemented.**
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
 `session.idle`. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio; LSP diagnostics are
 appended to an edit.
 
-## experimental (26/80)
+## experimental (30/80)
 
 - [ ] `GET /api/experimental/session/stats`
 - [ ] `POST /api/experimental/session/import`
@@ -28,10 +28,10 @@ appended to an edit.
 - [ ] `GET /api/experimental/voice/models`
 - [ ] `POST /api/experimental/voice/session`
 - [ ] `POST /api/experimental/integration/wellknown`
-- [ ] `PUT /api/experimental/mcp/:server`
-- [ ] `DELETE /api/experimental/mcp/:server`
-- [ ] `POST /api/experimental/mcp/:server/connect`
-- [ ] `POST /api/experimental/mcp/:server/disconnect`
+- [x] `PUT /api/experimental/mcp/:server`
+- [x] `DELETE /api/experimental/mcp/:server`
+- [x] `POST /api/experimental/mcp/:server/connect`
+- [x] `POST /api/experimental/mcp/:server/disconnect`
 - [ ] `POST /api/experimental/client-mcp/token`
 - [x] `POST /api/experimental/fs/write`
 - [x] `POST /api/experimental/fs/watch`

@@ -143,6 +143,34 @@ impl Client {
         Ok(result.get("tools").and_then(Value::as_array).cloned().unwrap_or_default())
     }
 
+    /// The resources the server advertises, each as the `resources/list` entry.
+    pub async fn resources(&mut self) -> Result<Vec<Value>, String> {
+        let result = self.request("resources/list", json!({})).await?;
+        Ok(result.get("resources").and_then(Value::as_array).cloned().unwrap_or_default())
+    }
+
+    /// The resource templates the server advertises, each as the `resources/templates/list` entry.
+    pub async fn resource_templates(&mut self) -> Result<Vec<Value>, String> {
+        let result = self.request("resources/templates/list", json!({})).await?;
+        Ok(result.get("resourceTemplates").and_then(Value::as_array).cloned().unwrap_or_default())
+    }
+
+    /// Reads one resource by URI; the whole `resources/read` result, whose `contents` carry the bytes.
+    pub async fn read_resource(&mut self, uri: &str) -> Result<Value, String> {
+        self.request("resources/read", json!({ "uri": uri })).await
+    }
+
+    /// The prompts the server offers, each as the `prompts/list` entry.
+    pub async fn prompts(&mut self) -> Result<Vec<Value>, String> {
+        let result = self.request("prompts/list", json!({})).await?;
+        Ok(result.get("prompts").and_then(Value::as_array).cloned().unwrap_or_default())
+    }
+
+    /// Expands one prompt with its arguments; the `prompts/get` result carries `messages`.
+    pub async fn prompt(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.request("prompts/get", json!({ "name": name, "arguments": arguments })).await
+    }
+
     /// Runs one tool and flattens its content blocks into text.
     pub async fn call(&mut self, tool: &str, arguments: Value) -> Result<String, String> {
         let result = self.request("tools/call", json!({ "name": tool, "arguments": arguments })).await?;
@@ -191,6 +219,24 @@ for line in sys.stdin:
         text = message["params"]["arguments"].get("text", "")
         content = [{"type": "text", "text": "echoed: " + text}]
         print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"content": content}}), flush=True)
+    elif method == "resources/list":
+        resources = [{"name": "readme", "uri": "mem://readme", "mimeType": "text/plain"}]
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"resources": resources}}), flush=True)
+    elif method == "resources/templates/list":
+        templates = [{"name": "item", "uriTemplate": "mem://item/{id}"}]
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"resourceTemplates": templates}}), flush=True)
+    elif method == "resources/read":
+        uri = message["params"]["uri"]
+        contents = [{"uri": uri, "mimeType": "text/plain", "text": "resource body"}]
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"contents": contents}}), flush=True)
+    elif method == "prompts/list":
+        prompts = [{"name": "greet", "description": "Greet someone",
+                    "arguments": [{"name": "who", "required": True}]}]
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"prompts": prompts}}), flush=True)
+    elif method == "prompts/get":
+        who = message["params"]["arguments"].get("who", "")
+        messages = [{"role": "user", "content": {"type": "text", "text": "Hello " + who}}]
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"messages": messages}}), flush=True)
 "#;
 
     fn server() -> Server {
@@ -212,6 +258,21 @@ for line in sys.stdin:
         assert_eq!(tools[0]["name"], "echo");
         let output = client.call("echo", json!({ "text": "hi" })).await.expect("call");
         assert_eq!(output, "echoed: hi");
+    }
+
+    #[tokio::test]
+    async fn lists_resources_and_prompts() {
+        let mut client = Client::start(&server()).await.expect("starts");
+        let resources = client.resources().await.expect("resources");
+        assert_eq!(resources[0]["uri"], "mem://readme");
+        let templates = client.resource_templates().await.expect("templates");
+        assert_eq!(templates[0]["uriTemplate"], "mem://item/{id}");
+        let read = client.read_resource("mem://readme").await.expect("read");
+        assert_eq!(read["contents"][0]["text"], "resource body");
+        let prompts = client.prompts().await.expect("prompts");
+        assert_eq!(prompts[0]["name"], "greet");
+        let expanded = client.prompt("greet", json!({ "who": "Bob" })).await.expect("prompt");
+        assert_eq!(expanded["messages"][0]["content"]["text"], "Hello Bob");
     }
 
     #[tokio::test]
