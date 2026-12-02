@@ -15,11 +15,13 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
+pub use crate::mcp_oauth as oauth;
+
 /// How long a request may take before the server is considered broken.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One configured server, from the `mcp` section of `opencode.jsonc`.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Server {
     pub name: String,
     /// `command` is the program and its arguments; `command[0]` is the program. Empty for a remote server.
@@ -29,6 +31,25 @@ pub struct Server {
     pub url: Option<String>,
     /// Extra headers a remote server's requests carry.
     pub headers: BTreeMap<String, String>,
+    /// OAuth configuration for remote servers (`oauth: false` disables OAuth discovery/auth).
+    pub oauth: oauth::OAuthConfig,
+    /// Active OAuth session tokens, attached once the user authenticates.
+    pub auth: Option<oauth::OAuthSession>,
+}
+
+/// Failure when connecting an MCP server, preserving `401 Unauthorized` + `WWW-Authenticate` for OAuth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartError {
+    NeedsAuth { message: String, www_authenticate: Option<String> },
+    Other(String),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeedsAuth { message, .. } | Self::Other(message) => f.write_str(message),
+        }
+    }
 }
 
 impl Server {
@@ -72,7 +93,9 @@ impl Server {
                             .and_then(Value::as_object)
                             .map(|map| map.iter().filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect())
                             .unwrap_or_default();
-                        Some(Self::remote(name, url, headers))
+                        let mut server = Self::remote(name, url, headers);
+                        server.oauth = oauth::OAuthConfig::from_value(entry.get("oauth"));
+                        Some(server)
                     }
                     _ => None,
                 }
@@ -86,6 +109,10 @@ enum Transport {
     Stdio { child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout> },
     Http(HttpTransport),
     Sse(SseTransport),
+    Channel {
+        outbound: tokio::sync::mpsc::UnboundedSender<String>,
+        inbound: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    },
 }
 
 /// A running server and its JSON-RPC state.
@@ -98,15 +125,25 @@ pub struct Client {
 impl Client {
     /// Connects the server and runs the `initialize` handshake over its transport.
     pub async fn start(server: &Server) -> Result<Self, String> {
+        Self::start_detailed(server).await.map_err(|error| error.to_string())
+    }
+
+    /// Connects the server and preserves `NeedsAuth` metadata if the remote server answers `401 Unauthorized`.
+    pub async fn start_detailed(server: &Server) -> Result<Self, StartError> {
         let mut client = match &server.url {
             Some(url) => Self {
                 name: server.name.clone(),
-                transport: Transport::Http(HttpTransport::new(server.name.clone(), url.clone(), server.headers.clone())),
+                transport: Transport::Http(HttpTransport::new(
+                    server.name.clone(),
+                    url.clone(),
+                    server.headers.clone(),
+                    server.auth.clone(),
+                )),
                 next: 0,
             },
             None => {
                 if server.command.is_empty() {
-                    return Err(format!("{}: no command", server.name));
+                    return Err(StartError::Other(format!("{}: no command", server.name)));
                 }
                 let mut command = tokio::process::Command::new(&server.command[0]);
                 command
@@ -116,9 +153,9 @@ impl Client {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .kill_on_drop(true);
-                let mut child = command.spawn().map_err(|error| format!("{}: {error}", server.name))?;
-                let stdin = child.stdin.take().ok_or("mcp: no stdin")?;
-                let stdout = child.stdout.take().ok_or("mcp: no stdout")?;
+                let mut child = command.spawn().map_err(|error| StartError::Other(format!("{}: {error}", server.name)))?;
+                let stdin = child.stdin.take().ok_or_else(|| StartError::Other("mcp: no stdin".to_string()))?;
+                let stdout = child.stdout.take().ok_or_else(|| StartError::Other("mcp: no stdout".to_string()))?;
                 Self {
                     name: server.name.clone(),
                     transport: Transport::Stdio { child, stdin, stdout: BufReader::new(stdout) },
@@ -132,18 +169,53 @@ impl Client {
             "capabilities": {},
             "clientInfo": { "name": "opencode", "version": "2.4.3" },
         });
-        if let Err(error) = client.request("initialize", params.clone()).await {
-            if let (Some(url), true) = (
-                &server.url,
-                error.contains(": 404") || error.contains(": 405"),
-            ) {
-                let sse = SseTransport::connect(server.name.clone(), url.clone(), server.headers.clone()).await?;
-                client.transport = Transport::Sse(sse);
-                client.request("initialize", params).await?;
+        if let Err(error) = client.request_detailed("initialize", params.clone()).await {
+            if let (Some(url), StartError::Other(msg)) = (&server.url, &error) {
+                if msg.contains(": 404") || msg.contains(": 405") {
+                    let sse = SseTransport::connect(
+                        server.name.clone(),
+                        url.clone(),
+                        server.headers.clone(),
+                        server.auth.clone(),
+                    )
+                    .await?;
+                    client.transport = Transport::Sse(sse);
+                    client.request_detailed("initialize", params).await?;
+                } else {
+                    return Err(error);
+                }
             } else {
                 return Err(error);
             }
         }
+        client
+            .notify("notifications/initialized", json!({}))
+            .await
+            .map_err(StartError::Other)?;
+        Ok(client)
+    }
+
+    /// Attaches a client-hosted MCP server over an arbitrary message channel (such as a WebSocket).
+    pub async fn from_channel(
+        name: impl Into<String>,
+        outbound: tokio::sync::mpsc::UnboundedSender<String>,
+        inbound: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ) -> Result<Self, String> {
+        let mut client = Self {
+            name: name.into(),
+            transport: Transport::Channel { outbound, inbound },
+            next: 0,
+        };
+        client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "opencode", "version": "2.4.3" },
+                }),
+            )
+            .await?;
         client.notify("notifications/initialized", json!({})).await?;
         Ok(client)
     }
@@ -168,19 +240,32 @@ impl Client {
             }
             Transport::Http(http) => http.notify(&message).await,
             Transport::Sse(sse) => sse.notify(&message).await,
+            Transport::Channel { outbound, .. } => outbound
+                .send(message.to_string())
+                .map_err(|_| format!("{}: client channel closed", self.name)),
         }
     }
 
     /// Sends a request and waits for the reply with its id, skipping notifications and unrelated replies.
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_detailed(method, params).await.map_err(|error| error.to_string())
+    }
+
+    async fn request_detailed(&mut self, method: &str, params: Value) -> Result<Value, StartError> {
         let id = self.id();
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         match &mut self.transport {
             Transport::Stdio { stdin, stdout, .. } => {
                 let mut line = message.to_string();
                 line.push('\n');
-                stdin.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
-                stdin.flush().await.map_err(|error| error.to_string())?;
+                stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(|error| StartError::Other(error.to_string()))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|error| StartError::Other(error.to_string()))?;
                 let name = self.name.clone();
                 let read = async {
                     let mut line = String::new();
@@ -197,14 +282,35 @@ impl Client {
                         return reply(message, &name);
                     }
                 };
-                tokio::time::timeout(TIMEOUT, read).await.map_err(|_| format!("{name}: timed out"))?
+                tokio::time::timeout(TIMEOUT, read)
+                    .await
+                    .map_err(|_| StartError::Other(format!("{name}: timed out")))?
+                    .map_err(StartError::Other)
             }
             Transport::Http(http) => tokio::time::timeout(TIMEOUT, http.request(message, id))
                 .await
-                .map_err(|_| format!("{}: timed out", self.name))?,
+                .map_err(|_| StartError::Other(format!("{}: timed out", self.name)))?,
             Transport::Sse(sse) => tokio::time::timeout(TIMEOUT, sse.request(message, id))
                 .await
-                .map_err(|_| format!("{}: timed out", self.name))?,
+                .map_err(|_| StartError::Other(format!("{}: timed out", self.name)))?,
+            Transport::Channel { outbound, inbound } => {
+                outbound
+                    .send(message.to_string())
+                    .map_err(|_| StartError::Other(format!("{}: client channel closed", self.name)))?;
+                let name = self.name.clone();
+                let read = async {
+                    while let Some(message) = inbound.recv().await {
+                        if message.get("id").and_then(Value::as_i64) == Some(id) {
+                            return reply(message, &name);
+                        }
+                    }
+                    Err(format!("{name}: client channel closed"))
+                };
+                tokio::time::timeout(TIMEOUT, read)
+                    .await
+                    .map_err(|_| StartError::Other(format!("{name}: timed out")))?
+                    .map_err(StartError::Other)
+            }
         }
     }
 
@@ -274,6 +380,7 @@ struct HttpTransport {
     url: String,
     headers: BTreeMap<String, String>,
     session: Option<String>,
+    auth: Option<oauth::OAuthSession>,
 }
 
 fn http_client() -> reqwest::Client {
@@ -327,9 +434,33 @@ impl SseBuffer {
     }
 }
 
+async fn refresh_if_possible(http: &reqwest::Client, auth: &mut Option<oauth::OAuthSession>) -> bool {
+    let Some(session) = auth.as_mut() else { return false };
+    let (Some(endpoint), Some(refresh_token)) = (session.token_endpoint.as_deref(), session.tokens.refresh_token.as_deref()) else {
+        return false;
+    };
+    let Ok(tokens) = oauth::refresh_tokens(
+        Some(http),
+        endpoint,
+        session.client_id.as_deref(),
+        session.client_secret.as_deref(),
+        refresh_token,
+    )
+    .await
+    else {
+        return false;
+    };
+    session.tokens = tokens;
+    true
+}
+
+fn has_auth_header(headers: &BTreeMap<String, String>) -> bool {
+    headers.keys().any(|key| key.eq_ignore_ascii_case("authorization"))
+}
+
 impl HttpTransport {
-    fn new(name: String, url: String, headers: BTreeMap<String, String>) -> Self {
-        Self { name, http: http_client(), url, headers, session: None }
+    fn new(name: String, url: String, headers: BTreeMap<String, String>, auth: Option<oauth::OAuthSession>) -> Self {
+        Self { name, http: http_client(), url, headers, session: None, auth }
     }
 
     fn post(&self, message: &Value) -> reqwest::RequestBuilder {
@@ -343,6 +474,11 @@ impl HttpTransport {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
+        if !has_auth_header(&self.headers) {
+            if let Some(auth) = &self.auth {
+                request = request.bearer_auth(&auth.tokens.access_token);
+            }
+        }
         if let Some(session) = &self.session {
             request = request.header("mcp-session-id", session);
         }
@@ -355,8 +491,27 @@ impl HttpTransport {
         }
     }
 
+    async fn send_with_refresh(&mut self, message: &Value) -> Result<reqwest::Response, StartError> {
+        if self.auth.as_ref().map(|auth| auth.is_due_for_refresh()).unwrap_or(false) {
+            refresh_if_possible(&self.http, &mut self.auth).await;
+        }
+        let mut response = self
+            .post(message)
+            .send()
+            .await
+            .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && refresh_if_possible(&self.http, &mut self.auth).await {
+            response = self
+                .post(message)
+                .send()
+                .await
+                .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
+        }
+        Ok(response)
+    }
+
     async fn notify(&mut self, message: &Value) -> Result<(), String> {
-        let response = self.post(message).send().await.map_err(|error| format!("{}: {error}", self.name))?;
+        let response = self.send_with_refresh(message).await.map_err(|error| error.to_string())?;
         self.remember_session(&response);
         if response.status().is_success() {
             return Ok(());
@@ -364,17 +519,31 @@ impl HttpTransport {
         Err(format!("{}: {}", self.name, response.status()))
     }
 
-    async fn request(&mut self, message: Value, id: i64) -> Result<Value, String> {
-        let response = self.post(&message).send().await.map_err(|error| format!("{}: {error}", self.name))?;
+    async fn request(&mut self, message: Value, id: i64) -> Result<Value, StartError> {
+        let response = self.send_with_refresh(&message).await?;
         self.remember_session(&response);
         let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            let www_auth = response
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let body: String = response.text().await.unwrap_or_default().chars().take(200).collect();
+            let message = if body.is_empty() {
+                format!("{}: authentication required (401)", self.name)
+            } else {
+                format!("{}: authentication required (401): {body}", self.name)
+            };
+            return Err(StartError::NeedsAuth { message, www_authenticate: www_auth });
+        }
         if !status.is_success() {
             let body: String = response.text().await.unwrap_or_default().chars().take(300).collect();
-            return Err(if body.is_empty() {
+            return Err(StartError::Other(if body.is_empty() {
                 format!("{}: {status}", self.name)
             } else {
                 format!("{}: {status}: {body}", self.name)
-            });
+            }));
         }
         let kind = response
             .headers()
@@ -383,11 +552,14 @@ impl HttpTransport {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if kind.contains("text/event-stream") {
-            self.read_stream(response, id).await
+            self.read_stream(response, id).await.map_err(StartError::Other)
         } else if kind.contains("json") {
-            let value: Value = response.json().await.map_err(|error| format!("{}: {error}", self.name))?;
+            let value: Value = response
+                .json()
+                .await
+                .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
             if value.get("id").and_then(Value::as_i64) == Some(id) {
-                reply(value, &self.name)
+                reply(value, &self.name).map_err(StartError::Other)
             } else {
                 Ok(Value::Null)
             }
@@ -420,22 +592,59 @@ struct SseTransport {
     http: reqwest::Client,
     post_url: String,
     headers: BTreeMap<String, String>,
+    auth: Option<oauth::OAuthSession>,
     incoming: tokio::sync::mpsc::UnboundedReceiver<Value>,
     reader: tokio::task::AbortHandle,
 }
 
 impl SseTransport {
-    async fn connect(name: String, url: String, headers: BTreeMap<String, String>) -> Result<Self, String> {
+    async fn connect(
+        name: String,
+        url: String,
+        headers: BTreeMap<String, String>,
+        mut auth: Option<oauth::OAuthSession>,
+    ) -> Result<Self, StartError> {
         let http = http_client();
-        let mut request = http.get(&url).header("accept", "text/event-stream");
-        for (header, value) in &headers {
-            request = request.header(header, value);
+        if auth.as_ref().map(|session| session.is_due_for_refresh()).unwrap_or(false) {
+            refresh_if_possible(&http, &mut auth).await;
         }
-        let response = request.send().await.map_err(|error| format!("{name}: {error}"))?;
+        let build = |auth: &Option<oauth::OAuthSession>| {
+            let mut request = http.get(&url).header("accept", "text/event-stream");
+            for (header, value) in &headers {
+                request = request.header(header, value);
+            }
+            if !has_auth_header(&headers) {
+                if let Some(session) = auth {
+                    request = request.bearer_auth(&session.tokens.access_token);
+                }
+            }
+            request
+        };
+        let mut response = build(&auth)
+            .send()
+            .await
+            .map_err(|error| StartError::Other(format!("{name}: {error}")))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && refresh_if_possible(&http, &mut auth).await {
+            response = build(&auth)
+                .send()
+                .await
+                .map_err(|error| StartError::Other(format!("{name}: {error}")))?;
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let www_auth = response
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            return Err(StartError::NeedsAuth {
+                message: format!("{name}: SSE authentication required (401)"),
+                www_authenticate: www_auth,
+            });
+        }
         if !response.status().is_success() {
-            return Err(format!("{name}: SSE {}", response.status()));
+            return Err(StartError::Other(format!("{name}: SSE {}", response.status())));
         }
-        let base = url::Url::parse(&url).map_err(|error| format!("{name}: {error}"))?;
+        let base = url::Url::parse(&url).map_err(|error| StartError::Other(format!("{name}: {error}")))?;
         let (endpoint_tx, endpoint_rx) = tokio::sync::oneshot::channel::<String>();
         let (msg_tx, incoming) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
@@ -465,13 +674,13 @@ impl SseTransport {
             .await
             .map_err(|_| {
                 reader.abort();
-                format!("{name}: timed out waiting for SSE endpoint")
+                StartError::Other(format!("{name}: timed out waiting for SSE endpoint"))
             })?
             .map_err(|_| {
                 reader.abort();
-                format!("{name}: SSE closed before endpoint")
+                StartError::Other(format!("{name}: SSE closed before endpoint"))
             })?;
-        Ok(Self { name, http, post_url, headers, incoming, reader })
+        Ok(Self { name, http, post_url, headers, auth, incoming, reader })
     }
 
     fn post(&self, message: &Value) -> reqwest::RequestBuilder {
@@ -482,6 +691,11 @@ impl SseTransport {
             .json(message);
         for (header, value) in &self.headers {
             request = request.header(header, value);
+        }
+        if !has_auth_header(&self.headers) {
+            if let Some(auth) = &self.auth {
+                request = request.bearer_auth(&auth.tokens.access_token);
+            }
         }
         request
     }
@@ -494,10 +708,35 @@ impl SseTransport {
         Err(format!("{}: {}", self.name, response.status()))
     }
 
-    async fn request(&mut self, message: Value, id: i64) -> Result<Value, String> {
-        let response = self.post(&message).send().await.map_err(|error| format!("{}: {error}", self.name))?;
+    async fn request(&mut self, message: Value, id: i64) -> Result<Value, StartError> {
+        if self.auth.as_ref().map(|auth| auth.is_due_for_refresh()).unwrap_or(false) {
+            refresh_if_possible(&self.http, &mut self.auth).await;
+        }
+        let mut response = self
+            .post(&message)
+            .send()
+            .await
+            .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && refresh_if_possible(&self.http, &mut self.auth).await {
+            response = self
+                .post(&message)
+                .send()
+                .await
+                .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let www_auth = response
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            return Err(StartError::NeedsAuth {
+                message: format!("{}: authentication required (401)", self.name),
+                www_authenticate: www_auth,
+            });
+        }
         if !response.status().is_success() {
-            return Err(format!("{}: {}", self.name, response.status()));
+            return Err(StartError::Other(format!("{}: {}", self.name, response.status())));
         }
         let kind = response
             .headers()
@@ -506,17 +745,20 @@ impl SseTransport {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if kind.contains("json") {
-            let value: Value = response.json().await.map_err(|error| format!("{}: {error}", self.name))?;
+            let value: Value = response
+                .json()
+                .await
+                .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
             if value.get("id").and_then(Value::as_i64) == Some(id) {
-                return reply(value, &self.name);
+                return reply(value, &self.name).map_err(StartError::Other);
             }
         }
         while let Some(value) = self.incoming.recv().await {
             if value.get("id").and_then(Value::as_i64) == Some(id) {
-                return reply(value, &self.name);
+                return reply(value, &self.name).map_err(StartError::Other);
             }
         }
-        Err(format!("{}: SSE stream closed before reply", self.name))
+        Err(StartError::Other(format!("{}: SSE stream closed before reply", self.name)))
     }
 }
 

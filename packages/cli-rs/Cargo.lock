@@ -1324,10 +1324,13 @@ name = "opencode-core"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "bytes",
  "futures-util",
+ "rand 0.10.3",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

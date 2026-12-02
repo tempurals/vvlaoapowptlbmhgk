@@ -16,6 +16,9 @@ futures-util = { workspace = true }
 regex = { workspace = true }
 bytes = { workspace = true }
 url = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+ring = { workspace = true }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [dev-dependencies]

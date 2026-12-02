@@ -879,6 +879,33 @@ Tests:
 - `lsp::tests::manager_reuses_client_for_diagnostics_hover_definition_and_symbols`
 - `lsp_queries::lsp_endpoints_and_tool_serve_diagnostics_hover_definition_and_symbols`
 
+## Remote MCP OAuth and client-MCP WebSocket listener
+
+- **Remote MCP OAuth** (`crates/core/src/mcp_oauth.rs`, `crates/core/src/mcp.rs`, `crates/server/src/main.rs`):
+  - Discovers RFC 9728 Protected Resource Metadata (honouring `WWW-Authenticate` `resource_metadata="..."`) and
+    RFC 8414 / OIDC Authorization Server Metadata (`discover_oauth`).
+  - Supports configured `client_id` / `client_secret`, RFC 7591 Dynamic Client Registration (`register_client`), and
+    `CLIENT_METADATA_URL` fallback, with S256 PKCE (`pkce_pair`), `authorization_code` exchange (`exchange_code`), and
+    `refresh_token` grants (`refresh_tokens`).
+  - `HttpTransport` and `SseTransport` inject `Authorization: Bearer <token>`, proactively refresh within 30 s of
+    expiry, reactively refresh and retry once on `401`, and report `StartError::NeedsAuth` so `GET /api/mcp` emits
+    `{"status":"needs_auth",...,"integrationID":"mcp_<name>"}` and `GET /api/integration` lists `mcp_<name>`.
+  - `POST /api/integration/{id}/connect/oauth` starts a PKCE flow with an ephemeral loopback `/callback` listener;
+    `GET .../oauth/{attempt}` reports status (`pending`, `complete`, `failed`, `expired`); `POST .../complete`
+    exchanges the code, stores the credential, attaches the bearer token, and reconnects the MCP server.
+- **Client-MCP WebSocket listener** (`GET /api/experimental/client-mcp` + `mcp::Client::from_channel`):
+  - Redeems single-use tickets minted by `POST /api/experimental/client-mcp/token` (bound to `name`, `directory`, and
+    expiry; mismatched, expired, or reused tickets are refused with `403`).
+  - Upgrades to a WebSocket carrying JSON-RPC over `Transport::Channel`, attaches the client server and its tools into
+    `app.mcp` for tool execution (`app.call_mcp`), and detaches + emits `mcp.status.changed` on disconnect or close.
+
+Tests:
+
+- `mcp_oauth::tests::pkce_pair_computes_s256_challenge`, `extracts_resource_metadata_header`,
+  `discovers_registers_exchanges_and_refreshes_oauth_tokens`
+- `mcp_oauth::a_remote_mcp_server_with_oauth_discovers_authenticates_and_connects`
+- `client_mcp::a_client_mcp_socket_redeems_a_ticket_attaches_tools_and_detaches_on_close`
+
 ## Test rig
 
 ```sh

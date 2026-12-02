@@ -45,6 +45,25 @@ pub(crate) struct McpState {
     pub clients: HashMap<String, opencode_core::mcp::Client>,
     pub configured: HashMap<String, opencode_core::mcp::Server>,
     pub errors: HashMap<String, String>,
+    pub needs_auth: HashMap<String, (String, Option<String>)>,
+    pub channel_closes: HashMap<String, tokio::sync::watch::Sender<bool>>,
+}
+
+/// One in-flight OAuth PKCE attempt for a remote MCP or wellknown integration.
+#[derive(Clone)]
+pub(crate) struct OAuthAttempt {
+    pub integration: String,
+    pub server_name: Option<String>,
+    pub discovery: opencode_core::mcp::oauth::DiscoveryState,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub redirect_uri: String,
+    pub code_verifier: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub created: f64,
+    pub expires: f64,
+    pub label: Option<String>,
 }
 
 pub(crate) struct App {
@@ -114,6 +133,8 @@ pub(crate) struct App {
     pub(crate) mcp_tickets: std::sync::Mutex<HashMap<String, (String, String, f64)>>,
     /// Persistent language server manager shared between tools and `/api/experimental/lsp/*`.
     pub(crate) lsp: Arc<opencode_core::lsp::LspManager>,
+    /// Active OAuth attempts keyed by `attemptID`.
+    pub(crate) oauth_attempts: std::sync::Mutex<HashMap<String, OAuthAttempt>>,
 }
 
 /// How much raw output a terminal keeps for replay.
@@ -312,6 +333,7 @@ async fn main() -> std::io::Result<()> {
         wellknown: std::sync::Mutex::new(Vec::new()),
         mcp_tickets: std::sync::Mutex::new(HashMap::new()),
         lsp: opencode_core::lsp::shared(),
+        oauth_attempts: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -382,7 +404,7 @@ impl App {
 }
 
 /// Starts every configured MCP server (local or remote) concurrently and caches its tools. A server that fails to
-/// start is recorded as failed without taking the server down.
+/// start or requires OAuth is recorded without taking the server down.
 async fn start_mcp(config: &opencode_core::Config) -> McpState {
     let mut state = McpState::default();
     for server in &config.mcp {
@@ -390,10 +412,10 @@ async fn start_mcp(config: &opencode_core::Config) -> McpState {
     }
     let started = futures_util::future::join_all(config.mcp.iter().map(|server| async move {
         let name = server.name.clone();
-        match opencode_core::mcp::Client::start(server).await {
+        match opencode_core::mcp::Client::start_detailed(server).await {
             Ok(mut client) => match client.tools().await {
                 Ok(tools) => Ok((name, client, tools)),
-                Err(error) => Err((name, error)),
+                Err(error) => Err((name, opencode_core::mcp::StartError::Other(error))),
             },
             Err(error) => Err((name, error)),
         }
@@ -413,7 +435,11 @@ async fn start_mcp(config: &opencode_core::Config) -> McpState {
                 }
                 state.clients.insert(name, client);
             }
-            Err((name, error)) => {
+            Err((name, opencode_core::mcp::StartError::NeedsAuth { message, www_authenticate })) => {
+                eprintln!("mcp {name}: needs auth ({message})");
+                state.needs_auth.insert(name, (message, www_authenticate));
+            }
+            Err((name, opencode_core::mcp::StartError::Other(error))) => {
                 eprintln!("mcp {name}: {error}");
                 state.errors.insert(name, error);
             }
@@ -548,6 +574,7 @@ fn router(app: Shared) -> Router {
             "/api/experimental/client-mcp/token",
             axum::routing::post(mcp_client_token),
         )
+        .route("/api/experimental/client-mcp", get(mcp_client_connect))
         .route("/api/experimental/browser/tunnel", get(browser_tunnel))
         .route("/api/experimental/lsp", get(lsp_status))
         .route("/api/experimental/lsp/diagnostics", get(lsp_diagnostics))
@@ -893,7 +920,9 @@ async fn mcp_add(State(app): State<Shared>, Path(server): Path<String>, body: Op
                     headers.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string()))).collect()
                 })
                 .unwrap_or_default();
-            opencode_core::mcp::Server::remote(server, url, headers)
+            let mut remote = opencode_core::mcp::Server::remote(server, url, headers);
+            remote.oauth = opencode_core::mcp::oauth::OAuthConfig::from_value(config.get("oauth"));
+            remote
         }
         other => {
             return (
@@ -920,7 +949,11 @@ async fn mcp_remove(State(app): State<Shared>, Path(server): Path<String>) -> St
         mcp.clients.remove(&server);
         mcp.configured.remove(&server);
         mcp.errors.remove(&server);
+        mcp.needs_auth.remove(&server);
         mcp.entries.retain(|entry| entry.server != server);
+        if let Some(close) = mcp.channel_closes.remove(&server) {
+            let _ = close.send(true);
+        }
     }
     let _ = app.bus.send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server));
     StatusCode::NO_CONTENT
@@ -948,62 +981,76 @@ async fn mcp_disconnect(State(app): State<Shared>, Path(server): Path<String>) -
         let mut mcp = app.mcp.lock().await;
         mcp.clients.remove(&server);
         mcp.errors.remove(&server);
+        mcp.needs_auth.remove(&server);
         mcp.entries.retain(|entry| entry.server != server);
+        if let Some(close) = mcp.channel_closes.remove(&server) {
+            let _ = close.send(true);
+        }
     }
     let _ = app.bus.send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server));
     StatusCode::NO_CONTENT
 }
 
-/// Starts `server`, then publishes its tools in the MCP state.
+/// Starts `server`, then publishes its tools in the MCP state. A remote `401` marks `needs_auth` and answers `Ok(())`
+/// so callers (`mcp.add`, `mcp.connect`) can follow with OAuth through `/api/integration/mcp_<name>/connect/oauth`.
 async fn connect_mcp(app: &Shared, server: &opencode_core::mcp::Server) -> Result<(), String> {
-    let started = match opencode_core::mcp::Client::start(server).await {
+    let started = match opencode_core::mcp::Client::start_detailed(server).await {
         Ok(mut client) => match client.tools().await {
             Ok(tools) => Ok((client, tools)),
-            Err(error) => Err(error),
+            Err(error) => Err(opencode_core::mcp::StartError::Other(error)),
         },
         Err(error) => Err(error),
     };
-    {
-        let mut mcp = app.mcp.lock().await;
-        mcp.configured.insert(server.name.clone(), server.clone());
-        match &started {
-            Ok(_) => {
-                mcp.errors.remove(&server.name);
+    match started {
+        Ok((client, tools)) => {
+            let mut mcp = app.mcp.lock().await;
+            mcp.configured.insert(server.name.clone(), server.clone());
+            mcp.errors.remove(&server.name);
+            mcp.needs_auth.remove(&server.name);
+            mcp.clients.insert(server.name.clone(), client);
+            mcp.entries.retain(|entry| entry.server != server.name);
+            for tool in tools {
+                if let Some(name) = tool["name"].as_str() {
+                    mcp.entries.push(McpEntry {
+                        server: server.name.clone(),
+                        tool: name.to_string(),
+                        schema: tool.clone(),
+                    });
+                }
             }
-            Err(error) => {
-                mcp.clients.remove(&server.name);
-                mcp.entries.retain(|entry| entry.server != server.name);
-                mcp.errors.insert(server.name.clone(), error.clone());
-            }
-        }
-    }
-    let (client, tools) = match started {
-        Ok(pair) => pair,
-        Err(error) => {
+            drop(mcp);
             let _ = app
                 .bus
                 .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
-            return Err(error);
+            Ok(())
         }
-    };
-    {
-        let mut mcp = app.mcp.lock().await;
-        mcp.clients.insert(server.name.clone(), client);
-        mcp.entries.retain(|entry| entry.server != server.name);
-        for tool in tools {
-            if let Some(name) = tool["name"].as_str() {
-                mcp.entries.push(McpEntry {
-                    server: server.name.clone(),
-                    tool: name.to_string(),
-                    schema: tool.clone(),
-                });
-            }
+        Err(opencode_core::mcp::StartError::NeedsAuth { message, www_authenticate }) => {
+            let mut mcp = app.mcp.lock().await;
+            mcp.configured.insert(server.name.clone(), server.clone());
+            mcp.clients.remove(&server.name);
+            mcp.entries.retain(|entry| entry.server != server.name);
+            mcp.errors.remove(&server.name);
+            mcp.needs_auth.insert(server.name.clone(), (message, www_authenticate));
+            drop(mcp);
+            let _ = app
+                .bus
+                .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
+            Ok(())
+        }
+        Err(opencode_core::mcp::StartError::Other(error)) => {
+            let mut mcp = app.mcp.lock().await;
+            mcp.configured.insert(server.name.clone(), server.clone());
+            mcp.clients.remove(&server.name);
+            mcp.entries.retain(|entry| entry.server != server.name);
+            mcp.needs_auth.remove(&server.name);
+            mcp.errors.insert(server.name.clone(), error.clone());
+            drop(mcp);
+            let _ = app
+                .bus
+                .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
+            Err(error)
         }
     }
-    let _ = app
-        .bus
-        .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
-    Ok(())
 }
 
 /// `McpListOutput`: configured and connected MCP servers with their tagged status.
@@ -1011,17 +1058,29 @@ async fn mcp_list(State(app): State<Shared>) -> Json<Value> {
     let mcp = app.mcp.lock().await;
     let mut names: std::collections::BTreeSet<String> = mcp.configured.keys().cloned().collect();
     names.extend(mcp.clients.keys().cloned());
+    names.extend(mcp.needs_auth.keys().cloned());
     let data: Vec<Value> = names
         .into_iter()
         .map(|name| {
             let status = if mcp.clients.contains_key(&name) {
                 json!({ "status": "connected" })
+            } else if let Some((error, _)) = mcp.needs_auth.get(&name) {
+                json!({ "status": "needs_auth", "error": error })
             } else if let Some(error) = mcp.errors.get(&name) {
                 json!({ "status": "failed", "error": error })
             } else {
                 json!({ "status": "disabled" })
             };
-            json!({ "name": name, "status": status })
+            let mut entry = json!({ "name": name, "status": status });
+            let has_oauth = mcp
+                .configured
+                .get(&name)
+                .map(|server| server.url.is_some() && server.oauth.enabled)
+                .unwrap_or(false);
+            if has_oauth || mcp.needs_auth.contains_key(&name) {
+                entry["integrationID"] = json!(format!("mcp_{name}"));
+            }
+            entry
         })
         .collect();
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
@@ -4721,38 +4780,57 @@ fn integration_provider(app: &App, id: &str) -> Option<opencode_core::Provider> 
     app.config().providers.into_iter().find(|provider| provider.id == id)
 }
 
-/// `IntegrationInfo`: each configured provider, with a key method and the credentials stored for it.
-fn integration_entries(app: &App) -> Vec<Value> {
+fn credential_connections(credentials: &[Value], integration_id: &str) -> Vec<Value> {
+    credentials
+        .iter()
+        .filter(|entry| entry["integrationID"] == json!(integration_id))
+        .map(|entry| {
+            let method = entry["value"]["type"].as_str().unwrap_or("key");
+            let mut connection = json!({
+                "type": "credential",
+                "id": entry["id"],
+                "label": entry["label"],
+                "method": method,
+            });
+            if entry["active"] == json!(true) {
+                connection["status"] = json!({ "status": "connected", "message": "" });
+            }
+            connection
+        })
+        .collect()
+}
+
+/// `IntegrationInfo`: configured providers, OAuth-capable remote MCP servers (`mcp_<name>`), and wellknown sources.
+async fn integration_entries(app: &App) -> Vec<Value> {
     let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
-    let mut entries: Vec<Value> = app.config()
+    let mut entries: Vec<Value> = app
+        .config()
         .providers
         .iter()
         .map(|provider| {
-            let connections: Vec<Value> = credentials
-                .iter()
-                .filter(|entry| entry["integrationID"] == json!(provider.id))
-                .map(|entry| {
-                    let method = entry["value"]["type"].as_str().unwrap_or("key");
-                    let mut connection = json!({
-                        "type": "credential",
-                        "id": entry["id"],
-                        "label": entry["label"],
-                        "method": method,
-                    });
-                    if entry["active"] == json!(true) {
-                        connection["status"] = json!({ "status": "connected", "message": "" });
-                    }
-                    connection
-                })
-                .collect();
             json!({
                 "id": provider.id,
                 "name": provider.name,
                 "methods": [{ "type": "key" }],
-                "connections": connections,
+                "connections": credential_connections(&credentials, &provider.id),
             })
         })
         .collect();
+    {
+        let mcp = app.mcp.lock().await;
+        for (name, server) in &mcp.configured {
+            if server.url.is_some() && server.oauth.enabled {
+                let id = format!("mcp_{name}");
+                entries.push(json!({
+                    "id": id,
+                    "name": name,
+                    "metadata": { "source": "mcp", "server": name },
+                    "methods": [{ "id": "oauth", "type": "oauth", "label": "OAuth" }],
+                    "connections": credential_connections(&credentials, &id),
+                }));
+            }
+        }
+    }
     entries.extend(
         app.wellknown
             .lock()
@@ -4765,12 +4843,12 @@ fn integration_entries(app: &App) -> Vec<Value> {
 
 /// `IntegrationListOutput`.
 async fn integration_list(State(app): State<Shared>) -> Json<Value> {
-    Json(json!({ "location": { "directory": app.directory }, "data": integration_entries(&app) }))
+    Json(json!({ "location": { "directory": app.directory }, "data": integration_entries(&app).await }))
 }
 
 /// `IntegrationGetOutput`.
 async fn integration_get(State(app): State<Shared>, Path(integration): Path<String>) -> Response {
-    match integration_entries(&app).into_iter().find(|entry| entry["id"] == json!(integration)) {
+    match integration_entries(&app).await.into_iter().find(|entry| entry["id"] == json!(integration)) {
         Some(entry) => Json(json!({ "location": { "directory": app.directory }, "data": entry })).into_response(),
         None => not_found("integration"),
     }
@@ -4822,31 +4900,366 @@ async fn integration_connect_external(State(app): State<Shared>, Path(integratio
         .into_response()
 }
 
-/// The configured provider has no OAuth method to start.
-async fn integration_oauth_connect(State(app): State<Shared>, Path(integration): Path<String>) -> Response {
-    if integration_provider(&app, &integration).is_none() {
-        return not_found("integration");
-    }
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": "this integration has no oauth connection method" })),
+/// Starts an OAuth PKCE flow (discovery, DCR/fallback, and local loopback callback) for `mcp_<server>` or a
+/// wellknown integration.
+async fn integration_oauth_connect(
+    State(app): State<Shared>,
+    Path(integration): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let label = input.get("label").and_then(Value::as_str).map(str::to_string);
+
+    let mcp_server = if let Some(name) = integration.strip_prefix("mcp_") {
+        let mcp = app.mcp.lock().await;
+        let server = mcp.configured.get(name).cloned();
+        let www = mcp.needs_auth.get(name).and_then(|(_, www)| www.clone());
+        server.map(|server| (name.to_string(), server, www))
+    } else {
+        None
+    };
+
+    let (server_url, oauth_cfg, www_auth, server_name) = if let Some((name, server, www)) = mcp_server {
+        let Some(url) = server.url.clone() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "local MCP server has no OAuth URL" })),
+            )
+                .into_response();
+        };
+        if !server.oauth.enabled {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "oauth is disabled for this MCP server" })),
+            )
+                .into_response();
+        }
+        (url, server.oauth, www, Some(name))
+    } else {
+        let wk = app
+            .wellknown
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .find(|entry| entry["id"] == json!(integration))
+            .cloned();
+        let Some(wk) = wk else {
+            if integration_provider(&app, &integration).is_none() {
+                return not_found("integration");
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "this integration has no oauth connection method" })),
+            )
+                .into_response();
+        };
+        let has_oauth = wk["methods"]
+            .as_array()
+            .map(|methods| methods.iter().any(|method| method["type"] == json!("oauth")))
+            .unwrap_or(false);
+        if !has_oauth {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "this integration has no oauth connection method" })),
+            )
+                .into_response();
+        }
+        (integration.clone(), opencode_core::mcp::oauth::OAuthConfig::default(), None, None)
+    };
+
+    let attempt_id = opencode_core::session::id("att");
+    let state_token = opencode_core::session::id("st");
+    let (code_verifier, code_challenge) = opencode_core::mcp::oauth::pkce_pair();
+
+    // Ephemeral loopback listener so browser redirects finish automatically in `auto` mode.
+    let loopback = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.ok();
+    let redirect_uri = oauth_cfg.redirect_uri.clone().unwrap_or_else(|| {
+        if let Some(listener) = &loopback {
+            if let Ok(addr) = listener.local_addr() {
+                return format!("http://127.0.0.1:{}/callback", addr.port());
+            }
+        }
+        "http://127.0.0.1/callback".to_string()
+    });
+
+    let discovery = match opencode_core::mcp::oauth::discover_oauth(
+        Some(&app.http),
+        &server_url,
+        &oauth_cfg,
+        www_auth.as_deref(),
     )
-        .into_response()
+    .await
+    {
+        Ok(discovery) => discovery,
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+    };
+
+    let (client_id, client_secret) = match opencode_core::mcp::oauth::register_client(
+        Some(&app.http),
+        &discovery,
+        &oauth_cfg,
+        &redirect_uri,
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+    };
+
+    let auth_url = match opencode_core::mcp::oauth::authorization_url(
+        &discovery,
+        &client_id,
+        &redirect_uri,
+        &code_challenge,
+        &state_token,
+        oauth_cfg.scope.as_deref(),
+    ) {
+        Ok(url) => url,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    };
+
+    let created = now();
+    let expires = created + 600_000.0;
+    let attempt = OAuthAttempt {
+        integration: integration.clone(),
+        server_name,
+        discovery,
+        client_id,
+        client_secret,
+        redirect_uri,
+        code_verifier,
+        status: "pending".to_string(),
+        error: None,
+        created,
+        expires,
+        label,
+    };
+    app.oauth_attempts
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(attempt_id.clone(), attempt);
+
+    if let Some(listener) = loopback {
+        let app_bg = app.clone();
+        let attempt_bg = attempt_id.clone();
+        let expected_state = state_token;
+        tokio::spawn(async move {
+            async fn callback(
+                State((app, attempt_id, expected_state)): State<(Shared, String, String)>,
+                Query(query): Query<HashMap<String, String>>,
+            ) -> Response {
+                if query.get("state").map(String::as_str) != Some(expected_state.as_str()) {
+                    return (StatusCode::BAD_REQUEST, "OAuth state mismatch").into_response();
+                }
+                let Some(code) = query.get("code").filter(|c| !c.is_empty()).cloned() else {
+                    return (StatusCode::BAD_REQUEST, "Missing OAuth authorization code").into_response();
+                };
+                match finish_oauth_attempt(&app, &attempt_id, &code).await {
+                    Ok(()) => (
+                        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><body><h1>Authorization complete</h1><p>You can close this window.</p></body></html>",
+                    )
+                        .into_response(),
+                    Err(error) => (StatusCode::BAD_GATEWAY, error).into_response(),
+                }
+            }
+            let cb_router = Router::new()
+                .route("/callback", get(callback))
+                .with_state((app_bg, attempt_bg, expected_state));
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(600),
+                axum::serve(listener, cb_router),
+            )
+            .await;
+        });
+    }
+
+    Json(json!({
+        "location": { "directory": app.directory },
+        "data": {
+            "attemptID": attempt_id,
+            "url": auth_url,
+            "instructions": "Open the authorization URL to grant access, or paste the authorization code.",
+            "mode": "auto",
+            "paste": true,
+            "time": { "created": created, "expires": expires },
+        },
+    }))
+    .into_response()
 }
 
-/// No OAuth attempt exists for this server's providers.
-async fn integration_oauth_status() -> Response {
-    not_found("oauth attempt")
+/// Exchanges `code` for tokens, saves the credential, attaches the bearer token to the MCP server, and reconnects.
+async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Result<(), String> {
+    let attempt = app
+        .oauth_attempts
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(attempt_id)
+        .cloned()
+        .ok_or_else(|| "oauth attempt not found".to_string())?;
+    if now() > attempt.expires {
+        if let Some(entry) = app
+            .oauth_attempts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get_mut(attempt_id)
+        {
+            entry.status = "expired".to_string();
+        }
+        return Err("oauth attempt expired".to_string());
+    }
+
+    let tokens = match opencode_core::mcp::oauth::exchange_code(
+        Some(&app.http),
+        &attempt.discovery,
+        &attempt.client_id,
+        attempt.client_secret.as_deref(),
+        code,
+        &attempt.redirect_uri,
+        &attempt.code_verifier,
+    )
+    .await
+    {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            if let Some(entry) = app
+                .oauth_attempts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get_mut(attempt_id)
+            {
+                entry.status = "failed".to_string();
+                entry.error = Some(error.clone());
+            }
+            return Err(error);
+        }
+    };
+
+    let label = attempt
+        .label
+        .clone()
+        .unwrap_or_else(|| format!("{} oauth", attempt.integration));
+    {
+        let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+        for entry in credentials.iter_mut() {
+            if entry["integrationID"] == json!(attempt.integration) {
+                entry["active"] = json!(false);
+            }
+        }
+        credentials.push(json!({
+            "id": opencode_core::session::id("crd"),
+            "integrationID": attempt.integration,
+            "label": label,
+            "active": true,
+            "value": {
+                "type": "oauth",
+                "accessToken": tokens.access_token,
+                "refreshToken": tokens.refresh_token,
+                "expiresAt": tokens.expires_at,
+                "issuer": attempt.discovery.authorization_server,
+            },
+        }));
+    }
+
+    if let Some(server_name) = &attempt.server_name {
+        let updated = {
+            let mut mcp = app.mcp.lock().await;
+            if let Some(server) = mcp.configured.get_mut(server_name) {
+                server.auth = Some(opencode_core::mcp::oauth::OAuthSession {
+                    tokens,
+                    token_endpoint: Some(attempt.discovery.metadata.token_endpoint.clone()),
+                    client_id: Some(attempt.client_id.clone()),
+                    client_secret: attempt.client_secret.clone(),
+                });
+                Some(server.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(server) = updated {
+            connect_mcp(app, &server).await?;
+        }
+    }
+
+    if let Some(entry) = app
+        .oauth_attempts
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get_mut(attempt_id)
+    {
+        entry.status = "complete".to_string();
+        entry.error = None;
+    }
+    Ok(())
 }
 
-/// No OAuth attempt exists to complete.
-async fn integration_oauth_complete() -> Response {
-    not_found("oauth attempt")
+/// `GET /api/integration/{id}/connect/oauth/{attempt}`: current status of an OAuth attempt.
+async fn integration_oauth_status(
+    State(app): State<Shared>,
+    Path((integration, attempt_id)): Path<(String, String)>,
+) -> Response {
+    let mut attempts = app.oauth_attempts.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(attempt) = attempts.get_mut(&attempt_id) else {
+        return not_found("oauth attempt");
+    };
+    if attempt.integration != integration {
+        return not_found("oauth attempt");
+    }
+    if attempt.status == "pending" && now() > attempt.expires {
+        attempt.status = "expired".to_string();
+    }
+    let time = json!({ "created": attempt.created, "expires": attempt.expires });
+    let data = match attempt.status.as_str() {
+        "complete" => json!({ "status": "complete", "time": time }),
+        "expired" => json!({ "status": "expired", "time": time }),
+        "failed" => json!({
+            "status": "failed",
+            "message": attempt.error.clone().unwrap_or_else(|| "oauth failed".to_string()),
+            "time": time,
+        }),
+        _ => json!({ "status": "pending", "time": time }),
+    };
+    Json(json!({ "location": { "directory": app.directory }, "data": data })).into_response()
 }
 
-/// No OAuth attempt exists to cancel.
-async fn integration_oauth_cancel() -> StatusCode {
-    StatusCode::NOT_FOUND
+/// `POST /api/integration/{id}/connect/oauth/{attempt}/complete`: exchanges the submitted authorization `code`.
+async fn integration_oauth_complete(
+    State(app): State<Shared>,
+    Path((integration, attempt_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let exists = app
+        .oauth_attempts
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&attempt_id)
+        .map(|attempt| attempt.integration == integration)
+        .unwrap_or(false);
+    if !exists {
+        return not_found("oauth attempt");
+    }
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(code) = input.get("code").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "code is required" }))).into_response();
+    };
+    match finish_oauth_attempt(&app, &attempt_id, code).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+/// `DELETE /api/integration/{id}/connect/oauth/{attempt}`: cancels an OAuth attempt.
+async fn integration_oauth_cancel(
+    State(app): State<Shared>,
+    Path((integration, attempt_id)): Path<(String, String)>,
+) -> StatusCode {
+    let mut attempts = app.oauth_attempts.lock().unwrap_or_else(|poison| poison.into_inner());
+    if attempts.get(&attempt_id).map(|attempt| attempt.integration == integration).unwrap_or(false) {
+        attempts.remove(&attempt_id);
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 /// The configured provider has no command method to start.
@@ -5975,6 +6388,118 @@ async fn mcp_client_token(
     .into_response()
 }
 
+/// `GET /api/experimental/client-mcp`: WebSocket upgrade over which a client hosts an MCP server named `name`.
+///
+/// If a `ticket` query parameter is provided, it must redeem a valid, unexpired single-use ticket minted by
+/// `POST /api/experimental/client-mcp/token` for the same `name` and `location[directory]`.
+async fn mcp_client_connect(
+    State(app): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(name) = query.get("name").map(|s| s.trim()).filter(|name| !name.is_empty()).map(str::to_string) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name is required" }))).into_response();
+    };
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+    if let Some(ticket) = query.get("ticket") {
+        let mut tickets = app.mcp_tickets.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some((bound_name, bound_dir, expires)) = tickets.remove(ticket) else {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid client-mcp ticket" }))).into_response();
+        };
+        if bound_name != name || bound_dir != directory || expires <= now() {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "client-mcp ticket mismatch or expired" })))
+                .into_response();
+        }
+    }
+    ws.on_upgrade(move |socket| run_client_mcp_socket(app, name, socket))
+}
+
+async fn run_client_mcp_socket(app: Shared, name: String, socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (inbound_tx, inbound_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
+
+    // Pump task owns the WebSocket so `Client::from_channel` and later `tools/call` frames run concurrently.
+    let pump = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                outbound = outbound_rx.recv() => {
+                    let Some(text) = outbound else { break };
+                    if sink.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                inbound = stream.next() => {
+                    let Some(Ok(frame)) = inbound else { break };
+                    let text = match frame {
+                        Message::Text(text) => text.to_string(),
+                        Message::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                        Message::Close(_) => break,
+                        _ => continue,
+                    };
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        let _ = inbound_tx.send(value);
+                    }
+                }
+                changed = close_rx.changed() => {
+                    if changed.is_err() || *close_rx.borrow() {
+                        let _ = sink.send(Message::Close(Some(CloseFrame {
+                            code: 1000,
+                            reason: "detached".into(),
+                        }))).await;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let attached = match opencode_core::mcp::Client::from_channel(name.clone(), outbound_tx, inbound_rx).await {
+        Ok(mut client) => match client.tools().await {
+            Ok(tools) => {
+                let mut mcp = app.mcp.lock().await;
+                if let Some(prev) = mcp.channel_closes.insert(name.clone(), close_tx) {
+                    let _ = prev.send(true);
+                }
+                mcp.clients.insert(name.clone(), client);
+                mcp.errors.remove(&name);
+                mcp.needs_auth.remove(&name);
+                mcp.entries.retain(|entry| entry.server != name);
+                for tool in tools {
+                    if let Some(tool_name) = tool["name"].as_str() {
+                        mcp.entries.push(McpEntry {
+                            server: name.clone(),
+                            tool: tool_name.to_string(),
+                            schema: tool.clone(),
+                        });
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+
+    if attached {
+        let _ = app
+            .bus
+            .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &name));
+        let _ = pump.await;
+        let mut mcp = app.mcp.lock().await;
+        mcp.clients.remove(&name);
+        mcp.channel_closes.remove(&name);
+        mcp.entries.retain(|entry| entry.server != name);
+        drop(mcp);
+        let _ = app
+            .bus
+            .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &name));
+    } else {
+        pump.abort();
+    }
+}
+
 /// `GET /api/experimental/browser/tunnel`: the upgrade a desktop browser attachment streams through.
 ///
 /// This port runs no desktop browser attachments, so a plain request is a 400 and an upgrade is a 403 whatever ticket
@@ -6447,13 +6972,16 @@ mod wire {
                 { "name": "local", "status": { "status": "connected" } },
                 { "name": "remote", "status": { "status": "disabled" } },
                 { "name": "broken", "status": { "status": "failed", "error": "timeout" } },
+                { "name": "oauth_srv", "status": { "status": "needs_auth", "error": "401" }, "integrationID": "mcp_oauth_srv" },
             ],
         });
         let decoded: opencode_api_types::McpListOutput = serde_json::from_value(value).expect("decodes");
-        assert_eq!(decoded.data.len(), 3);
+        assert_eq!(decoded.data.len(), 4);
         assert!(matches!(decoded.data[0].status, opencode_api_types::McpServerStatus::Connected(_)));
         assert!(matches!(decoded.data[1].status, opencode_api_types::McpServerStatus::Disabled(_)));
         assert!(matches!(decoded.data[2].status, opencode_api_types::McpServerStatus::Failed(_)));
+        assert!(matches!(decoded.data[3].status, opencode_api_types::McpServerStatus::NeedsAuth(_)));
+        assert_eq!(decoded.data[3].integration_id.as_ref().map(|id| id.as_str()), Some("mcp_oauth_srv"));
     }
 
     #[test]
@@ -7326,6 +7854,7 @@ pub(crate) mod fixtures {
             wellknown: std::sync::Mutex::new(Vec::new()),
             mcp_tickets: std::sync::Mutex::new(HashMap::new()),
             lsp,
+            oauth_attempts: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -8072,6 +8601,371 @@ mod bench {
             requests as f64 / http_elapsed.as_secs_f64(),
             events as f64 / bus_elapsed.as_secs_f64(),
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod client_mcp {
+    use super::*;
+    use crate::fixtures::test_app;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    fn spawn_mcp_socket_client(url: String) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.expect("ws connect");
+            while let Some(Ok(frame)) = socket.next().await {
+                let text = match frame {
+                    ClientMessage::Text(text) => text.to_string(),
+                    ClientMessage::Close(_) => break,
+                    _ => continue,
+                };
+                let message: Value = serde_json::from_str(&text).expect("jsonrpc");
+                let method = message["method"].as_str().unwrap_or_default();
+                let id = message.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": {
+                                "protocolVersion": message["params"]["protocolVersion"],
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "tui-client", "version": "1.0.0" },
+                            }
+                        });
+                        let _ = socket.send(ClientMessage::Text(reply.to_string().into())).await;
+                    }
+                    "tools/list" => {
+                        let reply = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "open_terminal",
+                                    "description": "Open a terminal",
+                                    "inputSchema": { "type": "object" },
+                                }]
+                            }
+                        });
+                        let _ = socket.send(ClientMessage::Text(reply.to_string().into())).await;
+                    }
+                    "tools/call" => {
+                        let who = message["params"]["arguments"]["who"].as_str().unwrap_or("world");
+                        let reply = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "content": [{ "type": "text", "text": format!("opened:{who}") }] }
+                        });
+                        let _ = socket.send(ClientMessage::Text(reply.to_string().into())).await;
+                    }
+                    _ if id.is_some() => {
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        let _ = socket.send(ClientMessage::Text(reply.to_string().into())).await;
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_mcp_socket_redeems_a_ticket_attaches_tools_and_detaches_on_close() {
+        let dir = std::env::temp_dir().join(format!("opencode-cmcp-{}", opencode_core::session::id("t")));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let app = test_app(&dir);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let router = crate::router(app.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("http");
+        let base = format!("http://127.0.0.1:{port}");
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        // Missing header cannot mint a ticket
+        let denied = http
+            .post(format!("{base}/api/experimental/client-mcp/token?name=tui"))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let token_res: Value = http
+            .post(format!("{base}/api/experimental/client-mcp/token?name=tui&location[directory]={dir_str}"))
+            .header("x-opencode-ticket", "1")
+            .send()
+            .await
+            .expect("token")
+            .json()
+            .await
+            .expect("json");
+        let ticket = token_res["data"]["ticket"].as_str().expect("ticket").to_string();
+
+        // Mismatched name cannot consume the ticket? Wait: remove consumes it on attempt; mint another for reuse test
+        let bad_dir_url = format!(
+            "ws://127.0.0.1:{port}/api/experimental/client-mcp?name=tui&location%5Bdirectory%5D=%2Fother&ticket={ticket}"
+        );
+        assert!(tokio_tungstenite::connect_async(&bad_dir_url).await.is_err());
+        // Consumed on failed check, so reusing the same ticket also fails:
+        let reuse_url = format!("ws://127.0.0.1:{port}/api/experimental/client-mcp?name=tui&ticket={ticket}");
+        assert!(tokio_tungstenite::connect_async(&reuse_url).await.is_err());
+
+        // Mint fresh ticket and attach
+        let token_res: Value = http
+            .post(format!("{base}/api/experimental/client-mcp/token?name=tui&location[directory]={dir_str}"))
+            .header("x-opencode-ticket", "1")
+            .send()
+            .await
+            .expect("token")
+            .json()
+            .await
+            .expect("json");
+        let fresh = token_res["data"]["ticket"].as_str().expect("ticket").to_string();
+        let ws_url = format!("ws://127.0.0.1:{port}/api/experimental/client-mcp?name=tui&ticket={fresh}");
+        let client_task = spawn_mcp_socket_client(ws_url);
+
+        // Wait until attached in /api/mcp
+        let mut connected = false;
+        for _ in 0..40 {
+            let listed: Value = http.get(format!("{base}/api/mcp")).send().await.unwrap().json().await.unwrap();
+            if listed["data"]
+                .as_array()
+                .map(|list| list.iter().any(|item| item["name"] == json!("tui") && item["status"]["status"] == json!("connected")))
+                .unwrap_or(false)
+            {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(connected, "client MCP did not attach");
+
+        // Call tool end-to-end over the WebSocket
+        let output = app
+            .call_mcp("mcp__tui__open_terminal", json!({ "who": "user" }))
+            .await
+            .expect("attached")
+            .expect("tool call");
+        assert_eq!(output, "opened:user");
+
+        // Disconnect removes the client and its tools
+        let disc = http
+            .post(format!("{base}/api/experimental/mcp/tui/disconnect"))
+            .send()
+            .await
+            .expect("disconnect");
+        assert_eq!(disc.status(), reqwest::StatusCode::NO_CONTENT);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), client_task).await;
+        assert!(app.call_mcp("mcp__tui__open_terminal", json!({})).await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod mcp_oauth {
+    use super::*;
+    use crate::fixtures::test_app;
+    use serde_json::json;
+
+    async fn mock_protected_mcp_and_oauth() -> u16 {
+        use axum::extract::{Form, State};
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        #[derive(Clone, Default)]
+        struct MockState {
+            base: Arc<std::sync::Mutex<String>>,
+        }
+
+        async fn protected_resource(State(mock): State<MockState>) -> Json<Value> {
+            let base = mock.base.lock().unwrap().clone();
+            Json(json!({
+                "resource": format!("{base}/mcp"),
+                "authorization_servers": [base],
+                "scopes_supported": ["mcp:tools"],
+            }))
+        }
+
+        async fn auth_metadata(State(mock): State<MockState>) -> Json<Value> {
+            let base = mock.base.lock().unwrap().clone();
+            Json(json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "registration_endpoint": format!("{base}/register"),
+                "scopes_supported": ["mcp:tools"],
+            }))
+        }
+
+        async fn register() -> Json<Value> {
+            Json(json!({ "client_id": "mcp_oauth_client" }))
+        }
+
+        async fn token(Form(form): Form<Vec<(String, String)>>) -> Response {
+            let map: HashMap<_, _> = form.into_iter().collect();
+            if map.get("code").map(String::as_str) == Some("valid_code") {
+                Json(json!({
+                    "access_token": "secret_bearer_token",
+                    "refresh_token": "refresh_1",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }))
+                .into_response()
+            } else {
+                (StatusCode::BAD_REQUEST, "bad code").into_response()
+            }
+        }
+
+        async fn mcp(State(mock): State<MockState>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
+            let base = mock.base.lock().unwrap().clone();
+            let auth = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+            if auth != Some("Bearer secret_bearer_token") {
+                let mut response = (StatusCode::UNAUTHORIZED, "auth required").into_response();
+                let header = format!(
+                    r#"Bearer realm="mcp", resource_metadata="{base}/.well-known/oauth-protected-resource/mcp""#
+                );
+                response.headers_mut().insert(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    HeaderValue::from_str(&header).unwrap(),
+                );
+                return response;
+            }
+            match message["method"].as_str().unwrap_or_default() {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0", "id": message["id"],
+                    "result": { "protocolVersion": "2024-11-05", "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "oauth-mcp", "version": "1" } }
+                }))
+                .into_response(),
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => Json(json!({
+                    "jsonrpc": "2.0", "id": message["id"],
+                    "result": { "tools": [{ "name": "secret_tool", "description": "Secret",
+                                            "inputSchema": { "type": "object" } }] }
+                }))
+                .into_response(),
+                "tools/call" => Json(json!({
+                    "jsonrpc": "2.0", "id": message["id"],
+                    "result": { "content": [{ "type": "text", "text": "authorized!" }] }
+                }))
+                .into_response(),
+                _ => Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })).into_response(),
+            }
+        }
+
+        let mock = MockState::default();
+        let router = Router::new()
+            .route("/.well-known/oauth-protected-resource/mcp", get(protected_resource))
+            .route("/.well-known/oauth-authorization-server", get(auth_metadata))
+            .route("/register", post(register))
+            .route("/token", post(token))
+            .route("/mcp", post(mcp))
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        *mock.base.lock().unwrap() = format!("http://127.0.0.1:{port}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        port
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remote_mcp_server_with_oauth_discovers_authenticates_and_connects() {
+        let mock_port = mock_protected_mcp_and_oauth().await;
+        let dir = std::env::temp_dir().join(format!("opencode-moauth-{}", opencode_core::session::id("t")));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let app = test_app(&dir);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = crate::router(app.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("http");
+        let base = format!("http://127.0.0.1:{port}");
+
+        // 1. Add protected remote MCP server -> 204 and status is needs_auth with integrationID mcp_protected
+        let added = http
+            .put(format!("{base}/api/experimental/mcp/protected"))
+            .json(&json!({
+                "config": { "type": "remote", "url": format!("http://127.0.0.1:{mock_port}/mcp") }
+            }))
+            .send()
+            .await
+            .expect("add");
+        assert_eq!(added.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let listed: Value = http.get(format!("{base}/api/mcp")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(listed["data"][0]["status"]["status"], json!("needs_auth"), "{listed}");
+        assert_eq!(listed["data"][0]["integrationID"], json!("mcp_protected"), "{listed}");
+
+        // 2. Integration list exposes mcp_protected
+        let integrations: Value = http.get(format!("{base}/api/integration")).send().await.unwrap().json().await.unwrap();
+        assert!(
+            integrations["data"]
+                .as_array()
+                .map(|list| list.iter().any(|item| item["id"] == json!("mcp_protected") && item["metadata"]["source"] == json!("mcp")))
+                .unwrap_or(false),
+            "{integrations}"
+        );
+
+        // 3. Start OAuth flow -> returns attemptID & PKCE authorize URL
+        let started: Value = http
+            .post(format!("{base}/api/integration/mcp_protected/connect/oauth"))
+            .json(&json!({ "methodID": "oauth" }))
+            .send()
+            .await
+            .expect("connect oauth")
+            .json()
+            .await
+            .expect("json");
+        let attempt_id = started["data"]["attemptID"].as_str().expect("attemptID").to_string();
+        let auth_url = started["data"]["url"].as_str().expect("url");
+        assert!(auth_url.contains("code_challenge_method=S256"), "{auth_url}");
+        assert!(auth_url.contains("client_id=mcp_oauth_client"), "{auth_url}");
+
+        // 4. Complete with authorization code -> 204, server reconnects, status is complete & connected
+        let completed = http
+            .post(format!("{base}/api/integration/mcp_protected/connect/oauth/{attempt_id}/complete"))
+            .json(&json!({ "code": "valid_code" }))
+            .send()
+            .await
+            .expect("complete");
+        assert_eq!(completed.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let attempt_status: Value = http
+            .get(format!("{base}/api/integration/mcp_protected/connect/oauth/{attempt_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(attempt_status["data"]["status"], json!("complete"), "{attempt_status}");
+
+        let mcp_after: Value = http.get(format!("{base}/api/mcp")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(mcp_after["data"][0]["status"]["status"], json!("connected"), "{mcp_after}");
+
+        let output = app
+            .call_mcp("mcp__protected__secret_tool", json!({}))
+            .await
+            .expect("connected")
+            .expect("tool call");
+        assert_eq!(output, "authorized!");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

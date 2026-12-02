@@ -3,6 +3,7 @@ pub mod config;
 pub mod event;
 pub mod lsp;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod message;
 pub mod provider;
 pub mod session;
