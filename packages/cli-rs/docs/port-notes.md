@@ -842,6 +842,43 @@ Tests:
 - `mcp::tests::talks_to_a_legacy_sse_server` (404/405 fallback -> `event: endpoint` -> SSE replies)
 - `mcp_remote::a_remote_mcp_server_is_added_connected_and_called` (`PUT /api/experimental/mcp/remote`, `GET /api/mcp`, `app.call_mcp`, `disconnect` -> `disabled`, `connect` -> `connected`, `DELETE`)
 
+## Persistent LSP and turn/server benchmarks
+
+`crates/core/src/lsp.rs` now runs a persistent `LspManager` caching live language server processes per
+`(root, language)` across edits and queries:
+
+- **Incremental sync**: `Client::sync_with_language` sends `textDocument/didOpen` once and `textDocument/didChange`
+  with an incremented `version` on subsequent edits/queries, avoiding cold-restarting the language server per edit.
+- **Diagnostics**: `diagnose_file` and `project_diagnostics` collect `textDocument/publishDiagnostics` (returning
+  immediately when `publishDiagnostics` arrives for the target file, even if empty) and fall back to LSP 3.17
+  `textDocument/diagnostic` only when the server advertised `diagnosticProvider` in `initialize`. `Client::read`
+  parses `Content-Length` case-insensitively and maps paths through `url::Url`.
+- **Queries**: `hover`, `definition`, `document_symbols` (hierarchical `DocumentSymbol` and flat `SymbolInformation`),
+  and `workspace_symbols` are exposed through `LspManager`, the read-only `lsp` tool (`tool::execute_with_lsp`), and
+  port-extension routes `GET /api/experimental/lsp`, `GET /api/experimental/lsp/diagnostics`, and
+  `POST /api/experimental/lsp/query`.
+
+### Hot-path optimizations & benchmarks
+
+- `crates/core/src/provider.rs` (`Lines::take`) and `crates/core/src/mcp.rs` (`SseBuffer::push`) now scan complete
+  lines in a single forward pass and perform one `drain(..start)` instead of allocating and `drain`-memmoving per line.
+- `crates/core/src/tool.rs` caches `definitions()` and shares one `OnceLock<reqwest::Client>` for `webfetch`.
+
+Measured (`cargo test --release ... -- --ignored --nocapture`):
+
+```
+opencode-api    sse decoder:     200,000 events in 10.15ms (19,708,653 events/s, 462.1 MB/s)
+opencode-core   provider stream: 100,000 deltas in 45.52ms (2,196,870 chunks/s, 107.7 MB/s)
+opencode-core   tools (1k tree): glob=3.44ms, grep=3.17ms
+opencode-core   sqlite store:    10k appends=539.56ms (18,533/s), 500-row page=984.11µs, walk 10k=17.52ms
+opencode-server server+bus:      5,000 GET /api/info in 431.97ms (11,575 req/s); 50,000 text.delta in 274.87ms (181,904/s)
+```
+
+Tests:
+
+- `lsp::tests::manager_reuses_client_for_diagnostics_hover_definition_and_symbols`
+- `lsp_queries::lsp_endpoints_and_tool_serve_diagnostics_hover_definition_and_symbols`
+
 ## Test rig
 
 ```sh

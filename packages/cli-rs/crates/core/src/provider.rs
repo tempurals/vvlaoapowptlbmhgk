@@ -80,12 +80,21 @@ pub struct Lines {
 }
 
 impl Lines {
+    /// Scans all complete lines in one forward pass and drains the consumed prefix once.
     fn take(&mut self, bytes: &[u8]) -> Vec<String> {
         self.pending.extend_from_slice(bytes);
         let mut out = Vec::new();
-        while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=newline).collect();
-            out.push(String::from_utf8_lossy(&line).trim().to_string());
+        let mut start = 0usize;
+        for (index, byte) in self.pending.iter().enumerate() {
+            if *byte == b'\n' {
+                let slice = &self.pending[start..index];
+                let trimmed = String::from_utf8_lossy(slice).trim().to_string();
+                out.push(trimmed);
+                start = index + 1;
+            }
+        }
+        if start > 0 {
+            self.pending.drain(..start);
         }
         out
     }
@@ -796,5 +805,42 @@ mod tests {
         provider.package = String::new();
         provider.base_url = "https://generativelanguage.googleapis.com/v1beta".into();
         assert_eq!(kind(&provider), Kind::Gemini);
+    }
+    #[test]
+    #[ignore = "benchmark"]
+    fn provider_stream_chunk_throughput() {
+        let mut payload = String::new();
+        for index in 0..100_000 {
+            payload.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"tok\"}}]}\n\n");
+            if index % 10_000 == 0 {
+                payload.push_str(": apix {\"usage\":{\"input\":10,\"output\":5}}\n\n");
+            }
+        }
+        payload.push_str("data: [DONE]\n\n");
+        let bytes = payload.as_bytes();
+        let mut lines = Lines::default();
+        let mut turn = Turn::new();
+        let mut deltas = 0usize;
+        let started = std::time::Instant::now();
+        for chunk in bytes.chunks(16 * 1024) {
+            for line in lines.take(chunk) {
+                if let Some(parsed) = openai_chunk(&line) {
+                    let done = parsed == Chunk::Done;
+                    turn.feed(parsed, &mut |_| deltas += 1);
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        let streamed = turn.finish(false);
+        eprintln!(
+            "provider stream: {deltas} deltas in {elapsed:?} ({:.0} chunks/s, {:.1} MB/s)",
+            deltas as f64 / elapsed.as_secs_f64(),
+            bytes.len() as f64 / elapsed.as_secs_f64() / 1_000_000.0
+        );
+        assert_eq!(deltas, 100_000);
+        assert_eq!(streamed.text.len(), 300_000);
     }
 }

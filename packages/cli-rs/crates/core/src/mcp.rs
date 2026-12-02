@@ -293,13 +293,18 @@ impl SseBuffer {
     fn push(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
         self.bytes.extend_from_slice(chunk);
         let mut events = Vec::new();
-        while let Some(index) = self.bytes.iter().position(|byte| *byte == b'\n') {
-            let mut raw = &self.bytes[..index];
+        let mut start = 0usize;
+        let len = self.bytes.len();
+        for index in 0..len {
+            if self.bytes[index] != b'\n' {
+                continue;
+            }
+            let mut raw = &self.bytes[start..index];
             if raw.ends_with(b"\r") {
                 raw = &raw[..raw.len() - 1];
             }
             let line = String::from_utf8_lossy(raw).into_owned();
-            self.bytes.drain(..=index);
+            start = index + 1;
             if line.is_empty() {
                 if !self.data.is_empty() {
                     events.push((self.event.take(), std::mem::take(&mut self.data)));
@@ -314,6 +319,9 @@ impl SseBuffer {
                 }
                 self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
             }
+        }
+        if start > 0 {
+            self.bytes.drain(..start);
         }
         events
     }

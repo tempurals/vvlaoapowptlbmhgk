@@ -6,6 +6,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
@@ -54,12 +55,18 @@ fn truncate(mut text: String) -> String {
 
 /// Tools that never change the project, which a session may run without asking.
 pub fn read_only(name: &str) -> bool {
-    matches!(name, "read" | "list" | "glob" | "grep" | "webfetch")
+    matches!(name, "read" | "list" | "glob" | "grep" | "webfetch" | "lsp")
 }
 
-/// The function definitions sent with a request.
+fn webfetch_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(crate::provider::client).clone()
+}
+
+/// The function definitions sent with a request (built once and cached).
 pub fn definitions() -> Value {
-    json!([
+    static DEFS: OnceLock<Value> = OnceLock::new();
+    DEFS.get_or_init(|| json!([
         {
             "type": "function",
             "function": {
@@ -166,8 +173,29 @@ pub fn definitions() -> Value {
                     "required": ["url"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "lsp",
+                "description": "Query the project's language server for diagnostics, hover docs, go-to-definition, document symbols, or workspace symbols.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "operation": {
+                            "type": "string",
+                            "enum": ["diagnostics", "hover", "definition", "documentSymbol", "workspaceSymbol"]
+                        },
+                        "path": { "type": "string", "description": "File path relative to the project root" },
+                        "line": { "type": "integer", "description": "1-based line number (for hover/definition)" },
+                        "character": { "type": "integer", "description": "1-based column number (for hover/definition)" },
+                        "query": { "type": "string", "description": "Symbol query (for workspaceSymbol)" }
+                    },
+                    "required": ["operation"]
+                }
+            }
         }
-    ])
+    ])).clone()
 }
 
 /// Resolves `path` inside `directory`, refusing `..` escapes and absolute paths from outside.
@@ -190,8 +218,13 @@ pub fn resolve(directory: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-/// Runs one call. `directory` is the session's project root.
+/// Runs one call using the shared persistent LSP manager. `directory` is the session's project root.
 pub async fn execute(call: &Call, directory: &Path) -> Outcome {
+    execute_with_lsp(call, directory, &crate::lsp::shared()).await
+}
+
+/// Runs one call against an explicit `LspManager`.
+pub async fn execute_with_lsp(call: &Call, directory: &Path, lsp: &crate::lsp::LspManager) -> Outcome {
     let string = |key: &str| call.arguments.get(key).and_then(Value::as_str).map(str::to_string);
     match call.name.as_str() {
         "read" => {
@@ -284,8 +317,17 @@ pub async fn execute(call: &Call, directory: &Path) -> Outcome {
                     let edited = text.replacen(&old, &new, 1);
                     match tokio::fs::write(&resolved, edited.as_bytes()).await {
                         Ok(()) => {
-                            let diagnostics = crate::lsp::diagnose(directory, &resolved, &edited).await;
-                            Outcome::ok(format!("edited {path}{}", diagnostics.unwrap_or_default()))
+                            let diags = lsp.diagnose_file(directory, &resolved, &edited).await;
+                            let suffix = if diags.is_empty() {
+                                String::new()
+                            } else {
+                                let mut out = String::from("\n\ndiagnostics:\n");
+                                for d in diags {
+                                    out.push_str(&format!("{}: {}: {}\n", d.line, d.severity, d.message));
+                                }
+                                out
+                            };
+                            Outcome::ok(format!("edited {path}{suffix}"))
                         }
                         Err(error) => Outcome::failed(format!("{path}: {error}")),
                     }
@@ -327,7 +369,7 @@ pub async fn execute(call: &Call, directory: &Path) -> Outcome {
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return Outcome::failed("webfetch needs an http(s) url");
             }
-            match crate::provider::client().get(&url).timeout(std::time::Duration::from_secs(30)).send().await {
+            match webfetch_client().get(&url).timeout(std::time::Duration::from_secs(30)).send().await {
                 Ok(response) => {
                     let status = response.status();
                     match response.text().await {
@@ -339,7 +381,100 @@ pub async fn execute(call: &Call, directory: &Path) -> Outcome {
                 Err(error) => Outcome::failed(error.to_string()),
             }
         }
+        "lsp" => execute_lsp(call, directory, lsp).await,
         other => Outcome::failed(format!("unknown tool: {other}")),
+    }
+}
+
+async fn execute_lsp(call: &Call, directory: &Path, lsp: &crate::lsp::LspManager) -> Outcome {
+    let Some(operation) = call.arguments.get("operation").and_then(Value::as_str) else {
+        return Outcome::failed("lsp needs an operation");
+    };
+    let path_arg = call.arguments.get("path").and_then(Value::as_str);
+    let line = call.arguments.get("line").and_then(Value::as_u64).unwrap_or(1);
+    let character = call.arguments.get("character").and_then(Value::as_u64).unwrap_or(1);
+    let query = call.arguments.get("query").and_then(Value::as_str).unwrap_or_default();
+
+    let resolved = match path_arg {
+        Some(path) if !path.trim().is_empty() => match resolve(directory, path) {
+            Ok(resolved) => Some(resolved),
+            Err(error) => return Outcome::failed(error),
+        },
+        _ => None,
+    };
+
+    match operation {
+        "diagnostics" => {
+            let diagnostics = match resolved.as_deref() {
+                Some(file) => match tokio::fs::read_to_string(file).await {
+                    Ok(text) => lsp.diagnose_file(directory, file, &text).await,
+                    Err(error) => return Outcome::failed(format!("{}: {error}", file.display())),
+                },
+                None => lsp.project_diagnostics(directory, 64).await,
+            };
+            if diagnostics.is_empty() {
+                return Outcome::ok("no diagnostics");
+            }
+            let lines: Vec<String> = diagnostics
+                .into_iter()
+                .map(|d| format!("{}:{}:{}: {}: {}", d.file, d.line, d.column, d.severity, d.message))
+                .collect();
+            Outcome::ok(lines.join("\n"))
+        }
+        "hover" => {
+            let Some(file) = resolved.as_deref() else {
+                return Outcome::failed("lsp hover needs a path");
+            };
+            match lsp.hover(directory, file, line, character).await {
+                Ok(Some(text)) => Outcome::ok(text),
+                Ok(None) => Outcome::ok("no hover information"),
+                Err(error) => Outcome::failed(error),
+            }
+        }
+        "definition" => {
+            let Some(file) = resolved.as_deref() else {
+                return Outcome::failed("lsp definition needs a path");
+            };
+            match lsp.definition(directory, file, line, character).await {
+                Ok(locations) if locations.is_empty() => Outcome::ok("no definition found"),
+                Ok(locations) => Outcome::ok(
+                    locations
+                        .into_iter()
+                        .map(|loc| format!("{}:{}:{}", loc.file, loc.line, loc.column))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                Err(error) => Outcome::failed(error),
+            }
+        }
+        "documentSymbol" => {
+            let Some(file) = resolved.as_deref() else {
+                return Outcome::failed("lsp documentSymbol needs a path");
+            };
+            match lsp.document_symbols(directory, file).await {
+                Ok(symbols) if symbols.is_empty() => Outcome::ok("no symbols found"),
+                Ok(symbols) => Outcome::ok(
+                    symbols
+                        .into_iter()
+                        .map(|sym| format!("{} ({}) {}:{}:{}", sym.name, sym.kind, sym.file, sym.line, sym.column))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                Err(error) => Outcome::failed(error),
+            }
+        }
+        "workspaceSymbol" => match lsp.workspace_symbols(directory, resolved.as_deref(), query).await {
+            Ok(symbols) if symbols.is_empty() => Outcome::ok("no symbols found"),
+            Ok(symbols) => Outcome::ok(
+                symbols
+                    .into_iter()
+                    .map(|sym| format!("{} ({}) {}:{}:{}", sym.name, sym.kind, sym.file, sym.line, sym.column))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Err(error) => Outcome::failed(error),
+        },
+        other => Outcome::failed(format!("unsupported lsp operation: {other}")),
     }
 }
 
@@ -517,5 +652,35 @@ mod tests {
     fn glob_translates_double_star() {
         assert_eq!(glob_to_regex("src/**/*.rs"), "^src/(?:[^/]*/)*[^/]*\\.rs$");
         assert_eq!(glob_to_regex("*.md"), "^[^/]*\\.md$");
+    }
+    /// Benchmark: `walk` + `glob` + `grep` over a 1,000-file project tree. Run with
+    /// `cargo test --release -p opencode-core tool_grep_and_glob_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn tool_grep_and_glob_throughput() {
+        let dir = tempdir();
+        for group in 0..20 {
+            let sub = dir.join(format!("pkg_{group}/src"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for file in 0..50 {
+                let body = if file == 0 {
+                    "pub fn needle_target() -> i32 { 42 }\n"
+                } else {
+                    "pub fn filler() -> i32 { 1 }\n"
+                };
+                std::fs::write(sub.join(format!("mod_{file}.rs")), body).unwrap();
+            }
+        }
+        let glob_start = std::time::Instant::now();
+        let files = glob_match(&dir, "**/*.rs", 2000).unwrap();
+        let glob_elapsed = glob_start.elapsed();
+        assert_eq!(files.len(), 1000);
+
+        let grep_start = std::time::Instant::now();
+        let hits = grep(&dir, &dir, "needle_target", Some("*.rs"), 200).unwrap();
+        let grep_elapsed = grep_start.elapsed();
+        assert_eq!(hits.len(), 20);
+        eprintln!("tool bench (1000 files): glob={glob_elapsed:?}, grep={grep_elapsed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -254,7 +254,7 @@ pub async fn run(
                         Err(error) => opencode_core::tool::Outcome { output: String::new(), error: Some(error) },
                     }
                 } else {
-                    tool::execute(&call, Path::new(&app.directory)).await
+                    tool::execute_with_lsp(&call, Path::new(&app.directory), &app.lsp).await
                 }
             };
 

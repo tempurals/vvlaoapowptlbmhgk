@@ -112,6 +112,8 @@ pub(crate) struct App {
     pub(crate) wellknown: std::sync::Mutex<Vec<Value>>,
     /// MCP client tickets, by ticket: the client name, the directory it is scoped to, and its expiry.
     pub(crate) mcp_tickets: std::sync::Mutex<HashMap<String, (String, String, f64)>>,
+    /// Persistent language server manager shared between tools and `/api/experimental/lsp/*`.
+    pub(crate) lsp: Arc<opencode_core::lsp::LspManager>,
 }
 
 /// How much raw output a terminal keeps for replay.
@@ -309,6 +311,7 @@ async fn main() -> std::io::Result<()> {
         space_subscriptions: std::sync::Mutex::new(HashMap::new()),
         wellknown: std::sync::Mutex::new(Vec::new()),
         mcp_tickets: std::sync::Mutex::new(HashMap::new()),
+        lsp: opencode_core::lsp::shared(),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -546,6 +549,9 @@ fn router(app: Shared) -> Router {
             axum::routing::post(mcp_client_token),
         )
         .route("/api/experimental/browser/tunnel", get(browser_tunnel))
+        .route("/api/experimental/lsp", get(lsp_status))
+        .route("/api/experimental/lsp/diagnostics", get(lsp_diagnostics))
+        .route("/api/experimental/lsp/query", axum::routing::post(lsp_query))
         .route("/api/experimental/usage/limits", get(usage_limits))
         .route("/api/experimental/flag", get(flag_get))
         .route("/api/experimental/config", axum::routing::patch(config_update))
@@ -6285,6 +6291,122 @@ fn detach_pty(app: &App, pty: &str, attachment: &str) {
     }
 }
 
+/// `GET /api/experimental/lsp`: configured and running language servers for this location.
+async fn lsp_status(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+    let servers = app.lsp.status(std::path::Path::new(&directory)).await;
+    Json(json!({ "location": { "directory": directory }, "data": { "servers": servers } }))
+}
+
+/// `GET /api/experimental/lsp/diagnostics`: structured diagnostics for one `path`, or the whole project.
+async fn lsp_diagnostics(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+    let root = std::path::Path::new(&directory);
+    let diagnostics = match query.get("path").map(String::as_str).filter(|path| !path.trim().is_empty()) {
+        Some(path) => {
+            let resolved = match opencode_core::tool::resolve(root, path) {
+                Ok(resolved) => resolved,
+                Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+            };
+            let text = match tokio::fs::read_to_string(&resolved).await {
+                Ok(text) => text,
+                Err(error) => return (StatusCode::NOT_FOUND, Json(json!({ "error": error.to_string() }))).into_response(),
+            };
+            app.lsp.diagnose_file(root, &resolved, &text).await
+        }
+        None => app.lsp.project_diagnostics(root, 64).await,
+    };
+    Json(json!({ "location": { "directory": directory }, "data": { "diagnostics": diagnostics } })).into_response()
+}
+
+/// `POST /api/experimental/lsp/query`: runs `diagnostics`, `hover`, `definition`, `documentSymbol`, or `workspaceSymbol`.
+async fn lsp_query(
+    State(app): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+    let root = std::path::Path::new(&directory);
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let Some(operation) = input.get("operation").and_then(Value::as_str) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "operation is required" }))).into_response();
+    };
+    let line = input.get("line").and_then(Value::as_u64).unwrap_or(1);
+    let character = input.get("character").and_then(Value::as_u64).unwrap_or(1);
+    let search = input.get("query").and_then(Value::as_str).unwrap_or_default();
+    let resolved = match input.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty()) {
+        Some(path) => match opencode_core::tool::resolve(root, path) {
+            Ok(resolved) => Some(resolved),
+            Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+        },
+        None => None,
+    };
+
+    match operation {
+        "diagnostics" => {
+            let diagnostics = match resolved.as_deref() {
+                Some(file) => match tokio::fs::read_to_string(file).await {
+                    Ok(text) => app.lsp.diagnose_file(root, file, &text).await,
+                    Err(error) => {
+                        return (StatusCode::NOT_FOUND, Json(json!({ "error": error.to_string() }))).into_response()
+                    }
+                },
+                None => app.lsp.project_diagnostics(root, 64).await,
+            };
+            Json(json!({ "location": { "directory": directory }, "data": { "diagnostics": diagnostics } }))
+                .into_response()
+        }
+        "hover" => {
+            let Some(file) = resolved.as_deref() else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path is required" }))).into_response();
+            };
+            match app.lsp.hover(root, file, line, character).await {
+                Ok(contents) => {
+                    Json(json!({ "location": { "directory": directory }, "data": { "contents": contents } }))
+                        .into_response()
+                }
+                Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+            }
+        }
+        "definition" => {
+            let Some(file) = resolved.as_deref() else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path is required" }))).into_response();
+            };
+            match app.lsp.definition(root, file, line, character).await {
+                Ok(locations) => {
+                    Json(json!({ "location": { "directory": directory }, "data": { "locations": locations } }))
+                        .into_response()
+                }
+                Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+            }
+        }
+        "documentSymbol" => {
+            let Some(file) = resolved.as_deref() else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path is required" }))).into_response();
+            };
+            match app.lsp.document_symbols(root, file).await {
+                Ok(symbols) => {
+                    Json(json!({ "location": { "directory": directory }, "data": { "symbols": symbols } }))
+                        .into_response()
+                }
+                Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+            }
+        }
+        "workspaceSymbol" => match app.lsp.workspace_symbols(root, resolved.as_deref(), search).await {
+            Ok(symbols) => {
+                Json(json!({ "location": { "directory": directory }, "data": { "symbols": symbols } }))
+                    .into_response()
+            }
+            Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+        },
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("unsupported lsp operation: {other}") })),
+        )
+            .into_response(),
+    }
+}
+
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{what} not found") }))).into_response()
 }
@@ -7161,8 +7283,12 @@ mod wire {
 pub(crate) mod fixtures {
     use super::*;
 
-    /// An app over `directory` with `config`; every in-memory registry starts empty.
-    pub(crate) fn test_app_with(directory: &std::path::Path, config: opencode_core::Config) -> Shared {
+    /// An app over `directory` with `config` and an explicit `LspManager`.
+    pub(crate) fn test_app_with_lsp(
+        directory: &std::path::Path,
+        config: opencode_core::Config,
+        lsp: Arc<opencode_core::lsp::LspManager>,
+    ) -> Shared {
         let (bus, _) = tokio::sync::broadcast::channel(512);
         Arc::new(App {
             store: Store::open(directory.join("sessions.db")).expect("store"),
@@ -7199,7 +7325,12 @@ pub(crate) mod fixtures {
             space_subscriptions: std::sync::Mutex::new(HashMap::new()),
             wellknown: std::sync::Mutex::new(Vec::new()),
             mcp_tickets: std::sync::Mutex::new(HashMap::new()),
+            lsp,
         })
+    }
+
+    pub(crate) fn test_app_with(directory: &std::path::Path, config: opencode_core::Config) -> Shared {
+        test_app_with_lsp(directory, config, opencode_core::lsp::shared())
     }
 
     pub(crate) fn test_app(directory: &std::path::Path) -> Shared {
@@ -7711,5 +7842,236 @@ mod mcp_remote {
         assert!(after["data"].as_array().map(Vec::is_empty).unwrap_or(false), "{after}");
 
         let _ = std::fs::remove_dir_all(&directory);
+    }
+}
+
+#[cfg(test)]
+mod lsp_queries {
+    use super::*;
+    use crate::fixtures::test_app_with_lsp;
+    use serde_json::json;
+
+    const FAKE_LSP: &str = r#"
+import json, sys
+
+def read_message():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":")[1])
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body)
+
+def send(message):
+    body = json.dumps(message).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    message = read_message()
+    if message is None:
+        break
+    method = message.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {"hoverProvider": True, "definitionProvider": True, "documentSymbolProvider": True, "workspaceSymbolProvider": True}}})
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        uri = message["params"]["textDocument"]["uri"]
+        text = message["params"]["textDocument"]["text"] if method == "textDocument/didOpen" else message["params"]["contentChanges"][0]["text"]
+        diags = [{"range": {"start": {"line": 0, "character": 0}}, "severity": 1, "message": "bad token"}] if "bad" in text else []
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diags}})
+    elif method == "textDocument/hover":
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {"contents": {"kind": "markdown", "value": "fn hello() -> ()"}}})
+    elif method == "textDocument/definition":
+        uri = message["params"]["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "id": message["id"], "result": [{"uri": uri, "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 8}}}]})
+    elif method == "textDocument/documentSymbol":
+        send({"jsonrpc": "2.0", "id": message["id"], "result": [{"name": "hello", "kind": 12, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}}, "selectionRange": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 8}}}]})
+    elif method == "workspace/symbol":
+        q = message["params"]["query"]
+        send({"jsonrpc": "2.0", "id": message["id"], "result": [{"name": f"sym_{q}", "kind": 12, "location": {"uri": "file:///tmp/x.py", "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}}}}]})
+"#;
+
+    /// Project diagnostics, hover, definition, symbols, and the `lsp` tool work over one warm language server.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lsp_endpoints_and_tool_serve_diagnostics_hover_definition_and_symbols() {
+        let dir = std::env::temp_dir().join(format!("opencode-lsp-srv-{}", opencode_core::session::id("t")));
+        let script_dir = std::env::temp_dir().join(format!("opencode-lsp-bin-{}", opencode_core::session::id("t")));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::create_dir_all(&script_dir).expect("script dir");
+        let script = script_dir.join("fake_lsp.py");
+        std::fs::write(&script, FAKE_LSP).expect("script");
+        std::fs::write(dir.join("main.py"), "bad = 1
+").expect("main.py");
+
+        let lsp = Arc::new(opencode_core::lsp::LspManager::with_servers(vec![
+            opencode_core::lsp::Server {
+                language: "python".to_string(),
+                command: vec!["python3".to_string(), script.to_string_lossy().into_owned()],
+                extensions: vec!["py"],
+            },
+        ]));
+        let app = test_app_with_lsp(&dir, opencode_core::Config::default(), lsp.clone());
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let router = crate::router(app);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("http");
+        let base = format!("http://127.0.0.1:{port}");
+
+        let diags: Value = http
+            .get(format!("{base}/api/experimental/lsp/diagnostics"))
+            .send()
+            .await
+            .expect("diagnostics")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(diags["data"]["diagnostics"][0]["message"], json!("bad token"), "{diags}");
+
+        let hover: Value = http
+            .post(format!("{base}/api/experimental/lsp/query"))
+            .json(&json!({ "operation": "hover", "path": "main.py", "line": 1, "character": 1 }))
+            .send()
+            .await
+            .expect("hover")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(hover["data"]["contents"], json!("fn hello() -> ()"), "{hover}");
+
+        let defs: Value = http
+            .post(format!("{base}/api/experimental/lsp/query"))
+            .json(&json!({ "operation": "definition", "path": "main.py", "line": 1, "character": 1 }))
+            .send()
+            .await
+            .expect("definition")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(defs["data"]["locations"][0]["column"], json!(4), "{defs}");
+
+        let doc_syms: Value = http
+            .post(format!("{base}/api/experimental/lsp/query"))
+            .json(&json!({ "operation": "documentSymbol", "path": "main.py" }))
+            .send()
+            .await
+            .expect("doc symbols")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(doc_syms["data"]["symbols"][0]["name"], json!("hello"), "{doc_syms}");
+
+        let ws_syms: Value = http
+            .post(format!("{base}/api/experimental/lsp/query"))
+            .json(&json!({ "operation": "workspaceSymbol", "query": "main" }))
+            .send()
+            .await
+            .expect("ws symbols")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(ws_syms["data"]["symbols"][0]["name"], json!("sym_main"), "{ws_syms}");
+
+        let status: Value = http
+            .get(format!("{base}/api/experimental/lsp"))
+            .send()
+            .await
+            .expect("status")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(status["data"]["servers"][0]["running"], json!(true), "{status}");
+
+        let tool_call = opencode_core::tool::Call {
+            id: "call_1".to_string(),
+            name: "lsp".to_string(),
+            arguments: json!({ "operation": "hover", "path": "main.py", "line": 1, "character": 1 }),
+        };
+        let tool_out = opencode_core::tool::execute_with_lsp(&tool_call, &dir, &lsp).await;
+        assert!(tool_out.error.is_none());
+        assert_eq!(tool_out.output, "fn hello() -> ()");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&script_dir);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::fixtures::test_app;
+
+    /// Benchmark: axum HTTP dispatch + event bus serialization/broadcast hot path. Run with
+    /// `cargo test --release -p opencode-server router_and_event_bus_throughput -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "benchmark"]
+    async fn router_and_event_bus_throughput() {
+        let dir = std::env::temp_dir().join(format!("opencode-bench-{}", opencode_core::session::id("b")));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let app = test_app(&dir);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let router = crate::router(app.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let http = reqwest::Client::builder().build().expect("http");
+        let url = format!("http://127.0.0.1:{port}/api/info");
+        // warm up connection
+        let _ = http.get(&url).send().await.unwrap();
+
+        let requests = 5_000usize;
+        let http_start = std::time::Instant::now();
+        for _ in 0..requests {
+            let resp = http.get(&url).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        }
+        let http_elapsed = http_start.elapsed();
+
+        let mut rx = app.bus.subscribe();
+        let events = 50_000usize;
+        let drain = tokio::spawn(async move {
+            let mut got = 0usize;
+            while got < events {
+                match rx.recv().await {
+                    Ok(_) => got += 1,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => got += n as usize,
+                    Err(_) => break,
+                }
+            }
+            got
+        });
+
+        let bus_start = std::time::Instant::now();
+        for _ in 0..events {
+            let _ = app.bus.send(opencode_core::event::text_delta(
+                &app.sequencer,
+                "ses_bench",
+                "msg_bench",
+                0,
+                "tok",
+            ));
+        }
+        let received = drain.await.unwrap();
+        let bus_elapsed = bus_start.elapsed();
+        eprintln!(
+            "server bench: {requests} GET /api/info in {http_elapsed:?} ({:.0} req/s); {received} text.delta bus events in {bus_elapsed:?} ({:.0} events/s)",
+            requests as f64 / http_elapsed.as_secs_f64(),
+            events as f64 / bus_elapsed.as_secs_f64(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
