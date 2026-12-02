@@ -927,6 +927,27 @@ Tests:
     matching `SessionInfoFork` instead of `parentID`.
   - `model_info` matches `limit: {context, output}`.
 
+## Active session tracking, browser tunnel relay, RPC dispatch & workspace crate tests
+
+- **Active session tracking** (`GET /api/session/active`): reads `App::turns` and returns
+  `{"data": { "<sessionID>": {"type": "running"}, ... }}` while turns run, clearing automatically on `session.idle`.
+- **Browser attachment tunnel** (`GET /api/experimental/browser/tunnel`): redeems single-use, header-bound
+  tickets (`x-opencode-browser-ticket`, `x-opencode-browser-session`, `x-opencode-browser-connection`,
+  `x-opencode-browser-protocol=1`, `location[directory]`), rejects `?ticket=` query parameters with `403` and
+  non-WebSocket upgrades with `400`, and relays bidirectional binary WebSocket frames over the attachment channels.
+- **RPC & message pagination**: `POST /api/rpc/{rpc}/{method}` dispatches built-in namespaces (`server`, `session`,
+  `mcp`, `lsp`); `GET /api/session/{id}/message` omits `cursor.next` when there is no next page, matching TypeScript.
+- **Workspace crate graph & allowlist**: registered `core` (layer 0) and `server` (layer 2) in
+  `crates/cli/tests/deps.rs` and `[tests]` of `deps-allow.txt` so `opencode-cli --test deps` passes.
+- **Expanded live parity** (`scripts/parity.py`): 37 GET endpoints + 11 session POST/GET flows pass side-by-side
+  against the TypeScript server with exit code `0`.
+
+Tests:
+
+- `active_and_tunnel_and_rpc::active_sessions_reports_running_turns_and_clears_on_idle`
+- `active_and_tunnel_and_rpc::browser_tunnel_redeems_header_ticket_and_relays_binary_frames`
+- `opencode-cli --test deps`, `opencode-parity`, and `opencode-tui --tests`
+
 ## Test rig
 
 ```sh

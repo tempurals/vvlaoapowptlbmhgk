@@ -49,6 +49,17 @@ pub(crate) struct McpState {
     pub channel_closes: HashMap<String, tokio::sync::watch::Sender<bool>>,
 }
 
+/// A single-use ticket binding a desktop browser tunnel upgrade to its live attachment stream.
+pub(crate) struct BrowserTunnelTicket {
+    pub session_id: String,
+    pub connection_id: String,
+    pub protocol: u32,
+    pub directory: String,
+    pub expires: f64,
+    pub to_attachment: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    pub from_attachment: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
 /// One in-flight OAuth PKCE attempt for a remote MCP or wellknown integration.
 #[derive(Clone)]
 pub(crate) struct OAuthAttempt {
@@ -135,6 +146,8 @@ pub(crate) struct App {
     pub(crate) lsp: Arc<opencode_core::lsp::LspManager>,
     /// Active OAuth attempts keyed by `attemptID`.
     pub(crate) oauth_attempts: std::sync::Mutex<HashMap<String, OAuthAttempt>>,
+    /// Single-use browser tunnel tickets bound to `(sessionID, connectionID, protocol, directory)`.
+    pub(crate) browser_tunnels: std::sync::Mutex<HashMap<String, BrowserTunnelTicket>>,
 }
 
 /// How much raw output a terminal keeps for replay.
@@ -334,6 +347,7 @@ async fn main() -> std::io::Result<()> {
         mcp_tickets: std::sync::Mutex::new(HashMap::new()),
         lsp: opencode_core::lsp::shared(),
         oauth_attempts: std::sync::Mutex::new(HashMap::new()),
+        browser_tunnels: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -835,10 +849,33 @@ async fn migration_status() -> Json<Value> {
     Json(json!({ "status": "completed" }))
 }
 
-/// `POST /api/rpc/{rpc}/{method}`: a plugin RPC. No RPC provider is registered in this port yet, so every call
-/// answers with no output rather than failing the caller.
-async fn rpc_call() -> Json<Value> {
-    Json(json!({ "output": Value::Null }))
+/// `POST /api/rpc/{rpc}/{method}`: dispatches built-in server RPCs (`server`, `session`, `mcp`, `lsp`) and
+/// answers `{ "output": null }` for unregistered plugin namespaces so callers stay compatible.
+async fn rpc_call(
+    State(app): State<Shared>,
+    Path((rpc, method)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let input = body.map(|Json(v)| v.get("input").cloned().unwrap_or(v)).unwrap_or(Value::Null);
+    let output = match (rpc.as_str(), method.as_str()) {
+        ("server", "info") => json!({ "version": VERSION, "directory": app.directory, "port": app.port }),
+        ("server", "ping") => json!({ "ok": true, "input": input }),
+        ("session", "active") => {
+            let turns = app.turns.lock().unwrap_or_else(|poison| poison.into_inner());
+            let ids: Vec<String> = turns.keys().cloned().collect();
+            json!({ "sessions": ids })
+        }
+        ("mcp", "list") => {
+            let mcp = app.mcp.lock().await;
+            json!(mcp.clients.keys().collect::<Vec<_>>())
+        }
+        ("lsp", "status") => {
+            let servers = app.lsp.status(std::path::Path::new(&app.directory)).await;
+            json!({ "servers": servers })
+        }
+        _ => Value::Null,
+    };
+    Json(json!({ "output": output }))
 }
 
 /// `McpResourceCatalogOutput`: what the connected MCP servers advertise, with the server each entry came from.
@@ -1501,10 +1538,14 @@ async fn model_default(State(app): State<Shared>) -> Json<Value> {
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
 
-/// `SessionActiveOutput`: which sessions are running, keyed by session id. A turn runs in a task, so nothing is
-/// reported here yet; the map is empty rather than missing.
-async fn active_sessions() -> Json<Value> {
-    Json(json!({ "data": {} }))
+/// `SessionActiveOutput`: which sessions currently have a turn running in this server process.
+async fn active_sessions(State(app): State<Shared>) -> Json<Value> {
+    let turns = app.turns.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut data = serde_json::Map::new();
+    for id in turns.keys() {
+        data.insert(id.clone(), json!({ "type": "running" }));
+    }
+    Json(json!({ "data": Value::Object(data) }))
 }
 
 async fn session_list(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
@@ -1642,7 +1683,11 @@ async fn message_list(
         .store
         .message_page(&id, limit, query.get("order").map(String::as_str), query.get("cursor").map(String::as_str), query.get("type").map(String::as_str))
         .await;
-    Json(json!({ "data": data, "cursor": { "next": next } })).into_response()
+    let mut cursor = json!({});
+    if let Some(next) = next {
+        cursor["next"] = json!(next);
+    }
+    Json(json!({ "data": data, "cursor": cursor })).into_response()
 }
 
 /// `POST /api/session/{id}/prompt`. The turn runs beside the reply, so the client is answered at once.
@@ -6533,11 +6578,17 @@ async fn run_client_mcp_socket(app: Shared, name: String, socket: WebSocket) {
     }
 }
 
-/// `GET /api/experimental/browser/tunnel`: the upgrade a desktop browser attachment streams through.
+/// `GET /api/experimental/browser/tunnel`: binary WebSocket relay for desktop browser stream attachments.
 ///
-/// This port runs no desktop browser attachments, so a plain request is a 400 and an upgrade is a 403 whatever ticket
-/// it carries; the ticket is never accepted in a query string, matching the reference route.
-async fn browser_tunnel(Query(query): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
+/// Enforces single-use, header-only ticket authentication (`x-opencode-browser-ticket`), rejects any `?ticket=`
+/// query parameter with 403, checks session/connection/protocol=1/location binding, and relays binary frames
+/// between the WebSocket and the attachment channels.
+async fn browser_tunnel(
+    State(app): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
     if query.contains_key("ticket") {
         return (
             StatusCode::FORBIDDEN,
@@ -6550,18 +6601,101 @@ async fn browser_tunnel(Query(query): Query<HashMap<String, String>>, headers: H
         .and_then(|value| value.to_str().ok())
         .map(|value| value.eq_ignore_ascii_case("websocket"))
         .unwrap_or(false);
-    if !upgrade {
+    let Some(ws) = ws.ok().filter(|_| upgrade) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "the browser tunnel requires a websocket upgrade" })),
         )
             .into_response();
+    };
+    let header_or_query = |header: &str, qkey: &str| -> String {
+        headers
+            .get(header)
+            .and_then(|value| value.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| query.get(qkey).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+            .unwrap_or_default()
+    };
+    let ticket = headers
+        .get("x-opencode-browser-ticket")
+        .and_then(|value| value.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let session_id = header_or_query("x-opencode-browser-session", "sessionID");
+    let connection_id = header_or_query("x-opencode-browser-connection", "connectionID");
+    let protocol = header_or_query("x-opencode-browser-protocol", "protocol")
+        .parse::<u32>()
+        .unwrap_or(0);
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+
+    if ticket.is_empty() || session_id.is_empty() || connection_id.is_empty() || protocol != 1 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid browser tunnel ticket or binding headers" })),
+        )
+            .into_response();
     }
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({ "error": "no browser attachment is available to tunnel" })),
-    )
-        .into_response()
+
+    let redeemed = {
+        let mut tunnels = app.browser_tunnels.lock().unwrap_or_else(|poison| poison.into_inner());
+        tunnels.remove(&ticket)
+    };
+    let Some(binding) = redeemed else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "no browser attachment is available to tunnel" })),
+        )
+            .into_response();
+    };
+    if binding.expires <= now()
+        || binding.session_id != session_id
+        || binding.connection_id != connection_id
+        || binding.protocol != protocol
+        || binding.directory != directory
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "browser tunnel ticket mismatch or expired" })),
+        )
+            .into_response();
+    }
+
+    ws.on_upgrade(move |socket| async move {
+        let (mut sink, mut stream) = socket.split();
+        let to_attachment = binding.to_attachment;
+        let Some(mut from_attachment) = Some(binding.from_attachment).take() else { return };
+        loop {
+            tokio::select! {
+                outbound = from_attachment.recv() => {
+                    let Some(bytes) = outbound else {
+                        let _ = sink.send(Message::Close(Some(CloseFrame { code: 1000, reason: "attachment closed".into() }))).await;
+                        break;
+                    };
+                    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        break;
+                    }
+                }
+                inbound = stream.next() => {
+                    let Some(Ok(frame)) = inbound else { break };
+                    match frame {
+                        Message::Binary(bytes) => {
+                            if to_attachment.send(bytes.to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Message::Text(text) => {
+                            if to_attachment.send(text.as_bytes().to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// What a terminal socket asked for in its query string.
@@ -7888,6 +8022,7 @@ pub(crate) mod fixtures {
             mcp_tickets: std::sync::Mutex::new(HashMap::new()),
             lsp,
             oauth_attempts: std::sync::Mutex::new(HashMap::new()),
+            browser_tunnels: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -9293,6 +9428,171 @@ mod semantic_parity {
         let aid = art["data"]["id"].as_str().unwrap();
         assert_eq!(http.get(format!("{base}/api/experimental/artifacts/{aid}/view/index.html")).send().await.unwrap().text().await.unwrap(), "<h1>hi</h1>");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod active_and_tunnel_and_rpc {
+    use super::*;
+    use crate::fixtures::{test_app, test_app_with};
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn active_sessions_reports_running_turns_and_clears_on_idle() {
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let release_rx = Arc::new(tokio::sync::Mutex::new(release_rx));
+
+        async fn slow_completions(
+            State(rx): State<Arc<tokio::sync::Mutex<tokio::sync::watch::Receiver<bool>>>>,
+        ) -> Response {
+            let mut rx = rx.lock().await.clone();
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n";
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+        }
+
+        let mock_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        tokio::spawn(
+            axum::serve(
+                mock_listener,
+                Router::new()
+                    .route("/chat/completions", axum::routing::post(slow_completions))
+                    .with_state(release_rx),
+            )
+            .into_future(),
+        );
+
+        let dir = std::env::temp_dir().join(format!("opencode-active-{}", opencode_core::session::id("a")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = opencode_core::Config::parse(&format!(
+            r#"{{ "model": "m/x", "providers": {{ "m": {{ "settings": {{ "baseURL": "http://127.0.0.1:{mock_port}", "apiKey": "k" }}, "models": {{ "x": {{}} }} }} }} }}"#
+        ));
+        let app = test_app_with(&dir, cfg);
+        let mut events = app.bus.subscribe();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(axum::serve(listener, crate::router(app.clone())).into_future());
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let created: Value = http.post(format!("{base}/api/session")).json(&json!({})).send().await.unwrap().json().await.unwrap();
+        let id = created["data"]["id"].as_str().unwrap().to_string();
+
+        let empty: Value = http.get(format!("{base}/api/session/active")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(empty["data"], json!({}));
+
+        assert_eq!(
+            http.post(format!("{base}/api/session/{id}/prompt")).json(&json!({ "text": "hold" })).send().await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+
+        let while_running: Value = http.get(format!("{base}/api/session/active")).send().await.unwrap().json().await.unwrap();
+        let decoded: opencode_api_types::SessionActiveOutput = serde_json::from_value(while_running["data"].clone()).unwrap();
+        assert_eq!(decoded.get(&id).map(|v| v.r#type.as_str()), Some("running"));
+
+        let _ = release_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(event) = events.recv().await {
+                    if event["type"] == json!("session.idle") && event["data"]["sessionID"] == json!(id) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("idle");
+
+        let after: Value = http.get(format!("{base}/api/session/active")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(after["data"], json!({}));
+
+        // RPC built-ins
+        let ping: Value = http.post(format!("{base}/api/rpc/server/ping")).json(&json!({ "input": { "n": 1 } })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(ping["output"]["ok"], json!(true));
+        assert_eq!(ping["output"]["input"]["n"], json!(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_tunnel_redeems_header_ticket_and_relays_binary_frames() {
+        let dir = std::env::temp_dir().join(format!("opencode-btun-{}", opencode_core::session::id("b")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(axum::serve(listener, crate::router(app.clone())).into_future());
+
+        let (to_att_tx, mut to_att_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (from_att_tx, from_att_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        app.browser_tunnels.lock().unwrap().insert(
+            "btkt_1".to_string(),
+            BrowserTunnelTicket {
+                session_id: "ses_1".to_string(),
+                connection_id: "conn_1".to_string(),
+                protocol: 1,
+                directory: dir.to_string_lossy().into_owned(),
+                expires: now() + 60_000.0,
+                to_attachment: to_att_tx,
+                from_attachment: from_att_rx,
+            },
+        );
+
+        // Query-string ticket is always 403
+        let http = reqwest::Client::new();
+        assert_eq!(
+            http.get(format!("http://127.0.0.1:{port}/api/experimental/browser/tunnel?ticket=btkt_1")).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        let request = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("ws://127.0.0.1:{port}/api/experimental/browser/tunnel"))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
+            .header("x-opencode-browser-ticket", "btkt_1")
+            .header("x-opencode-browser-session", "ses_1")
+            .header("x-opencode-browser-connection", "conn_1")
+            .header("x-opencode-browser-protocol", "1")
+            .body(())
+            .unwrap();
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.expect("tunnel upgrades");
+
+        from_att_tx.send(vec![1, 2, 3, 4]).unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(frame, ClientMessage::Binary(vec![1, 2, 3, 4].into()));
+
+        socket.send(ClientMessage::Binary(vec![9, 8, 7].into())).await.unwrap();
+        let back = tokio::time::timeout(std::time::Duration::from_secs(5), to_att_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(back, vec![9, 8, 7]);
+
+        // Reusing the single-use ticket fails with 403
+        let reuse = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("ws://127.0.0.1:{port}/api/experimental/browser/tunnel"))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
+            .header("x-opencode-browser-ticket", "btkt_1")
+            .header("x-opencode-browser-session", "ses_1")
+            .header("x-opencode-browser-connection", "conn_1")
+            .header("x-opencode-browser-protocol", "1")
+            .body(())
+            .unwrap();
+        assert!(tokio_tungstenite::connect_async(reuse).await.is_err());
+
+        let _ = socket.close(None).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

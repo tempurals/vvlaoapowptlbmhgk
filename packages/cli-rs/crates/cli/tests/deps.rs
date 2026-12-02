@@ -77,7 +77,7 @@ fn allow_list_matches_the_graph() {
 /// lower layer, so the shipped graph has no cycle and an edit never rebuilds a crate beside or below it. The table is
 /// the graph: a new crate or a new or removed edge changes it here, deliberately.
 const LAYERS: [&[Crate]; 6] = [
-    &[("api-types", &[], &[]), ("parity", &[], &[]), ("util", &[], &[])],
+    &[("api-types", &[], &[]), ("core", &[], &[]), ("parity", &[], &[]), ("util", &[], &[])],
     &[
         ("api", &["api-types", "util"], &[]),
         ("drive", &["api-types", "util"], &[]),
@@ -88,6 +88,7 @@ const LAYERS: [&[Crate]; 6] = [
         // Their tests draw through the plugin host above them: an upward dev edge, which ships nothing.
         ("latex", &["plugin-abi"], &["parity", "plugin", "ui"]),
         ("mermaid", &["plugin-abi"], &["parity", "plugin", "ui"]),
+        ("server", &["api-types", "core", "local"], &[]),
         ("service", &["api", "local", "util"], &[]),
         ("ui", &["api-types", "util"], &["parity"]),
     ],

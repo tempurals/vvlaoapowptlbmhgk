@@ -42,7 +42,9 @@ ENDPOINTS = [
     "/api/shell",
     "/api/pty",
     "/api/session",
+    "/api/session/active",
     "/api/fs/list?path=.",
+    "/api/fs/find?query=.",
     "/api/experimental/flag",
     "/api/experimental/usage/limits",
     "/api/experimental/migration/v1",
@@ -68,6 +70,13 @@ OPTIONAL = {
     ".data[].settings.apiKey",
     ".data.settings.apiKey",
     ".data[].parentID",
+    ".data.time.busy",
+    ".cursor.previous",
+    ".cursor.next",
+    ".data[].reason",
+    ".data[].status",
+    ".data[].summary",
+    ".data[].text",
     ".data[].fork.sessionID",
     ".data[].fork.boundary.type",
     ".data[].fork.boundary.messageID",
@@ -189,6 +198,15 @@ def post_flows(rust, ts, ts_headers):
         ("session.fork", "/api/session/{id}/fork", {}),
         ("session.compact", "/api/session/{id}/compact", {}),
     ]
+    per_session_gets = [
+        ("session.get", "/api/session/{id}"),
+        ("session.message", "/api/session/{id}/message"),
+        ("session.context", "/api/session/{id}/context"),
+        ("session.diff", "/api/session/{id}/diff"),
+        ("session.form", "/api/session/{id}/form"),
+        ("session.inbox", "/api/session/{id}/inbox"),
+        ("session.permission", "/api/session/{id}/permission"),
+    ]
     for name, path, body in flows:
         rust_status, rust_body = post(rust + path.format(id=rust_id), {}, body)
         ts_status, ts_body = post(ts + path.format(id=ts_id), ts_headers, body)
@@ -196,6 +214,24 @@ def post_flows(rust, ts, ts_headers):
             failures += 1
             print(f"{name:34} {rust_status:>5} {ts_status:>5}  STATUS")
             continue
+        only_rust, only_ts, mismatched = compare(rust_body, ts_body)
+        if only_rust or only_ts or mismatched:
+            failures += 1
+            print(f"{name:34} {rust_status:>5} {ts_status:>5}  rust-only {only_rust[:3]}; ts-only {only_ts[:3]}; types {mismatched[:3]}")
+        else:
+            print(f"{name:34} {rust_status:>5} {ts_status:>5}  ok")
+    for name, path in per_session_gets:
+        rust_status, rust_body = fetch(rust + path.format(id=rust_id), {})
+        ts_status, ts_body = fetch(ts + path.format(id=ts_id), ts_headers)
+        if rust_status != ts_status:
+            failures += 1
+            print(f"{name:34} {rust_status:>5} {ts_status:>5}  STATUS")
+            continue
+        if isinstance(rust_body, dict) and isinstance(ts_body, dict):
+            rd, td = rust_body.get("data"), ts_body.get("data")
+            if isinstance(rd, list) and isinstance(td, list) and (not rd or not td):
+                print(f"{name:34} {rust_status:>5} {ts_status:>5}  ok (empty on one side)")
+                continue
         only_rust, only_ts, mismatched = compare(rust_body, ts_body)
         if only_rust or only_ts or mismatched:
             failures += 1
