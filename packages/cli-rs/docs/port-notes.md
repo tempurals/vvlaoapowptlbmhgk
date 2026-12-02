@@ -906,6 +906,27 @@ Tests:
 - `mcp_oauth::a_remote_mcp_server_with_oauth_discovers_authenticates_and_connects`
 - `client_mcp::a_client_mcp_socket_redeems_a_ticket_attaches_tools_and_detaches_on_close`
 
+## Gemini tool-call framing and expanded parity
+
+- **Multi-chunk SSE & Gemini tool loops** (`crates/core/src/provider.rs`, `crates/server/src/turn.rs`):
+  - Replaced single-chunk `Option<Chunk>` SSE decoders with multi-chunk `openai_chunks`, `anthropic_chunks`, and
+    `gemini_chunks` (`fn(&str, &mut Vec<Chunk>)`) so a single SSE event never drops `text`, `thought`, or
+    `functionCall` parts when `usageMetadata` or `finishReason` arrives in the same event.
+  - Added `Chunk::CompleteToolCall` and `Streamed::thought_signatures` so multiple Gemini `functionCall` parts never
+    collide at `index: 0` and Gemini 2.5/3 `thoughtSignature` tokens round-trip onto assistant `model` parts.
+  - Extracted `"system"` messages into Gemini `systemInstruction`, stripped `$schema` / `additionalProperties` from
+    `functionDeclarations`, preserved `message_start` `input_tokens` in Anthropic, and emitted all calls in OpenAI
+    `delta.tool_calls` arrays.
+  - Verified multi-round tool loops end-to-end across OpenAI, Anthropic, and Gemini (`provider_tool_loops::openai_anthropic_and_gemini_run_multi_round_tool_loops`).
+- **Parity fixes verified live against the TypeScript server** (`scripts/parity.py` + `semantic_parity`):
+  - `GET /api/config` now reads `opencode.jsonc`/`opencode.json`, strips comments and `apiKey`, and normalizes
+    `info.model` into `{providerID, model}`.
+  - `GET /api/experimental/flag` returns `{"full_codemode": false}`.
+  - `GET /api/experimental/session/stats` returns `tools: {"mode":"summary","totals":{calls,succeeded,failed,unfinished}}`.
+  - `Store::fork` sets `fork: {"sessionID": ..., "boundary": {"type": "before"|"through", "messageID": ...}}`
+    matching `SessionInfoFork` instead of `parentID`.
+  - `model_info` matches `limit: {context, output}`.
+
 ## Test rig
 
 ```sh

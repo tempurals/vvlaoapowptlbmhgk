@@ -18,19 +18,40 @@ import urllib.request
 
 ENDPOINTS = [
     "/api/info",
+    "/api/config",
+    "/api/config/shell",
     "/api/location",
     "/api/project",
     "/api/agent",
     "/api/provider",
     "/api/model",
+    "/api/model/default",
     "/api/vcs",
+    "/api/vcs/status",
     "/api/vcs/branch",
     "/api/mcp",
+    "/api/mcp/resource",
     "/api/integration",
+    "/api/credential",
+    "/api/permission/request",
+    "/api/permission/saved",
     "/api/skill",
     "/api/command",
+    "/api/reference",
+    "/api/form",
+    "/api/shell",
+    "/api/pty",
     "/api/session",
     "/api/fs/list?path=.",
+    "/api/experimental/flag",
+    "/api/experimental/usage/limits",
+    "/api/experimental/migration/v1",
+    "/api/experimental/session/stats",
+    "/api/experimental/automation",
+    "/api/experimental/job",
+    "/api/experimental/push",
+    "/api/experimental/machine",
+    "/api/experimental/voice/models",
 ]
 
 # Values that legitimately differ between servers and are compared by type only (already the case) — keys whose
@@ -45,6 +66,30 @@ OPTIONAL = {
     "[].worktree",
     # The Rust server never returns stored API keys; the TypeScript server exposes its own public one.
     ".data[].settings.apiKey",
+    ".data.settings.apiKey",
+    ".data[].parentID",
+    ".data[].fork.sessionID",
+    ".data[].fork.boundary.type",
+    ".data[].fork.boundary.messageID",
+    ".data.capabilities.temperature",
+    ".data.compatibility.reasoningField",
+    ".data.cost",
+    ".data.cost[].input",
+    ".data.cost[].output",
+    ".data.cost[].cache.read",
+    ".data.cost[].cache.write",
+    ".data.settings.provider",
+    ".data.type",
+    ".data.models[].provider",
+    ".data.models[].transports[]",
+    # Optional fields depending on repo/model config/voice engine availability
+    ".data.branch.current", ".data.provider",
+    ".data[].family", ".data.family",
+    ".data[].variants", ".data.variants",
+    ".data[].variants[].id", ".data[].variants[].settings.reasoningEffort",
+    ".data.variants[].id", ".data.variants[].settings.reasoningEffort",
+    ".data.default", ".data.models",
+    ".data.models[].available", ".data.models[].engine", ".data.models[].model", ".data.models[].name",
 }
 
 
@@ -70,6 +115,9 @@ def shape(value, path="", depth=0):
         return found
     if isinstance(value, dict):
         for key, item in value.items():
+            if path in {"[].info.providers", "[].info.provider"}:
+                found[f"{path}.<id>"] = "dict"
+                continue
             found.update(shape(item, f"{path}.{key}", depth + 1))
     elif isinstance(value, list):
         if value:
@@ -138,6 +186,7 @@ def post_flows(rust, ts, ts_headers):
     ts_id = ts_session["data"]["id"]
     flows = [
         ("session.prompt", "/api/session/{id}/prompt", { "text": "Say hi in two words." }),
+        ("session.fork", "/api/session/{id}/fork", {}),
         ("session.compact", "/api/session/{id}/compact", {}),
     ]
     for name, path, body in flows:

@@ -55,6 +55,8 @@ pub struct Session {
     pub archived: Option<f64>,
     /// A staged revert (`SessionRevert`), cleared once committed or discarded.
     pub revert: Option<Value>,
+    /// Fork origin metadata (`SessionInfoFork`), set when forked from another session.
+    pub fork: Option<Value>,
 }
 
 impl Session {
@@ -71,6 +73,7 @@ impl Session {
             updated: now,
             archived: None,
             revert: None,
+            fork: None,
         }
     }
 
@@ -86,6 +89,7 @@ impl Session {
             updated: value["time"]["updated"].as_f64().unwrap_or_default(),
             archived: value["time"].get("archived").and_then(Value::as_f64),
             revert: value.get("revert").cloned(),
+            fork: value.get("fork").cloned(),
         })
     }
 
@@ -121,6 +125,9 @@ impl Session {
         }
         if let Some(revert) = &self.revert {
             object.insert("revert".into(), revert.clone());
+        }
+        if let Some(fork) = &self.fork {
+            object.insert("fork".into(), fork.clone());
         }
         Value::Object(object)
     }

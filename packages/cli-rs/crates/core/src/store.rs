@@ -557,13 +557,33 @@ impl Store {
             let Some(original) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Session::from_value) else {
                 return Ok(None);
             };
+            let boundary_doc = match &boundary {
+                Some(before) => serde_json::json!({ "type": "before", "messageID": before }),
+                None => {
+                    let last_id: Option<String> = db
+                        .query_row(
+                            "SELECT id FROM messages WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                            params![source],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    serde_json::json!({
+                        "type": "through",
+                        "messageID": last_id.unwrap_or_else(|| crate::session::id("msg")),
+                    })
+                }
+            };
             let fork = Session {
                 id: crate::session::id("ses"),
-                parent_id: Some(original.id.clone()),
+                parent_id: None,
                 title: original.title.clone().map(|title| format!("{title} (fork)")),
                 created: crate::session::now(),
                 updated: crate::session::now(),
                 revert: None,
+                fork: Some(serde_json::json!({
+                    "sessionID": original.id,
+                    "boundary": boundary_doc,
+                })),
                 ..original
             };
             let value = fork.to_value();
@@ -733,7 +753,8 @@ mod tests {
 
         let fork = store.fork(&id, Some(&second)).await.unwrap().expect("fork");
         let fork_id = fork["id"].as_str().unwrap().to_string();
-        assert_eq!(fork["parentID"].as_str(), Some(id.as_str()));
+        assert_eq!(fork["fork"]["sessionID"].as_str(), Some(id.as_str()));
+        assert_eq!(fork["fork"]["boundary"]["type"], serde_json::json!("before"));
         assert_eq!(store.messages(&fork_id).await.len(), 1, "only the messages older than the cut");
         assert_eq!(store.messages(&id).await.len(), 3, "the source is untouched");
 

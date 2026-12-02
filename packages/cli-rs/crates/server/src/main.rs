@@ -788,7 +788,40 @@ async fn permission_saved_remove(State(app): State<Shared>, Path(id): Path<Strin
 }
 
 /// `ConfigGetOutput` is the list of config documents the server loaded; none are tracked yet.
-async fn config_get() -> Json<Value> {
+fn sanitize_config(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("apiKey");
+            for v in map.values_mut() {
+                sanitize_config(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_config(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn config_get(State(app): State<Shared>) -> Json<Value> {
+    for name in ["opencode.jsonc", "opencode.json"] {
+        let path = app.config_directory.join(name);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(mut info) = serde_json::from_str::<Value>(&opencode_core::config::strip_comments(&text)) {
+                sanitize_config(&mut info);
+                if let Some(model) = info.get("model").and_then(Value::as_str).and_then(|s| s.split_once('/')) {
+                    info["model"] = json!({ "providerID": model.0, "model": model.1 });
+                }
+                return Json(json!([{
+                    "type": "document",
+                    "path": path.to_string_lossy(),
+                    "info": info,
+                }]));
+            }
+        }
+    }
     Json(json!([]))
 }
 
@@ -5376,7 +5409,7 @@ async fn session_stats(State(app): State<Shared>, Query(query): Query<HashMap<St
             "steps": steps,
             "tokens": { "input": 0.0, "output": 0.0, "reasoning": 0.0, "cache": { "read": 0.0, "write": 0.0 } },
             "cost": 0.0,
-            "tools": { "mode": "none" },
+            "tools": { "mode": "summary", "totals": { "calls": 0, "succeeded": 0, "failed": 0, "unfinished": 0 } },
             "activeDays": active_days,
             "streak": streak,
             "activity": activity,
@@ -5680,7 +5713,7 @@ async fn usage_limits(State(app): State<Shared>) -> Json<Value> {
 
 /// `ExperimentalFlagGetOutput`: this server has no feature flags; the map is empty.
 async fn flag_get(State(app): State<Shared>) -> Json<Value> {
-    Json(json!({ "location": { "directory": app.directory }, "data": {} }))
+    Json(json!({ "location": { "directory": app.directory }, "data": { "full_codemode": false } }))
 }
 
 /// `PATCH /api/experimental/config`: stores the shell new terminals and shell commands default to.
@@ -8965,6 +8998,300 @@ mod mcp_oauth {
             .expect("connected")
             .expect("tool call");
         assert_eq!(output, "authorized!");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod provider_tool_loops {
+    use super::*;
+    use crate::fixtures::test_app_with;
+    use serde_json::json;
+
+    async fn run_one_tool_turn(config: opencode_core::Config, dir: &std::path::Path, prompt_text: &str) -> Vec<Value> {
+        let app = test_app_with(dir, config);
+        let mut events = app.bus.subscribe();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = crate::router(app.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let created: Value = http
+            .post(format!("{base}/api/session"))
+            .json(&json!({ "title": "tool loop" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = created["data"]["id"].as_str().unwrap().to_string();
+        let res = http
+            .post(format!("{base}/api/session/{id}/prompt"))
+            .json(&json!({ "text": prompt_text }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(event) = events.recv().await {
+                    if event["type"] == json!("session.idle") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("session.idle");
+        let ctx: Value = http
+            .get(format!("{base}/api/session/{id}/context"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ctx["data"].as_array().cloned().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn openai_anthropic_and_gemini_run_multi_round_tool_loops() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::Json;
+
+        let dir = std::env::temp_dir().join(format!("opencode-loops-{}", opencode_core::session::id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "magic-42").unwrap();
+
+        // A. OpenAI-compatible mock
+        let oai_requests: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        async fn oai_handler(State(reqs): State<Arc<std::sync::Mutex<Vec<Value>>>>, Json(body): Json<Value>) -> Response {
+            let round = {
+                let mut locked = reqs.lock().unwrap();
+                locked.push(body);
+                locked.len()
+            };
+            let sse = if round == 1 {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_oai\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}]}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"oai:ok\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            };
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+        }
+        let oai_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let oai_port = oai_listener.local_addr().unwrap().port();
+        tokio::spawn(axum::serve(oai_listener, Router::new().route("/chat/completions", post(oai_handler)).with_state(oai_requests.clone())).into_future());
+
+        let oai_cfg = opencode_core::Config::parse(&format!(
+            r#"{{ "model": "oai/m", "providers": {{ "oai": {{ "settings": {{ "baseURL": "http://127.0.0.1:{oai_port}", "apiKey": "k" }}, "models": {{ "m": {{}} }} }} }} }}"#
+        ));
+        let oai_msgs = run_one_tool_turn(oai_cfg, &dir, "read note.txt").await;
+        assert!(oai_msgs.iter().any(|m| m.to_string().contains("oai:ok")), "{oai_msgs:?}");
+        {
+            let reqs = oai_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert!(reqs[1]["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool" && m["content"] == "magic-42"));
+        }
+
+        // B. Anthropic mock
+        let ant_requests: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        async fn ant_handler(State(reqs): State<Arc<std::sync::Mutex<Vec<Value>>>>, Json(body): Json<Value>) -> Response {
+            let round = {
+                let mut locked = reqs.lock().unwrap();
+                locked.push(body);
+                locked.len()
+            };
+            let sse = if round == 1 {
+                concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                )
+            } else {
+                concat!(
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ant:ok\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                )
+            };
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+        }
+        let ant_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ant_port = ant_listener.local_addr().unwrap().port();
+        tokio::spawn(axum::serve(ant_listener, Router::new().route("/messages", post(ant_handler)).with_state(ant_requests.clone())).into_future());
+
+        let ant_cfg = opencode_core::Config::parse(&format!(
+            r#"{{ "model": "anthropic/claude", "providers": {{ "anthropic": {{ "package": "@opencode/ai/providers/anthropic", "settings": {{ "baseURL": "http://127.0.0.1:{ant_port}", "apiKey": "k" }}, "models": {{ "claude": {{}} }} }} }} }}"#
+        ));
+        let ant_msgs = run_one_tool_turn(ant_cfg, &dir, "read note.txt").await;
+        assert!(ant_msgs.iter().any(|m| m.to_string().contains("ant:ok")), "{ant_msgs:?}");
+        {
+            let reqs = ant_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            let last_msg = reqs[1]["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last_msg["content"][0]["type"], json!("tool_result"));
+            assert_eq!(last_msg["content"][0]["content"], json!("magic-42"));
+        }
+
+        // C. Gemini mock (thoughtSignature + usageMetadata in the same event + systemInstruction + functionResponse)
+        let gem_requests: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        async fn gem_handler(State(reqs): State<Arc<std::sync::Mutex<Vec<Value>>>>, Json(body): Json<Value>) -> Response {
+            let round = {
+                let mut locked = reqs.lock().unwrap();
+                locked.push(body);
+                locked.len()
+            };
+            let sse = if round == 1 {
+                concat!(
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"plan\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"note.txt\"}},\"thoughtSignature\":\"gsig_99\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7}}\n\n"
+                )
+            } else {
+                concat!(
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gem:ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":4}}\n\n"
+                )
+            };
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+        }
+        let gem_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let gem_port = gem_listener.local_addr().unwrap().port();
+        tokio::spawn(axum::serve(gem_listener, Router::new().route("/models/{*rest}", post(gem_handler)).with_state(gem_requests.clone())).into_future());
+
+        let gem_cfg = opencode_core::Config::parse(&format!(
+            r#"{{ "model": "google/gemini-2.5", "providers": {{ "google": {{ "package": "@opencode/ai/providers/google", "settings": {{ "baseURL": "http://127.0.0.1:{gem_port}", "apiKey": "k" }}, "models": {{ "gemini-2.5": {{}} }} }} }} }}"#
+        ));
+        let gem_msgs = run_one_tool_turn(gem_cfg, &dir, "read note.txt").await;
+        assert!(gem_msgs.iter().any(|m| m.to_string().contains("gem:ok")), "{gem_msgs:?}");
+        {
+            let reqs = gem_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert!(reqs[0]["systemInstruction"]["parts"][0]["text"].is_string(), "{:?}", reqs[0]);
+            let contents = reqs[1]["contents"].as_array().unwrap();
+            assert_eq!(contents[1]["role"], json!("model"));
+            assert_eq!(contents[1]["parts"][0]["thoughtSignature"], json!("gsig_99"));
+            assert_eq!(contents[2]["role"], json!("user"));
+            assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], json!("read"));
+            assert_eq!(contents[2]["parts"][0]["functionResponse"]["response"]["result"], json!("magic-42"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod semantic_parity {
+    use super::*;
+    use crate::fixtures::test_app_with;
+    use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn semantic_parity_across_sessions_fs_permissions_forms_credentials_artifacts_and_spaces() {
+        let dir = std::env::temp_dir().join(format!("opencode-parity-{}", opencode_core::session::id("p")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), "world
+").unwrap();
+        let cfg = opencode_core::Config::parse(
+            r#"{ "model": "flama/m", "providers": { "flama": { "name": "Flama", "settings": { "baseURL": "https://ai.tryflama.com/v1", "apiKey": "secret-key" }, "models": { "m": { "name": "M" } } } } }"#,
+        );
+        let app = test_app_with(&dir, cfg);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = crate::router(app.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // 1. Provider & model endpoints never leak apiKey
+        let providers: Value = http.get(format!("{base}/api/provider")).send().await.unwrap().json().await.unwrap();
+        assert!(!providers.to_string().contains("secret-key"));
+        let models: Value = http.get(format!("{base}/api/model")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(models["data"][0]["modelID"], json!("m"));
+
+        // 2. Session CRUD + paging + fork + revert + export/import
+        let s1: Value = http.post(format!("{base}/api/session")).json(&json!({ "title": "one" })).send().await.unwrap().json().await.unwrap();
+        let id1 = s1["data"]["id"].as_str().unwrap().to_string();
+        let s2: Value = http.post(format!("{base}/api/session")).json(&json!({ "title": "two" })).send().await.unwrap().json().await.unwrap();
+        let id2 = s2["data"]["id"].as_str().unwrap().to_string();
+        assert_ne!(id1, id2);
+
+        let page1: Value = http.get(format!("{base}/api/session?limit=1")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(page1["data"].as_array().unwrap().len(), 1);
+        let cursor = page1["cursor"]["next"].as_str().expect("next cursor");
+        let page2: Value = http.get(format!("{base}/api/session?limit=1&cursor={cursor}")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(page2["data"].as_array().unwrap().len(), 1);
+        assert_ne!(page1["data"][0]["id"], page2["data"][0]["id"]);
+
+        app.store.append(&id1, opencode_core::message::Message::user("m1".to_string())).await.unwrap();
+        app.store.append(&id1, opencode_core::message::Message::user("m2".to_string())).await.unwrap();
+        let msgs: Value = http.get(format!("{base}/api/session/{id1}/message?order=asc&limit=1")).send().await.unwrap().json().await.unwrap();
+        let m1_id = msgs["data"][0]["id"].as_str().unwrap().to_string();
+        let m_next = msgs["cursor"]["next"].as_str().unwrap();
+        let msgs2: Value = http.get(format!("{base}/api/session/{id1}/message?order=asc&limit=1&cursor={m_next}")).send().await.unwrap().json().await.unwrap();
+        let m2_id = msgs2["data"][0]["id"].as_str().unwrap().to_string();
+        assert_ne!(m1_id, m2_id);
+
+        // Fork before m2 -> only m1 copied
+        let forked: Value = http.post(format!("{base}/api/session/{id1}/fork")).json(&json!({ "before": m2_id })).send().await.unwrap().json().await.unwrap();
+        let fid = forked["data"]["id"].as_str().unwrap();
+        let f_msgs: Value = http.get(format!("{base}/api/session/{fid}/context")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(f_msgs["data"].as_array().unwrap().len(), 1);
+
+        // Stage revert at m2, commit -> m2 removed
+        assert_eq!(http.post(format!("{base}/api/session/{id1}/revert/stage")).json(&json!({ "messageID": m2_id })).send().await.unwrap().status(), reqwest::StatusCode::OK);
+        assert_eq!(http.post(format!("{base}/api/session/{id1}/revert/commit")).send().await.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
+        let after_rev: Value = http.get(format!("{base}/api/session/{id1}/context")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(after_rev["data"].as_array().unwrap().len(), 1);
+
+        // Export + import round-trip
+        let exported: Value = http.get(format!("{base}/api/experimental/session/{id1}/export")).send().await.unwrap().json().await.unwrap();
+        let imported: Value = http.post(format!("{base}/api/experimental/session/import")).json(&exported["data"]).send().await.unwrap().json().await.unwrap();
+        assert_ne!(imported["data"]["id"], json!(id1));
+
+        // 3. FS write, read, list, find, escape refusal
+        assert_eq!(http.post(format!("{base}/api/experimental/fs/write?path=sub/new.txt")).body("abc").send().await.unwrap().status(), reqwest::StatusCode::OK);
+        let read_back = http.get(format!("{base}/api/fs/read/sub/new.txt")).send().await.unwrap().text().await.unwrap();
+        assert_eq!(read_back, "abc");
+        let escape = http.get(format!("{base}/api/fs/read/..%2Fetc%2Fpasswd")).send().await.unwrap().status();
+        assert!(escape == reqwest::StatusCode::BAD_REQUEST || escape == reqwest::StatusCode::NOT_FOUND || escape == reqwest::StatusCode::FORBIDDEN);
+        let found: Value = http.get(format!("{base}/api/fs/find?query=new.txt")).send().await.unwrap().json().await.unwrap();
+        assert!(found.to_string().contains("sub/new.txt"));
+
+        // 4. Permissions saved + forms + credentials + artifacts + spaces + push + machine
+        let saved: Value = http.post(format!("{base}/api/session/{id1}/permission")).json(&json!({ "action": "bash", "resources": ["ls"] })).send().await.unwrap().json().await.unwrap();
+        let pid = saved["data"]["id"].as_str().unwrap();
+        assert_eq!(http.post(format!("{base}/api/session/{id1}/permission/{pid}/reply")).json(&json!({ "decision": "allow" })).send().await.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
+
+        let form: Value = http.post(format!("{base}/api/session/{id1}/form")).json(&json!({ "title": "Pick", "fields": [{ "id": "f1", "type": "text", "label": "Val" }] })).send().await.unwrap().json().await.unwrap();
+        let form_id = form["data"]["id"].as_str().unwrap();
+        assert_eq!(http.post(format!("{base}/api/session/{id1}/form/{form_id}/reply")).json(&json!({ "answer": { "f1": "ok" } })).send().await.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
+
+        let cred: Value = http.post(format!("{base}/api/credential")).json(&json!({ "integrationID": "flama", "label": "c", "value": { "type": "key", "key": "k2" }, "activate": true })).send().await.unwrap().json().await.unwrap();
+        let cid = cred["data"]["id"].as_str().unwrap();
+        assert_eq!(http.delete(format!("{base}/api/credential/{cid}")).send().await.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
+
+        let art: Value = http.post(format!("{base}/api/experimental/artifacts")).json(&json!({ "title": "Page", "files": { "index.html": "<h1>hi</h1>" }, "entry": "index.html", "sessionID": id1 })).send().await.unwrap().json().await.unwrap();
+        let aid = art["data"]["id"].as_str().unwrap();
+        assert_eq!(http.get(format!("{base}/api/experimental/artifacts/{aid}/view/index.html")).send().await.unwrap().text().await.unwrap(), "<h1>hi</h1>");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

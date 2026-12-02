@@ -205,11 +205,15 @@ pub async fn run(
             .tool_calls
             .iter()
             .map(|call| {
-                json!({
+                let mut entry = json!({
                     "id": call.id,
                     "type": "function",
                     "function": { "name": call.name, "arguments": call.arguments.to_string() },
-                })
+                });
+                if let Some(sig) = streamed.thought_signatures.get(&call.id) {
+                    entry["thought_signature"] = json!(sig);
+                }
+                entry
             })
             .collect();
         messages.push(json!({ "role": "assistant", "content": streamed.text, "tool_calls": calls }));

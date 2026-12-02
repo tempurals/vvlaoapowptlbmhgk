@@ -55,8 +55,15 @@ pub enum Chunk {
     Text(String),
     /// The model's reasoning, which some endpoints stream before the answer.
     Reasoning(String),
-    /// A streamed tool call, keyed by its index in the reply.
+    /// A streamed tool call fragment, keyed by its index in the reply.
     ToolCall { index: usize, id: Option<String>, name: Option<String>, arguments: String },
+    /// A complete tool call part (used by protocols like Gemini that emit whole calls per part).
+    CompleteToolCall {
+        id: Option<String>,
+        name: String,
+        arguments: String,
+        thought_signature: Option<String>,
+    },
     Usage { input: i64, output: i64 },
     Done,
 }
@@ -70,6 +77,8 @@ pub struct Streamed {
     pub output: i64,
     pub interrupted: bool,
     pub tool_calls: Vec<Call>,
+    /// Preserved per-call Gemini `thoughtSignature` tokens so multi-round thinking + tool loops round-trip cleanly.
+    pub thought_signatures: std::collections::HashMap<String, String>,
 }
 
 /// Buffers bytes into complete lines. Chunks arrive on arbitrary boundaries — including inside a UTF-8 character — so
@@ -105,115 +114,166 @@ fn payload(line: &str) -> Option<&str> {
 }
 
 /// OpenAI-compatible `data: {...}` per chunk, `data: [DONE]` at the end, `: apix {...}` for usage.
-pub fn openai_chunk(line: &str) -> Option<Chunk> {
+pub fn openai_chunks(line: &str, out: &mut Vec<Chunk>) {
     if let Some(usage) = line.strip_prefix(": apix ") {
-        let value: Value = serde_json::from_str(usage).ok()?;
+        let Ok(value) = serde_json::from_str::<Value>(usage) else { return };
         let usage = &value["usage"];
-        return Some(Chunk::Usage {
+        out.push(Chunk::Usage {
             input: usage["input"].as_i64().unwrap_or_default(),
             output: usage["output"].as_i64().unwrap_or_default(),
         });
+        return;
     }
-    let data = payload(line)?;
+    let Some(data) = payload(line) else { return };
     if data == "[DONE]" {
-        return Some(Chunk::Done);
+        out.push(Chunk::Done);
+        return;
     }
-    let value: Value = serde_json::from_str(data).ok()?;
-    let delta = value["choices"].get(0)?.get("delta")?;
+    let Ok(value) = serde_json::from_str::<Value>(data) else { return };
+    if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
+        let input = usage["prompt_tokens"].as_i64().unwrap_or_default();
+        let output = usage["completion_tokens"].as_i64().unwrap_or_default();
+        if input > 0 || output > 0 {
+            out.push(Chunk::Usage { input, output });
+        }
+    }
+    let Some(delta) = value["choices"].get(0).and_then(|choice| choice.get("delta")) else { return };
     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-        let call = calls.first()?;
-        return Some(Chunk::ToolCall {
-            index: call.get("index").and_then(Value::as_u64).unwrap_or_default() as usize,
-            id: call.get("id").and_then(Value::as_str).map(str::to_string),
-            name: call["function"].get("name").and_then(Value::as_str).map(str::to_string),
-            arguments: call["function"].get("arguments").and_then(Value::as_str).unwrap_or_default().to_string(),
-        });
+        for call in calls {
+            out.push(Chunk::ToolCall {
+                index: call.get("index").and_then(Value::as_u64).unwrap_or_default() as usize,
+                id: call.get("id").and_then(Value::as_str).map(str::to_string),
+                name: call["function"].get("name").and_then(Value::as_str).map(str::to_string),
+                arguments: call["function"].get("arguments").and_then(Value::as_str).unwrap_or_default().to_string(),
+            });
+        }
     }
-    let reasoning = delta
+    if let Some(reasoning) = delta
         .get("reasoning_content")
         .or_else(|| delta.get("reasoning"))
         .and_then(Value::as_str)
-        .filter(|text| !text.is_empty());
-    if let Some(reasoning) = reasoning {
-        return Some(Chunk::Reasoning(reasoning.to_string()));
+        .filter(|text| !text.is_empty())
+    {
+        out.push(Chunk::Reasoning(reasoning.to_string()));
     }
-    let text = delta.get("content").and_then(Value::as_str)?;
-    (!text.is_empty()).then(|| Chunk::Text(text.to_string()))
+    if let Some(text) = delta.get("content").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+        out.push(Chunk::Text(text.to_string()));
+    }
 }
 
-/// Anthropic `content_block_delta` events: `text_delta`, `thinking_delta`, and `input_json_delta` for tool use.
-pub fn anthropic_chunk(line: &str) -> Option<Chunk> {
-    let data = payload(line)?;
-    let value: Value = serde_json::from_str(data).ok()?;
-    match value["type"].as_str()? {
+pub fn openai_chunk(line: &str) -> Option<Chunk> {
+    let mut chunks = Vec::new();
+    openai_chunks(line, &mut chunks);
+    chunks.into_iter().next()
+}
+
+/// Anthropic SSE events: `message_start` input tokens, `content_block_start`, `text_delta`, `thinking_delta`,
+/// `input_json_delta`, `message_delta`, `message_stop`.
+pub fn anthropic_chunks(line: &str, out: &mut Vec<Chunk>) {
+    let Some(data) = payload(line) else { return };
+    let Ok(value) = serde_json::from_str::<Value>(data) else { return };
+    match value["type"].as_str().unwrap_or_default() {
+        "message_start" => {
+            let input = value["message"]["usage"]["input_tokens"].as_i64().unwrap_or_default();
+            if input > 0 {
+                out.push(Chunk::Usage { input, output: 0 });
+            }
+        }
         "content_block_start" => {
             let block = &value["content_block"];
             if block["type"] == "tool_use" {
-                return Some(Chunk::ToolCall {
+                out.push(Chunk::ToolCall {
                     index: value["index"].as_u64().unwrap_or_default() as usize,
                     id: block["id"].as_str().map(str::to_string),
                     name: block["name"].as_str().map(str::to_string),
                     arguments: String::new(),
                 });
             }
-            None
         }
-        "content_block_delta" => match value["delta"]["type"].as_str()? {
+        "content_block_delta" => match value["delta"]["type"].as_str().unwrap_or_default() {
             "text_delta" => {
-                let text = value["delta"]["text"].as_str()?;
-                (!text.is_empty()).then(|| Chunk::Text(text.to_string()))
+                if let Some(text) = value["delta"]["text"].as_str().filter(|text| !text.is_empty()) {
+                    out.push(Chunk::Text(text.to_string()));
+                }
             }
             "thinking_delta" => {
-                let text = value["delta"]["thinking"].as_str()?;
-                (!text.is_empty()).then(|| Chunk::Reasoning(text.to_string()))
+                if let Some(text) = value["delta"]["thinking"].as_str().filter(|text| !text.is_empty()) {
+                    out.push(Chunk::Reasoning(text.to_string()));
+                }
             }
-            "input_json_delta" => Some(Chunk::ToolCall {
+            "input_json_delta" => out.push(Chunk::ToolCall {
                 index: value["index"].as_u64().unwrap_or_default() as usize,
                 id: None,
                 name: None,
                 arguments: value["delta"]["partial_json"].as_str().unwrap_or_default().to_string(),
             }),
-            _ => None,
+            _ => {}
         },
-        "message_delta" => Some(Chunk::Usage {
+        "message_delta" => out.push(Chunk::Usage {
             input: value["usage"]["input_tokens"].as_i64().unwrap_or_default(),
             output: value["usage"]["output_tokens"].as_i64().unwrap_or_default(),
         }),
-        "message_stop" => Some(Chunk::Done),
-        _ => None,
+        "message_stop" => out.push(Chunk::Done),
+        _ => {}
     }
 }
 
-/// Gemini `streamGenerateContent`: `candidates[].content.parts[].text` per event, `usageMetadata` for counts.
-pub fn gemini_chunk(line: &str) -> Option<Chunk> {
-    let data = payload(line)?;
-    let value: Value = serde_json::from_str(data).ok()?;
-    let candidate = value["candidates"].get(0)?;
+pub fn anthropic_chunk(line: &str) -> Option<Chunk> {
+    let mut chunks = Vec::new();
+    anthropic_chunks(line, &mut chunks);
+    chunks.into_iter().next()
+}
+
+/// Gemini `streamGenerateContent`: emits every `text`, `thought`, and `functionCall` part plus `usageMetadata` and
+/// `finishReason` from one SSE event without early-returning.
+pub fn gemini_chunks(line: &str, out: &mut Vec<Chunk>) {
+    let Some(data) = payload(line) else { return };
+    let Ok(value) = serde_json::from_str::<Value>(data) else { return };
     if let Some(usage) = value.get("usageMetadata") {
         let input = usage["promptTokenCount"].as_i64().unwrap_or_default();
         let output = usage["candidatesTokenCount"].as_i64().unwrap_or_default();
         if input > 0 || output > 0 {
-            return Some(Chunk::Usage { input, output });
+            out.push(Chunk::Usage { input, output });
         }
     }
-    let text = candidate["content"]["parts"]
-        .as_array()
-        .map(|parts| parts.iter().filter_map(|part| part["text"].as_str()).collect::<String>())
-        .unwrap_or_default();
+    let Some(candidate) = value["candidates"].get(0) else { return };
     for part in candidate["content"]["parts"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         if let Some(call) = part.get("functionCall") {
-            return Some(Chunk::ToolCall {
-                index: 0,
-                id: None,
-                name: call["name"].as_str().map(str::to_string),
-                arguments: call.get("args").map(|args| args.to_string()).unwrap_or_else(|| "{}".to_string()),
+            let Some(name) = call.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let id = call.get("id").and_then(Value::as_str).map(str::to_string);
+            let arguments = call.get("args").map(|args| args.to_string()).unwrap_or_else(|| "{}".to_string());
+            let thought_signature = part
+                .get("thoughtSignature")
+                .or_else(|| part.get("thought_signature"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            out.push(Chunk::CompleteToolCall {
+                id,
+                name: name.to_string(),
+                arguments,
+                thought_signature,
             });
+            continue;
+        }
+        if let Some(text) = part.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                out.push(Chunk::Reasoning(text.to_string()));
+            } else {
+                out.push(Chunk::Text(text.to_string()));
+            }
         }
     }
-    if !text.is_empty() {
-        return Some(Chunk::Text(text));
+    if candidate["finishReason"].as_str().is_some() {
+        out.push(Chunk::Done);
     }
-    candidate["finishReason"].as_str().is_some().then_some(Chunk::Done)
+}
+
+pub fn gemini_chunk(line: &str) -> Option<Chunk> {
+    let mut chunks = Vec::new();
+    gemini_chunks(line, &mut chunks);
+    chunks.into_iter().next()
 }
 
 /// Reads the socket and the cancel flag together, so an interrupt lands between chunks.
@@ -248,7 +308,7 @@ impl Reader {
 /// Collects chunks into the turn's result.
 struct Turn {
     result: Streamed,
-    partial: Vec<(Option<String>, Option<String>, String)>,
+    partial: Vec<(Option<String>, Option<String>, String, Option<String>)>,
 }
 
 impl Turn {
@@ -268,7 +328,7 @@ impl Turn {
             }
             Chunk::ToolCall { index, id, name, arguments } => {
                 while self.partial.len() <= index {
-                    self.partial.push((None, None, String::new()));
+                    self.partial.push((None, None, String::new(), None));
                 }
                 let slot = &mut self.partial[index];
                 if let Some(id) = id {
@@ -279,9 +339,16 @@ impl Turn {
                 }
                 slot.2.push_str(&arguments);
             }
+            Chunk::CompleteToolCall { id, name, arguments, thought_signature } => {
+                self.partial.push((id, Some(name), arguments, thought_signature));
+            }
             Chunk::Usage { input, output } => {
-                self.result.input = input;
-                self.result.output = output;
+                if input > 0 {
+                    self.result.input = input;
+                }
+                if output > 0 {
+                    self.result.output = output;
+                }
             }
             Chunk::Done => {}
         }
@@ -289,10 +356,14 @@ impl Turn {
 
     fn finish(mut self, interrupted: bool) -> Streamed {
         self.result.interrupted = interrupted;
-        for (index, (id, name, arguments)) in self.partial.into_iter().enumerate() {
+        for (index, (id, name, arguments, thought_signature)) in self.partial.into_iter().enumerate() {
             let Some(name) = name else { continue };
+            let call_id = id.unwrap_or_else(|| format!("call_{index}"));
+            if let Some(sig) = thought_signature {
+                self.result.thought_signatures.insert(call_id.clone(), sig);
+            }
             self.result.tool_calls.push(Call {
-                id: id.unwrap_or_else(|| format!("call_{index}")),
+                id: call_id,
                 name,
                 arguments: serde_json::from_str(&arguments).unwrap_or(Value::Null),
             });
@@ -324,6 +395,20 @@ fn anthropic_tools(tools: &Value) -> Option<Value> {
     (!mapped.is_empty()).then_some(Value::Array(mapped))
 }
 
+fn clean_gemini_schema(value: Value) -> Value {
+    match value {
+        Value::Object(mut map) => {
+            map.remove("$schema");
+            map.remove("additionalProperties");
+            let cleaned: serde_json::Map<String, Value> =
+                map.into_iter().map(|(k, v)| (k, clean_gemini_schema(v))).collect();
+            Value::Object(cleaned)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(clean_gemini_schema).collect()),
+        other => other,
+    }
+}
+
 /// OpenAI tool definitions → Gemini `functionDeclarations`.
 fn gemini_tools(tools: &Value) -> Option<Value> {
     let list = tools.as_array()?;
@@ -331,13 +416,16 @@ fn gemini_tools(tools: &Value) -> Option<Value> {
         .iter()
         .filter_map(|tool| {
             let function = tool.get("function")?;
-            Some(json!({
-                "name": function.get("name")?.as_str()?,
-                "description": function.get("description").and_then(Value::as_str).unwrap_or_default(),
-                "parameters": function
+            let parameters = clean_gemini_schema(
+                function
                     .get("parameters")
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            );
+            Some(json!({
+                "name": function.get("name")?.as_str()?,
+                "description": function.get("description").and_then(Value::as_str).unwrap_or_default(),
+                "parameters": parameters,
             }))
         })
         .collect();
@@ -420,12 +508,19 @@ fn anthropic_messages(messages: &[Value]) -> (String, Vec<Value>) {
     (system, out)
 }
 
-/// The transcript in Gemini's shape: `contents` of `parts`, with `functionCall` and `functionResponse` parts.
-fn gemini_contents(messages: &[Value]) -> Vec<Value> {
+/// The transcript in Gemini's shape: optional `systemInstruction` plus `contents` of `parts`, with
+/// `functionCall` (preserving any `thoughtSignature`) and `functionResponse` parts.
+fn gemini_system_and_contents(messages: &[Value]) -> (Option<String>, Vec<Value>) {
+    let mut system_parts: Vec<String> = Vec::new();
     let names = tool_names(messages);
     let mut out: Vec<Value> = Vec::new();
     for message in messages {
         match message["role"].as_str().unwrap_or_default() {
+            "system" => {
+                if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
+                    system_parts.push(text.to_string());
+                }
+            }
             "user" => {
                 let text = message["content"].as_str().unwrap_or_default();
                 out.push(json!({ "role": "user", "parts": [{ "text": text }] }));
@@ -441,9 +536,13 @@ fn gemini_contents(messages: &[Value]) -> Vec<Value> {
                         .as_str()
                         .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
                         .unwrap_or_else(|| json!({}));
-                    parts.push(json!({
+                    let mut part = json!({
                         "functionCall": { "name": call["function"]["name"].as_str().unwrap_or_default(), "args": args }
-                    }));
+                    });
+                    if let Some(sig) = call.get("thought_signature").and_then(Value::as_str) {
+                        part["thoughtSignature"] = json!(sig);
+                    }
+                    parts.push(part);
                 }
                 if !parts.is_empty() {
                     out.push(json!({ "role": "model", "parts": parts }));
@@ -467,7 +566,8 @@ fn gemini_contents(messages: &[Value]) -> Vec<Value> {
             _ => {}
         }
     }
-    out
+    let system = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
+    (system, out)
 }
 
 async fn send(request: reqwest::RequestBuilder, key: &str, style: Kind) -> Result<reqwest::Response, Error> {
@@ -487,10 +587,8 @@ async fn send(request: reqwest::RequestBuilder, key: &str, style: Kind) -> Resul
     Ok(response)
 }
 
-/// `stream` over whichever shape the provider speaks.
-///
-/// Tool calls are decoded for OpenAI-compatible and Anthropic endpoints; Gemini's tool frames are not ported yet, so
-/// a turn against Gemini answers in text and asks for no tools.
+/// `stream` over whichever shape the provider speaks (OpenAI-compatible, Anthropic, or Gemini, including
+/// multi-round tool calls and tool results on all three).
 pub async fn stream(
     http: &reqwest::Client,
     provider: &Provider,
@@ -503,14 +601,14 @@ pub async fn stream(
     let key = provider.api_key.as_deref().ok_or(Error::MissingKey)?;
     let style = kind(provider);
 
-    let (url, mut body, parse): (String, Value, fn(&str) -> Option<Chunk>) = match style {
+    let (url, mut body, parse): (String, Value, fn(&str, &mut Vec<Chunk>)) = match style {
         Kind::OpenAi => {
             let mut body = json!({ "model": model.id, "messages": messages, "stream": true });
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
                 body["tool_choice"] = json!("auto");
             }
-            (format!("{}/chat/completions", provider.base_url), body, openai_chunk)
+            (format!("{}/chat/completions", provider.base_url), body, openai_chunks)
         }
         Kind::Anthropic => {
             let (system, conversation) = anthropic_messages(messages);
@@ -524,15 +622,19 @@ pub async fn stream(
             if let Some(declarations) = tools.and_then(anthropic_tools) {
                 body["tools"] = declarations;
             }
-            (format!("{}/messages", provider.base_url), body, anthropic_chunk)
+            (format!("{}/messages", provider.base_url), body, anthropic_chunks)
         }
         Kind::Gemini => {
-            let mut body = json!({ "contents": gemini_contents(messages) });
+            let (system, contents) = gemini_system_and_contents(messages);
+            let mut body = json!({ "contents": contents });
+            if let Some(system) = system {
+                body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+            }
             if let Some(declarations) = tools.and_then(gemini_tools) {
                 body["tools"] = declarations;
             }
             let url = format!("{}/models/{}:streamGenerateContent?alt=sse&key={key}", provider.base_url, model.id);
-            (url, body, gemini_chunk)
+            (url, body, gemini_chunks)
         }
     };
 
@@ -547,16 +649,22 @@ pub async fn stream(
     let mut reader = Reader { stream: Box::pin(response.bytes_stream()), cancel: cancel.clone(), interrupted: false };
     let mut lines = Lines::default();
     let mut turn = Turn::new();
+    let mut decoded = Vec::new();
     'outer: loop {
         let Some(bytes) = reader.next().await else { break };
         let bytes = bytes?;
         for line in lines.take(&bytes) {
-            if let Some(chunk) = parse(&line) {
-                let done = chunk == Chunk::Done;
-                turn.feed(chunk, &mut on_delta);
-                if done {
-                    break 'outer;
+            decoded.clear();
+            parse(&line, &mut decoded);
+            let mut done = false;
+            for chunk in decoded.drain(..) {
+                if chunk == Chunk::Done {
+                    done = true;
                 }
+                turn.feed(chunk, &mut on_delta);
+            }
+            if done {
+                break 'outer;
             }
         }
     }
@@ -592,6 +700,72 @@ pub fn client() -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_gemini_tools_thought_signatures_and_usage_in_one_event() {
+        let line = concat!(
+            "data: {",
+            "\"candidates\":[{\"content\":{\"parts\":[",
+            "{\"thought\":true,\"text\":\"thinking\"},",
+            "{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}},\"thoughtSignature\":\"sig_1\"},",
+            "{\"functionCall\":{\"name\":\"list\",\"args\":{}}}",
+            "]},\"finishReason\":\"STOP\"}],",
+            "\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":8}",
+            "}"
+        );
+        let mut turn = Turn::new();
+        let mut chunks = Vec::new();
+        gemini_chunks(line, &mut chunks);
+        let mut reasons = String::new();
+        for chunk in chunks {
+            turn.feed(chunk, &mut |c| {
+                if let Chunk::Reasoning(r) = c {
+                    reasons.push_str(r);
+                }
+            });
+        }
+        let streamed = turn.finish(false);
+        assert_eq!(reasons, "thinking");
+        assert_eq!(streamed.input, 12);
+        assert_eq!(streamed.output, 8);
+        assert_eq!(streamed.tool_calls.len(), 2);
+        assert_eq!(streamed.tool_calls[0].name, "read");
+        assert_eq!(streamed.tool_calls[1].name, "list");
+        assert_eq!(
+            streamed.thought_signatures.get(&streamed.tool_calls[0].id).map(String::as_str),
+            Some("sig_1")
+        );
+
+        let messages = vec![
+            json!({ "role": "system", "content": "Be concise." }),
+            json!({ "role": "user", "content": "Check a.txt" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": { "name": "read", "arguments": "{\"path\":\"a.txt\"}" },
+                    "thought_signature": "sig_1",
+                }, {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "list", "arguments": "{}" },
+                }],
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_0", "content": "hello" }),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "a.txt" }),
+        ];
+        let (system, contents) = gemini_system_and_contents(&messages);
+        assert_eq!(system.as_deref(), Some("Be concise."));
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[1]["role"], json!("model"));
+        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], json!("sig_1"));
+        assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], json!("list"));
+        assert_eq!(contents[2]["role"], json!("user"));
+        assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], json!("read"));
+        assert_eq!(contents[2]["parts"][1]["functionResponse"]["name"], json!("list"));
+    }
 
     #[test]
     fn a_selected_variant_overrides_body_fields() {
@@ -768,7 +942,7 @@ mod tests {
             }]}),
             json!({ "role": "tool", "tool_call_id": "call_1", "content": "hello" }),
         ];
-        let contents = gemini_contents(&messages);
+        let (_, contents) = gemini_system_and_contents(&messages);
         assert_eq!(contents[1]["role"], "model");
         assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], "read");
         assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], "read");
@@ -780,11 +954,11 @@ mod tests {
         let line = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}}]}}]}";
         assert_eq!(
             gemini_chunk(line),
-            Some(Chunk::ToolCall {
-                index: 0,
+            Some(Chunk::CompleteToolCall {
                 id: None,
-                name: Some("read".to_string()),
-                arguments: "{\"path\":\"a.txt\"}".to_string()
+                name: "read".to_string(),
+                arguments: "{\"path\":\"a.txt\"}".to_string(),
+                thought_signature: None,
             })
         );
     }
