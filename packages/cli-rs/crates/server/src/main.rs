@@ -61,6 +61,18 @@ pub(crate) struct BrowserTunnelTicket {
     pub from_attachment: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
+/// A live browser attachment registered over its own WebSocket. A ticket takes the pair of channels once.
+pub(crate) struct BrowserAttachment {
+    pub id: String,
+    pub to_attachment: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    pub from_attachment: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+/// The registry key for one attachment generation.
+fn browser_attachment_key(session: &str, connection: &str, generation: u64) -> String {
+    format!("{session}\0{connection}\0{generation}")
+}
+
 /// One in-flight OAuth PKCE attempt for a remote MCP or wellknown integration.
 #[derive(Clone)]
 pub(crate) struct OAuthAttempt {
@@ -162,6 +174,8 @@ pub(crate) struct App {
     pub(crate) command_attempts: std::sync::Mutex<HashMap<String, CommandAttempt>>,
     /// Single-use browser tunnel tickets bound to `(sessionID, connectionID, protocol, directory)`.
     pub(crate) browser_tunnels: std::sync::Mutex<HashMap<String, BrowserTunnelTicket>>,
+    /// Live browser attachments registered over `/api/experimental/browser/attachment`.
+    pub(crate) browser_attachments: std::sync::Mutex<HashMap<String, BrowserAttachment>>,
     /// Video generation jobs by id: the provider, model, token, and any completed blob.
     pub(crate) video_jobs: std::sync::Mutex<HashMap<String, Value>>,
 }
@@ -365,6 +379,7 @@ async fn main() -> std::io::Result<()> {
         oauth_attempts: std::sync::Mutex::new(HashMap::new()),
         command_attempts: std::sync::Mutex::new(HashMap::new()),
         browser_tunnels: std::sync::Mutex::new(HashMap::new()),
+        browser_attachments: std::sync::Mutex::new(HashMap::new()),
         video_jobs: std::sync::Mutex::new(HashMap::new()),
     });
 
@@ -608,6 +623,7 @@ fn router(app: Shared) -> Router {
         )
         .route("/api/experimental/client-mcp", get(mcp_client_connect))
         .route("/api/experimental/browser/tunnel", get(browser_tunnel))
+        .route("/api/experimental/browser/attachment", get(browser_attachment))
         .route("/api/experimental/lsp", get(lsp_status))
         .route("/api/experimental/lsp/diagnostics", get(lsp_diagnostics))
         .route("/api/experimental/lsp/query", axum::routing::post(lsp_query))
@@ -955,7 +971,7 @@ async fn rpc_call(
     State(app): State<Shared>,
     Path((rpc, method)): Path<(String, String)>,
     body: Option<Json<Value>>,
-) -> Json<Value> {
+) -> Response {
     let input = body.map(|Json(v)| v.get("input").cloned().unwrap_or(v)).unwrap_or(Value::Null);
     let output = match (rpc.as_str(), method.as_str()) {
         ("server", "info") => json!({ "version": VERSION, "directory": app.directory, "port": app.port }),
@@ -973,9 +989,71 @@ async fn rpc_call(
             let servers = app.lsp.status(std::path::Path::new(&app.directory)).await;
             json!({ "servers": servers })
         }
+        ("experimental.browser", "tunnel.ticket") | ("browser", "tunnel.ticket") => {
+            let session = input.get("sessionID").and_then(Value::as_str).unwrap_or_default().trim();
+            let connection = input.get("connectionID").and_then(Value::as_str).unwrap_or_default().trim();
+            let protocol = input.get("protocol").and_then(Value::as_u64).unwrap_or(0);
+            if session.is_empty() || connection.is_empty() || protocol != 1 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "type": "invalid_input", "message": "Invalid browser tunnel ticket input" })),
+                )
+                    .into_response();
+            }
+            // Attachments register with their generation; the newest generation for this connection wins.
+            let matching = {
+                let attachments = app.browser_attachments.lock().unwrap_or_else(|poison| poison.into_inner());
+                attachments
+                    .iter()
+                    .filter(|(candidate, _)| candidate.starts_with(&format!("{session}\0{connection}\0")))
+                    .max_by_key(|(candidate, _)| candidate.rsplit('\0').next().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0))
+                    .map(|(candidate, _)| candidate.clone())
+            };
+            let Some(key) = matching else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "type": "unavailable", "message": "Browser is unavailable." })),
+                )
+                    .into_response();
+            };
+            let Some(attachment) = app
+                .browser_attachments
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&key)
+            else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "type": "unavailable", "message": "Browser is unavailable." })),
+                )
+                    .into_response();
+            };
+            let ticket = opencode_core::session::id("btkt");
+            app.browser_tunnels
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(
+                    ticket.clone(),
+                    BrowserTunnelTicket {
+                        session_id: session.to_string(),
+                        connection_id: connection.to_string(),
+                        protocol: 1,
+                        directory: app.directory.clone(),
+                        expires: now() + 30_000.0,
+                        to_attachment: attachment.to_attachment,
+                        from_attachment: attachment.from_attachment,
+                    },
+                );
+            json!({
+                "ticket": ticket,
+                "expiresIn": 30,
+                "protocol": 1,
+                "path": "/api/experimental/browser/tunnel",
+            })
+        }
         _ => Value::Null,
     };
-    Json(json!({ "output": output }))
+    Json(json!({ "output": output })).into_response()
 }
 
 /// `McpResourceCatalogOutput`: what the connected MCP servers advertise, with the server each entry came from.
@@ -7346,6 +7424,98 @@ async fn run_client_mcp_socket(app: Shared, name: String, socket: WebSocket) {
     }
 }
 
+/// `GET /api/experimental/browser/attachment`: registers a live browser attachment for tunnel tickets.
+///
+/// The desktop attachment keeps this WebSocket open; `experimental.browser/tunnel.ticket` takes its channels to bind
+/// a single browser tunnel. The `x-opencode-browser-attach` header forces a CORS preflight, like the other
+/// browser-facing token endpoints.
+async fn browser_attachment(
+    State(app): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    let preflight = headers
+        .get("x-opencode-browser-attach")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    if preflight != "1" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "the x-opencode-browser-attach header is required" })),
+        )
+            .into_response();
+    }
+    let session = query.get("sessionID").map(|value| value.trim()).filter(|value| !value.is_empty());
+    let connection = query.get("connectionID").map(|value| value.trim()).filter(|value| !value.is_empty());
+    let generation = query.get("generation").and_then(|value| value.parse::<u64>().ok());
+    let (Some(session), Some(connection), Some(generation)) = (session, connection, generation) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "sessionID, connectionID and generation are required" })),
+        )
+            .into_response();
+    };
+    let upgrade = headers
+        .get("upgrade")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    let Some(ws) = ws.ok().filter(|_| upgrade) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "the browser attachment requires a websocket upgrade" })),
+        )
+            .into_response();
+    };
+    let key = browser_attachment_key(session, connection, generation);
+    let id = opencode_core::session::id("att");
+    let (to_attachment, mut to_receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (from_attachment, from_receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    app.browser_attachments
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(
+            key.clone(),
+            BrowserAttachment { id: id.clone(), to_attachment, from_attachment: from_receiver },
+        );
+    ws.on_upgrade(move |socket| async move {
+        let (mut sink, mut stream) = socket.split();
+        loop {
+            tokio::select! {
+                outbound = to_receiver.recv() => {
+                    let Some(bytes) = outbound else { break };
+                    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        break;
+                    }
+                }
+                inbound = stream.next() => {
+                    let Some(Ok(frame)) = inbound else { break };
+                    match frame {
+                        Message::Binary(bytes) => {
+                            if from_attachment.send(bytes.to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Message::Text(text) => {
+                            if from_attachment.send(text.as_bytes().to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut attachments = app.browser_attachments.lock().unwrap_or_else(|poison| poison.into_inner());
+        if attachments.get(&key).map(|attachment| attachment.id == id).unwrap_or(false) {
+            attachments.remove(&key);
+        }
+    })
+}
+
 /// `GET /api/experimental/browser/tunnel`: binary WebSocket relay for desktop browser stream attachments.
 ///
 /// Enforces single-use, header-only ticket authentication (`x-opencode-browser-ticket`), rejects any `?ticket=`
@@ -8792,6 +8962,7 @@ pub(crate) mod fixtures {
             oauth_attempts: std::sync::Mutex::new(HashMap::new()),
             command_attempts: std::sync::Mutex::new(HashMap::new()),
             browser_tunnels: std::sync::Mutex::new(HashMap::new()),
+            browser_attachments: std::sync::Mutex::new(HashMap::new()),
             video_jobs: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -10365,6 +10536,98 @@ mod active_and_tunnel_and_rpc {
         assert_eq!(ping["output"]["ok"], json!(true));
         assert_eq!(ping["output"]["input"]["n"], json!(1));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_attachment_registers_and_mints_a_real_tunnel() {
+        let dir = std::env::temp_dir().join(format!("opencode-batt-{}", opencode_core::session::id("b")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(axum::serve(listener, crate::router(app.clone())).into_future());
+        let http = reqwest::Client::new();
+
+        let attach_request = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!(
+                "ws://127.0.0.1:{port}/api/experimental/browser/attachment?sessionID=ses_1&connectionID=conn_1&generation=1"
+            ))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
+            .header("x-opencode-browser-attach", "1")
+            .body(())
+            .unwrap();
+        let (mut attachment, _) = tokio_tungstenite::connect_async(attach_request).await.expect("attachment upgrades");
+
+        let minted: Value = http
+            .post(format!("http://127.0.0.1:{port}/api/rpc/experimental.browser/tunnel.ticket"))
+            .json(&json!({ "input": { "sessionID": "ses_1", "connectionID": "conn_1", "protocol": 1 } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket = minted["output"]["ticket"].as_str().expect("ticket").to_string();
+        assert_eq!(minted["output"]["expiresIn"], json!(30));
+        assert_eq!(minted["output"]["protocol"], json!(1));
+
+        let missing: reqwest::Response = http
+            .post(format!("http://127.0.0.1:{port}/api/rpc/experimental.browser/tunnel.ticket"))
+            .json(&json!({ "input": { "sessionID": "ses_1", "connectionID": "conn_missing", "protocol": 1 } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let tunnel_request = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("ws://127.0.0.1:{port}/api/experimental/browser/tunnel"))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
+            .header("x-opencode-browser-ticket", &ticket)
+            .header("x-opencode-browser-session", "ses_1")
+            .header("x-opencode-browser-connection", "conn_1")
+            .header("x-opencode-browser-protocol", "1")
+            .body(())
+            .unwrap();
+        let (mut tunnel, _) = tokio_tungstenite::connect_async(tunnel_request).await.expect("tunnel upgrades");
+
+        attachment.send(ClientMessage::Binary(vec![1, 2, 3].into())).await.unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), tunnel.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(frame, ClientMessage::Binary(vec![1, 2, 3].into()));
+
+        tunnel.send(ClientMessage::Binary(vec![9, 8, 7].into())).await.unwrap();
+        let back = tokio::time::timeout(std::time::Duration::from_secs(5), attachment.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(back, ClientMessage::Binary(vec![9, 8, 7].into()));
+
+        let reuse = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("ws://127.0.0.1:{port}/api/experimental/browser/tunnel"))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
+            .header("x-opencode-browser-ticket", &ticket)
+            .header("x-opencode-browser-session", "ses_1")
+            .header("x-opencode-browser-connection", "conn_1")
+            .header("x-opencode-browser-protocol", "1")
+            .body(())
+            .unwrap();
+        assert!(tokio_tungstenite::connect_async(reuse).await.is_err());
+
+        let _ = tunnel.close(None).await;
+        let _ = attachment.close(None).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

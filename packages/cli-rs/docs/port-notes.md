@@ -1020,6 +1020,12 @@ Durable verification logs are under `/data/verification` on the instabox. Full-w
   `request_id`-based jobs, `GET .../video/{id}` polls once per request, downloads a finished video
   without forwarding the API key, stores it as a blob, and caches the completed blobs on the job.
   Other video protocols and voice transports remain unsupported.
+- Browser attachment registration/ticket issuance: `GET /api/experimental/browser/attachment`
+  accepts an authenticated WebSocket (`x-opencode-browser-attach: 1`, `sessionID`,
+  `connectionID`, `generation`), and `POST /api/rpc/experimental.browser/tunnel.ticket` mints a
+  single-use ticket bound to the newest live generation. The existing tunnel route consumes it and
+  relays binary frames both ways. The registration socket is a Rust extension: upstream keeps the
+  attachment in-process, while this port must accept an out-of-process desktop attachment.
 - Real rust-analyzer verification: `rustup component add rust-analyzer` installs the binary; the
   ignored test `lsp::tests::real_rust_analyzer_reports_a_type_error_and_hover` starts it against a
   temp Cargo project and asserts a `mismatched types` diagnostic plus an `i32` hover. It passes
