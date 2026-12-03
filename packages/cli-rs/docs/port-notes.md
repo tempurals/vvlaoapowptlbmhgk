@@ -1014,10 +1014,16 @@ Durable verification logs are under `/data/verification` on the instabox. Full-w
 - Sessions now carry `time.busy`, `time.idle` and the last `outcome`; each settled turn appends an
   `idle` transcript row. Assistant messages record the provider's input/output token usage, and
   `/api/session/{id}/context` starts at the last compaction row like TypeScript.
-- Known ordering difference: a compaction queued during a running turn can appear after the
-  `idle` row in Rust, while TypeScript records the queued compaction before it. The messages are
-  the same; only their `session.message` order differs in that case.
-
+- A compaction queued during a running turn is delivered before the turn's `idle` row, matching
+  TypeScript's `session.message` order; the regression test asserts compaction precedes idle.
+- xAI-compatible video generation is implemented: `POST /api/experimental/generate/video` submits
+  `request_id`-based jobs, `GET .../video/{id}` polls once per request, downloads a finished video
+  without forwarding the API key, stores it as a blob, and caches the completed blobs on the job.
+  Other video protocols and voice transports remain unsupported.
+- Real rust-analyzer verification: `rustup component add rust-analyzer` installs the binary; the
+  ignored test `lsp::tests::real_rust_analyzer_reports_a_type_error_and_hover` starts it against a
+  temp Cargo project and asserts a `mismatched types` diagnostic plus an `i32` hover. It passes
+  explicitly with the toolchain bin on `PATH`; mock LSP tests remain the default suite.
 Tests: `builtins_tests::builtin_skills_commands_and_references_are_served`,
 `builtins_tests::embedded_builtins_keep_the_typescript_text_and_api_switch`, and the extended
 `active_and_tunnel_and_rpc::active_sessions_reports_running_turns_and_clears_on_idle` (queued
