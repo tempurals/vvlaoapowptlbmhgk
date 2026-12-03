@@ -305,6 +305,8 @@ pub async fn run(
 
     let _ = app.store.complete(&session, &message_id, total_input, total_output).await;
     let outcome = if was_interrupted { "interrupted" } else { "succeeded" };
+    // A compaction queued while this turn ran belongs before the idle row, as TypeScript records it.
+    let _ = crate::deliver_front_compaction(&app, &session).await;
     let _ = app.store.append(&session, opencode_core::message::Message::idle(outcome)).await;
     let finished_at = opencode_core::session::now();
     let _ = app.store.update(&session, move |session| {

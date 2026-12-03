@@ -1031,4 +1031,58 @@ while True:
         assert!(server.map(|server| server.language == "rust").unwrap_or(true));
         assert!(for_path(Path::new("a.unknown")).is_none());
     }
+
+    #[tokio::test]
+    #[ignore = "requires a real rust-analyzer binary"]
+    async fn real_rust_analyzer_reports_a_type_error_and_hover() {
+        let Ok(output) = std::process::Command::new("rustup").args(["which", "rust-analyzer"]).output() else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let binary = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !Path::new(&binary).exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("opencode-lsp-real-{}", crate::session::id("t")));
+        std::fs::create_dir_all(dir.join("src")).expect("project");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("manifest");
+        let source = "fn main() {\n    let value: i32 = \"text\";\n    println!(\"{value}\");\n}\n\nfn answer() -> i32 {\n    42\n}\n";
+        let file = dir.join("src/main.rs");
+        std::fs::write(&file, source).expect("source");
+
+        let manager = LspManager::with_servers(vec![Server {
+            language: "rust".to_string(),
+            command: vec![binary],
+            extensions: vec!["rs"],
+        }]);
+        let mut diagnostics = Vec::new();
+        for _ in 0..15 {
+            diagnostics = manager.diagnose_file(&dir, &file, source).await;
+            if !diagnostics.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        assert!(!diagnostics.is_empty(), "rust-analyzer reported no diagnostics");
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic.message.contains("mismatched types")),
+            "expected the type error: {diagnostics:?}"
+        );
+        let mut hover = None;
+        for _ in 0..15 {
+            hover = manager.hover(&dir, &file, 6, 4).await.expect("hover");
+            if hover.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(hover.as_ref().is_some_and(|text| text.contains("i32")), "expected a hover type: {hover:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

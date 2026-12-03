@@ -162,6 +162,8 @@ pub(crate) struct App {
     pub(crate) command_attempts: std::sync::Mutex<HashMap<String, CommandAttempt>>,
     /// Single-use browser tunnel tickets bound to `(sessionID, connectionID, protocol, directory)`.
     pub(crate) browser_tunnels: std::sync::Mutex<HashMap<String, BrowserTunnelTicket>>,
+    /// Video generation jobs by id: the provider, model, token, and any completed blob.
+    pub(crate) video_jobs: std::sync::Mutex<HashMap<String, Value>>,
 }
 
 /// How much raw output a terminal keeps for replay.
@@ -363,6 +365,7 @@ async fn main() -> std::io::Result<()> {
         oauth_attempts: std::sync::Mutex::new(HashMap::new()),
         command_attempts: std::sync::Mutex::new(HashMap::new()),
         browser_tunnels: std::sync::Mutex::new(HashMap::new()),
+        video_jobs: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -6061,6 +6064,31 @@ async fn session_log(
         .into_response()
 }
 
+/// Delivers a compaction at the front of `session`'s inbox before the turn records its idle row, so the transcript
+/// order matches TypeScript: compaction, then idle. Returns whether one was delivered.
+pub(crate) async fn deliver_front_compaction(app: &Shared, session: &str) -> bool {
+    let item = {
+        let mut inbox = app.inbox.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(queue) = inbox.get_mut(session) else { return false };
+        if queue.first().map(|item| item["type"] == json!("compaction")) != Some(true) {
+            return false;
+        }
+        let item = queue.remove(0);
+        if queue.is_empty() {
+            inbox.remove(session);
+        }
+        item
+    };
+    let session_model = app.store.get(session).await.and_then(|row| row.get("model").cloned());
+    let Some((provider, model)) = pick_model(app, &Value::Null, session_model.as_ref()) else { return false };
+    let inbox_id = item["id"].as_str().unwrap_or_default().to_string();
+    let message = opencode_core::message::Message::compaction(inbox_id.clone(), "manual");
+    let _ = app.store.append(session, message).await;
+    let _ = app.bus.send(opencode_core::event::inbox_delivered(&app.sequencer, session, &inbox_id));
+    tokio::spawn(compact(app.clone(), session.to_string(), inbox_id, provider, model));
+    true
+}
+
 /// Pops the first queued prompt of `session` and starts its turn. Called when a turn ends and by `background`.
 pub(crate) async fn drain_inbox(app: Shared, session: String) {
     let item = {
@@ -6413,18 +6441,293 @@ async fn generate_image(State(app): State<Shared>, body: Option<Json<Value>>) ->
     }
 }
 
-/// Video generation needs a video model, which this port's config does not carry.
-async fn generate_video() -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": "video generation is not supported by this port" })),
-    )
-        .into_response()
+/// Stores `body` as a blob under its hash and returns its `BlobInfo`; shared by uploads and generated videos.
+async fn write_blob_bytes(
+    app: &App,
+    name: &str,
+    session: Option<&str>,
+    mime: &str,
+    body: &[u8],
+) -> Result<Value, String> {
+    tokio::fs::create_dir_all(&app.blob_dir).await.map_err(|error| error.to_string())?;
+    let id = blob_id(body);
+    let content = app.blob_dir.join(&id);
+    if !content.exists() {
+        tokio::fs::write(&content, body).await.map_err(|error| error.to_string())?;
+    }
+    let meta_path = app.blob_dir.join(format!("{id}.json"));
+    let existing = tokio::fs::read(&meta_path)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let created = existing.as_ref().and_then(|meta| meta["created"].as_f64()).unwrap_or_else(now);
+    let meta = json!({
+        "id": id,
+        "sessionID": session,
+        "name": name,
+        "mime": mime,
+        "bytes": body.len() as f64,
+        "created": created,
+        "updated": now(),
+        "metadata": existing.as_ref().and_then(|meta| meta.get("metadata").cloned()).unwrap_or(Value::Null),
+    });
+    tokio::fs::write(&meta_path, meta.to_string()).await.map_err(|error| error.to_string())?;
+    Ok(blob_info(&meta))
 }
 
-/// No video job was ever created.
-async fn generate_video_get() -> Response {
-    not_found("video job")
+/// `POST /api/experimental/generate/video`: submits an xAI video job and returns its id.
+async fn generate_video(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
+    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
+    let invalid = |field: &str, message: &str| {
+        (StatusCode::BAD_REQUEST, Json(json!({ "_tag": "InvalidRequestError", "field": field, "message": message })))
+            .into_response()
+    };
+    if !input.get("prompt").is_some_and(Value::is_string) {
+        return invalid("prompt", "prompt must be a string");
+    }
+    let Some(reference) = input.get("model").filter(|model| model.is_object()) else {
+        return invalid("model", "A video model reference is required");
+    };
+    let Some(provider_id) = reference.get("providerID").and_then(Value::as_str) else {
+        return invalid("model.providerID", "providerID is required");
+    };
+    let Some(model_id) = reference.get("id").and_then(Value::as_str) else {
+        return invalid("model.id", "model id is required");
+    };
+    let Some((mut provider, model)) = generate_model(&app, &input) else {
+        return (StatusCode::NOT_FOUND, Json(json!({
+            "_tag": "ModelNotFoundError", "providerID": provider_id, "modelID": model_id,
+            "message": format!("Model not found: {provider_id}/{model_id}")
+        }))).into_response();
+    };
+    if model.model_type != "video" {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+            "_tag": "UnsupportedModelError", "providerID": provider.id, "modelID": model.id, "capability": "video",
+            "message": format!("{}/{} is a {} model, not a video model", provider.id, model.id, model.model_type)
+        }))).into_response();
+    }
+    if !(provider.package.contains("xai") || provider.base_url.contains("x.ai")) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+            "_tag": "UnsupportedModelError", "providerID": provider.id, "modelID": model.id, "capability": "video",
+            "message": "This provider's video protocol is not implemented"
+        }))).into_response();
+    }
+    let active_key = {
+        let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+        credentials.iter().find(|entry| entry["integrationID"] == json!(provider.id) && entry["active"] == json!(true))
+            .and_then(|entry| entry["value"]["key"].as_str()).map(str::to_string)
+    };
+    if let Some(key) = active_key {
+        provider.api_key = Some(key);
+    }
+    let mut request_body = json!({ "model": model.id, "prompt": input["prompt"] });
+    for (source, target) in [("start", "image"), ("end", "last_frame")] {
+        if let Some(file) = input.get(source).filter(|file| file.is_object()) {
+            let (Some(data), Some(mime)) =
+                (file.get("data").and_then(Value::as_str), file.get("mime").and_then(Value::as_str))
+            else {
+                return invalid(source, "image references need base64 data and a MIME type");
+            };
+            request_body[target] = json!({ "url": format!("data:{mime};base64,{data}") });
+        }
+    }
+    if let Some(references) = input.get("references").and_then(Value::as_array) {
+        let images: Vec<Value> = references
+            .iter()
+            .filter(|file| file["mime"].as_str().map(|mime| mime.starts_with("image/")).unwrap_or(false))
+            .filter_map(|file| {
+                Some(json!({ "url": format!("data:{};base64,{}", file["mime"].as_str()?, file["data"].as_str()?) }))
+            })
+            .collect();
+        if !images.is_empty() {
+            request_body["reference_images"] = json!(images);
+        }
+    }
+    if let Some(duration) = input.get("duration").and_then(Value::as_u64) {
+        if duration == 0 || duration > 60 {
+            return invalid("duration", "duration must be between 1 and 60 seconds");
+        }
+        request_body["duration"] = json!(duration);
+    }
+    if let Some(aspect) = input.get("aspect").and_then(Value::as_str).filter(|aspect| *aspect != "auto") {
+        request_body["aspect_ratio"] = json!(aspect);
+    }
+    if let Some(resolution) = input.get("resolution").and_then(Value::as_str) {
+        request_body["resolution"] = json!(resolution);
+    }
+    if let Some(sound) = input.get("sound").and_then(Value::as_bool) {
+        request_body["generate_audio"] = json!(sound);
+    }
+    if let Some(variant) = &model.variant {
+        if let Some(object) = request_body.as_object_mut() {
+            object.extend(variant.body.clone());
+        }
+    }
+    let url = format!("{}/videos/generations", provider.base_url.trim_end_matches('/'));
+    let mut request = app.http.post(url).timeout(std::time::Duration::from_secs(60)).json(&request_body);
+    if let Some(key) = &provider.api_key {
+        request = request.bearer_auth(key);
+    }
+    if let Some(variant) = &model.variant {
+        for (name, value) in &variant.headers {
+            request = request.header(name, value);
+        }
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": "Video provider request failed" }))).into_response(),
+    };
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        return (StatusCode::BAD_GATEWAY, Json(json!({
+            "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider",
+            "message": format!("Video provider returned HTTP {status}"), "status": status
+        }))).into_response();
+    }
+    let started: Value = match response.json().await {
+        Ok(value) => value,
+        Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": "Video provider returned invalid JSON" }))).into_response(),
+    };
+    let Some(token) = started.get("request_id").and_then(Value::as_str) else {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": "Video provider returned no request id" }))).into_response();
+    };
+    let id = video_id();
+    let job = json!({
+        "id": id,
+        "providerID": provider.id,
+        "baseURL": provider.base_url,
+        "apiKey": provider.api_key,
+        "headers": model.variant.as_ref().map(|variant| json!(variant.headers)).unwrap_or(json!([])),
+        "token": token,
+        "created": now(),
+    });
+    app.video_jobs
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(id.clone(), job);
+    Json(json!({ "data": { "id": id, "status": "running" } })).into_response()
+}
+
+/// A `Generate.VideoID`: `video_` + 12 hex + 14 alphanumeric characters.
+fn video_id() -> String {
+    let raw = opencode_core::session::id("video");
+    let hex = raw.split_once('_').map(|(_, hex)| hex).unwrap_or(&raw);
+    let hex = format!("{hex:0>26}");
+    format!("video_{}{}", &hex[..12], &hex[12..26])
+}
+
+/// `GET /api/experimental/generate/video/{id}`: polls the provider and materializes a finished video as a blob.
+async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    let Some(job) = app
+        .video_jobs
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&id)
+        .cloned()
+    else {
+        return (StatusCode::NOT_FOUND, Json(json!({
+            "_tag": "VideoNotFoundError", "videoID": id, "message": format!("Video not found: {id}")
+        }))).into_response();
+    };
+    if let Some(completed) = job.get("completed").filter(|value| !value.is_null()) {
+        return Json(json!({ "data": { "id": id, "status": "completed", "blobs": completed } })).into_response();
+    }
+    let base = job["baseURL"].as_str().unwrap_or_default().trim_end_matches('/').to_string();
+    let token = job["token"].as_str().unwrap_or_default();
+    let provider_id = job["providerID"].as_str().unwrap_or_default().to_string();
+    let mut request = app
+        .http
+        .get(format!("{base}/videos/{token}"))
+        .timeout(std::time::Duration::from_secs(60));
+    if let Some(key) = job["apiKey"].as_str() {
+        request = request.bearer_auth(key);
+    }
+    if let Some(headers) = job["headers"].as_array() {
+        for pair in headers {
+            if let (Some(name), Some(value)) = (pair.get(0).and_then(Value::as_str), pair.get(1).and_then(Value::as_str)) {
+                request = request.header(name, value);
+            }
+        }
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video status request failed" }))).into_response(),
+    };
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        return (StatusCode::BAD_GATEWAY, Json(json!({
+            "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider",
+            "message": format!("Video provider returned HTTP {status}"), "status": status
+        }))).into_response();
+    }
+    let document: Value = match response.json().await {
+        Ok(value) => value,
+        Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video provider returned invalid JSON" }))).into_response(),
+    };
+    match document["status"].as_str().unwrap_or_default() {
+        "pending" | "processing" | "running" => {
+            Json(json!({ "data": { "id": id, "status": "running" } })).into_response()
+        }
+        "done" | "completed" => {
+            let Some(address) = document["video"]["url"].as_str() else {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video provider returned no video" }))).into_response();
+            };
+            let Ok(url) = reqwest::Url::parse(address) else {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video provider returned an invalid URL" }))).into_response();
+            };
+            if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video URL must use HTTP(S)" }))).into_response();
+            }
+            let response = match app.http.get(url).timeout(std::time::Duration::from_secs(180)).send().await {
+                Ok(response) => response,
+                Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video download failed" }))).into_response(),
+            };
+            let bytes = match download_bytes(response, 512 * 1024 * 1024).await {
+                Ok(bytes) => bytes,
+                Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": error }))).into_response(),
+            };
+            let blob = match write_blob_bytes(&app, "video.mp4", None, "video/mp4", &bytes).await {
+                Ok(blob) => blob,
+                Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
+            };
+            let blobs = json!([blob]);
+            if let Some(job) = app
+                .video_jobs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get_mut(&id)
+            {
+                job["completed"] = blobs.clone();
+            }
+            Json(json!({ "data": { "id": id, "status": "completed", "blobs": blobs } })).into_response()
+        }
+        "failed" | "expired" => {
+            let reason = if document["status"] == json!("expired") { "expired" } else { "failed" };
+            let message = document["error"]["message"].as_str().unwrap_or("Video generation failed").to_string();
+            Json(json!({ "data": { "id": id, "status": "error", "error": message, "reason": reason } })).into_response()
+        }
+        other => (StatusCode::BAD_GATEWAY, Json(json!({
+            "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider",
+            "message": format!("Video provider returned unknown status: {other}")
+        }))).into_response(),
+    }
+}
+
+/// Reads a bounded response body; a declared or streamed overflow is an error.
+async fn download_bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|length| length > limit as u64) {
+        return Err("Video exceeds the size limit".to_string());
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "Failed to read video".to_string())?;
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err("Video exceeds the size limit".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// `ExperimentalGenerateDecisionsOutput`: answers the questions through the text model.
@@ -8489,6 +8792,7 @@ pub(crate) mod fixtures {
             oauth_attempts: std::sync::Mutex::new(HashMap::new()),
             command_attempts: std::sync::Mutex::new(HashMap::new()),
             browser_tunnels: std::sync::Mutex::new(HashMap::new()),
+            video_jobs: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -8506,6 +8810,9 @@ mod media_tests;
 
 #[cfg(test)]
 mod builtins_tests;
+
+#[cfg(test)]
+mod video_tests;
 
 #[cfg(test)]
 mod pty_socket {
@@ -10034,6 +10341,24 @@ mod active_and_tunnel_and_rpc {
         })
         .await
         .expect("the queued compaction was delivered");
+
+        let ordered: Value = http
+            .get(format!("{base}/api/session/{id}/message?order=asc"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let types: Vec<&str> = ordered["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["type"].as_str())
+            .collect();
+        let compaction = types.iter().position(|kind| *kind == "compaction").expect("compaction row");
+        let idle = types.iter().position(|kind| *kind == "idle").expect("idle row");
+        assert!(compaction < idle, "the queued compaction must precede idle: {types:?}");
 
         // RPC built-ins
         let ping: Value = http.post(format!("{base}/api/rpc/server/ping")).json(&json!({ "input": { "n": 1 } })).send().await.unwrap().json().await.unwrap();
