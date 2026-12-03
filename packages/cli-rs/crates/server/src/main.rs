@@ -128,8 +128,10 @@ pub(crate) struct App {
     pub(crate) mcp: tokio::sync::Mutex<McpState>,
     /// The shells this server started, by id, for the terminal panes and the composer.
     pub(crate) shells: std::sync::Mutex<HashMap<String, ShellRecord>>,
-    /// The credentials the user stored, as `CredentialEntry` documents. In memory: the port keeps no secret store yet.
+    /// The credentials the user stored, as `CredentialEntry` documents. Persisted to `credentials_file`.
     pub(crate) credentials: std::sync::Mutex<Vec<Value>>,
+    /// Where credentials are saved; reloaded on startup.
+    pub(crate) credentials_file: std::path::PathBuf,
     /// Pairing codes by code, with the epoch millisecond each expires at.
     pub(crate) pairings: std::sync::Mutex<HashMap<String, f64>>,
     /// The persistent terminals this server started, by id.
@@ -342,6 +344,7 @@ async fn main() -> std::io::Result<()> {
     let url = format!("http://127.0.0.1:{}", address.port());
 
     let (bus, _) = tokio::sync::broadcast::channel(512);
+    let credentials_file = paths.data.join("credentials.json");
     let app = Arc::new(App {
         store,
         config: std::sync::RwLock::new(config),
@@ -358,7 +361,8 @@ async fn main() -> std::io::Result<()> {
         http: opencode_core::provider::client(),
         mcp: tokio::sync::Mutex::new(mcp),
         shells: std::sync::Mutex::new(HashMap::new()),
-        credentials: std::sync::Mutex::new(Vec::new()),
+        credentials: std::sync::Mutex::new(load_credentials(&credentials_file)),
+        credentials_file,
         pairings: std::sync::Mutex::new(HashMap::new()),
         ptys: std::sync::Mutex::new(HashMap::new()),
         watches: std::sync::Mutex::new(HashMap::new()),
@@ -2760,6 +2764,50 @@ async fn vcs_diff(State(app): State<Shared>, Query(query): Query<HashMap<String,
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
 
+/// Reads stored credentials; a missing or malformed file is empty.
+fn load_credentials(path: &std::path::Path) -> Vec<Value> {
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { return Vec::new() };
+    value
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|entry| entry.get("id").and_then(Value::as_str).is_some())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Saves credentials atomically with owner-only permissions, so a crash never leaves a partial file.
+fn save_credentials(path: &std::path::Path, credentials: &[Value]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        use std::io::Write;
+        file.write_all(&serde_json::to_vec(credentials).map_err(std::io::Error::other)?)?;
+        file.flush()?;
+    }
+    std::fs::rename(&temporary, path)
+}
+
+/// Persists the current credential list; a failed write never fails the request that changed it.
+fn persist_credentials(app: &App) {
+    let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+    let _ = save_credentials(&app.credentials_file, &credentials);
+}
+
 /// `CredentialListOutput`: the stored credentials, in `data` mode.
 async fn credential_list(State(app): State<Shared>) -> Json<Value> {
     let data = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
@@ -2805,6 +2853,8 @@ async fn credential_create(State(app): State<Shared>, body: Option<Json<Value>>)
         "value": value,
     });
     credentials.push(entry.clone());
+    drop(credentials);
+    persist_credentials(&app);
     Json(json!({ "data": entry })).into_response()
 }
 
@@ -2827,6 +2877,8 @@ async fn credential_update(
     if let Some(label) = label {
         entry["label"] = json!(label);
     }
+    drop(credentials);
+    persist_credentials(&app);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -2844,6 +2896,8 @@ async fn credential_activate(State(app): State<Shared>, Path(credential): Path<S
         let same = entry["integrationID"] == json!(integration);
         entry["active"] = json!(same && entry["id"] == json!(credential));
     }
+    drop(credentials);
+    persist_credentials(&app);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -2852,7 +2906,14 @@ async fn credential_remove(State(app): State<Shared>, Path(credential): Path<Str
     let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
     let before = credentials.len();
     credentials.retain(|entry| entry["id"] != json!(credential));
-    if credentials.len() == before { StatusCode::NOT_FOUND } else { StatusCode::NO_CONTENT }
+    let removed = credentials.len() != before;
+    drop(credentials);
+    if removed {
+        persist_credentials(&app);
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 /// `PluginGuiOutput`: no plugin runs in this server, so a bundle request has nothing to return.
@@ -5419,6 +5480,8 @@ async fn integration_connect_key(
         "active": true,
         "value": { "type": "key", "key": key },
     }));
+    drop(credentials);
+    persist_credentials(&app);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -5694,6 +5757,7 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
             },
         }));
     }
+    persist_credentials(app);
 
     if let Some(server_name) = &attempt.server_name {
         let updated = {
@@ -5946,6 +6010,7 @@ async fn integration_command_connect(
                         "value": { "type": "key", "key": token },
                     }));
                 }
+                persist_credentials(&app_bg);
                 if let Some(entry) = app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg) {
                     if entry.status == "pending" {
                         entry.status = "complete".to_string();
@@ -9139,7 +9204,8 @@ pub(crate) mod fixtures {
             http: opencode_core::provider::client(),
             mcp: tokio::sync::Mutex::new(McpState::default()),
             shells: std::sync::Mutex::new(HashMap::new()),
-            credentials: std::sync::Mutex::new(Vec::new()),
+            credentials: std::sync::Mutex::new(load_credentials(&directory.join("credentials.json"))),
+            credentials_file: directory.join("credentials.json"),
             pairings: std::sync::Mutex::new(HashMap::new()),
             ptys: std::sync::Mutex::new(HashMap::new()),
             watches: std::sync::Mutex::new(HashMap::new()),
@@ -9188,6 +9254,9 @@ mod video_tests;
 
 #[cfg(test)]
 mod goal_tests;
+
+#[cfg(test)]
+mod credential_tests;
 
 #[cfg(test)]
 mod pty_socket {

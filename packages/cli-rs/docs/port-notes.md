@@ -1026,6 +1026,11 @@ Durable verification logs are under `/data/verification` on the instabox. Full-w
   single-use ticket bound to the newest live generation. The existing tunnel route consumes it and
   relays binary frames both ways. The registration socket is a Rust extension: upstream keeps the
   attachment in-process, while this port must accept an out-of-process desktop attachment.
+- Credentials persist: create/update/activate/delete, integration key connect, OAuth code exchange and
+  command auth all rewrite `<data>/opencode/credentials.json` atomically with mode 0600. Startup loads
+  the file, ignoring a missing or malformed document. The restart-survival test creates a key over
+  HTTP, recreates the app over the same directory, checks the credential and its active state, then
+  deletes it and verifies the reloaded app sees an empty list.
 - Goal command: `POST /api/session/{id}/command` with name `goal` creates a goal and starts the
   first synthetic round; `pause`, `resume`, and `clear` update the session state. A background loop
   waits for the running turn and any queued prompt, then schedules continuation rounds up to

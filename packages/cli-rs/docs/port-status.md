@@ -17,7 +17,7 @@ The legacy `scripts/parity.py` compares filtered shapes, now rejects one-sided e
 - PTY handoff returns null; a persistent daemon and restart transfer are not implemented.
 - Arbitrary plugin RPC registration/dispatch remains unimplemented.
 - The goal command is implemented (`/goal <objective>`, pause, resume, clear) with a round-limited continuation loop and `opencode.goal/get`; interrupted turns pause the goal.
-- Credentials, OAuth state, jobs, automations and several registries are not all durable across restarts.
+- Credentials and OAuth tokens persist to an owner-only `credentials.json` and reload at startup; OAuth attempts, jobs, automations and several registries remain in memory.
 - LSP has mock tests plus an ignored real rust-analyzer test; run it with `cargo test -p opencode-core lsp::tests::real_rust_analyzer -- --ignored`.
 - Snapshots copy transcripts, not workspace files, and can cost O(transcript length × steps).
 
