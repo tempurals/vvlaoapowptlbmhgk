@@ -87,7 +87,7 @@ pub struct AuthServerMetadata {
     pub scopes_supported: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveryState {
     pub resource: String,
     pub authorization_server: String,

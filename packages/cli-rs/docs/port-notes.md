@@ -1031,6 +1031,15 @@ Durable verification logs are under `/data/verification` on the instabox. Full-w
   the file, ignoring a missing or malformed document. The restart-survival test creates a key over
   HTTP, recreates the app over the same directory, checks the credential and its active state, then
   deletes it and verifies the reloaded app sees an empty list.
+- Automations persist to `<data>/opencode/automations.json` (array of records, mode 0600). Startup
+  reloads them and restarts a scheduler task per automation; create, pause, resume, delete and each
+  run rewrite the file. The restart test creates an hourly automation over HTTP, reloads the app,
+  pauses it, reloads again, deletes it, and verifies a fourth app sees an empty list.
+- OAuth attempts persist to `<data>/opencode/oauth_attempts.json` with integration, discovery,
+  client/PKCE state, status, error and timing. Startup reloads them; status expiry, cancellation and
+  completion rewrite the file. In-flight loopback callback listeners are not recreated, so a pending
+  attempt can still be completed by pasting the code. The restart test seeds pending and expired
+  attempts, checks status/expiry, cancels one, and reloads the remaining expired attempt.
 - Goal command: `POST /api/session/{id}/command` with name `goal` creates a goal and starts the
   first synthetic round; `pause`, `resume`, and `clear` update the session state. A background loop
   waits for the running turn and any queued prompt, then schedules continuation rounds up to

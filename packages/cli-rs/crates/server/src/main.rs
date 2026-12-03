@@ -142,6 +142,8 @@ pub(crate) struct App {
     pub(crate) blob_dir: std::path::PathBuf,
     /// The automations a client created, by id, each with its scheduler task polling the record.
     pub(crate) automations: std::sync::Mutex<HashMap<String, Value>>,
+    /// Where automations are saved; reloaded on startup.
+    pub(crate) automations_file: std::path::PathBuf,
     /// Terminal connect tickets: the terminal each is bound to, and when it expires.
     pub(crate) pty_tickets: std::sync::Mutex<HashMap<String, (String, f64)>>,
     /// Forms waiting for answers, by id, as documents with a `state`.
@@ -172,6 +174,8 @@ pub(crate) struct App {
     pub(crate) lsp: Arc<opencode_core::lsp::LspManager>,
     /// Active OAuth attempts keyed by `attemptID`.
     pub(crate) oauth_attempts: std::sync::Mutex<HashMap<String, OAuthAttempt>>,
+    /// Where OAuth attempts are saved; reloaded on startup.
+    pub(crate) oauth_attempts_file: std::path::PathBuf,
     /// Active command authentication attempts keyed by `attemptID`.
     pub(crate) command_attempts: std::sync::Mutex<HashMap<String, CommandAttempt>>,
     /// Single-use browser tunnel tickets bound to `(sessionID, connectionID, protocol, directory)`.
@@ -345,6 +349,8 @@ async fn main() -> std::io::Result<()> {
 
     let (bus, _) = tokio::sync::broadcast::channel(512);
     let credentials_file = paths.data.join("credentials.json");
+    let automations_file = paths.data.join("automations.json");
+    let oauth_attempts_file = paths.data.join("oauth_attempts.json");
     let app = Arc::new(App {
         store,
         config: std::sync::RwLock::new(config),
@@ -367,7 +373,8 @@ async fn main() -> std::io::Result<()> {
         ptys: std::sync::Mutex::new(HashMap::new()),
         watches: std::sync::Mutex::new(HashMap::new()),
         blob_dir: paths.data.join("blobs"),
-        automations: std::sync::Mutex::new(HashMap::new()),
+        automations: std::sync::Mutex::new(load_automations(&automations_file)),
+        automations_file,
         pty_tickets: std::sync::Mutex::new(HashMap::new()),
         forms: std::sync::Mutex::new(HashMap::new()),
         permission_requests: std::sync::Mutex::new(HashMap::new()),
@@ -382,13 +389,25 @@ async fn main() -> std::io::Result<()> {
         wellknown: std::sync::Mutex::new(Vec::new()),
         mcp_tickets: std::sync::Mutex::new(HashMap::new()),
         lsp: opencode_core::lsp::shared(),
-        oauth_attempts: std::sync::Mutex::new(HashMap::new()),
+        oauth_attempts: std::sync::Mutex::new(load_oauth_attempts(&oauth_attempts_file)),
+        oauth_attempts_file,
         command_attempts: std::sync::Mutex::new(HashMap::new()),
         browser_tunnels: std::sync::Mutex::new(HashMap::new()),
         browser_attachments: std::sync::Mutex::new(HashMap::new()),
         video_jobs: std::sync::Mutex::new(HashMap::new()),
         goals: std::sync::Mutex::new(HashMap::new()),
     });
+
+    let automation_ids: Vec<String> = app
+        .automations
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    for id in automation_ids {
+        tokio::spawn(run_automation(app.clone(), id));
+    }
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
     write_registration(&registration, &url)?;
@@ -2808,6 +2827,129 @@ fn persist_credentials(app: &App) {
     let _ = save_credentials(&app.credentials_file, &credentials);
 }
 
+/// Saves a JSON value atomically with owner-only permissions.
+fn save_json(path: &std::path::Path, value: &Value) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        use std::io::Write;
+        file.write_all(&serde_json::to_vec(value).map_err(std::io::Error::other)?)?;
+        file.flush()?;
+    }
+    std::fs::rename(&temporary, path)
+}
+
+/// Reads a JSON document; missing or malformed is `None`.
+fn load_json(path: &std::path::Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Persists the automation map as a JSON array.
+fn persist_automations(app: &App) {
+    let values: Vec<Value> = app
+        .automations
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    let _ = save_json(&app.automations_file, &json!(values));
+}
+
+/// Loads persisted automations by id.
+fn load_automations(path: &std::path::Path) -> HashMap<String, Value> {
+    let Some(value) = load_json(path) else { return HashMap::new() };
+    value
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry["id"].as_str().map(|id| (id.to_string(), entry.clone())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Loads persisted OAuth attempts by id.
+fn load_oauth_attempts(path: &std::path::Path) -> HashMap<String, OAuthAttempt> {
+    let Some(value) = load_json(path) else { return HashMap::new() };
+    value
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(oauth_attempt_from_value)
+                .map(|(id, attempt)| (id, attempt))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One attempt as JSON; tokens are exchanged only after the code arrives, so only PKCE state is stored.
+fn oauth_attempt_to_value(attempt: &OAuthAttempt) -> Value {
+    json!({
+        "integration": attempt.integration,
+        "serverName": attempt.server_name,
+        "discovery": attempt.discovery,
+        "clientId": attempt.client_id,
+        "clientSecret": attempt.client_secret,
+        "redirectUri": attempt.redirect_uri,
+        "codeVerifier": attempt.code_verifier,
+        "status": attempt.status,
+        "error": attempt.error,
+        "created": attempt.created,
+        "expires": attempt.expires,
+        "label": attempt.label,
+    })
+}
+
+fn oauth_attempt_from_value(value: &Value) -> Option<(String, OAuthAttempt)> {
+    let integration = value.get("integration")?.as_str()?.to_string();
+    let discovery: opencode_core::mcp::oauth::DiscoveryState =
+        serde_json::from_value(value.get("discovery")?.clone()).ok()?;
+    let attempt = OAuthAttempt {
+        integration,
+        server_name: value.get("serverName").and_then(Value::as_str).map(str::to_string),
+        discovery,
+        client_id: value.get("clientId")?.as_str()?.to_string(),
+        client_secret: value.get("clientSecret").and_then(Value::as_str).map(str::to_string),
+        redirect_uri: value.get("redirectUri")?.as_str()?.to_string(),
+        code_verifier: value.get("codeVerifier")?.as_str()?.to_string(),
+        status: value.get("status")?.as_str()?.to_string(),
+        error: value.get("error").and_then(Value::as_str).map(str::to_string),
+        created: value.get("created")?.as_f64()?,
+        expires: value.get("expires")?.as_f64()?,
+        label: value.get("label").and_then(Value::as_str).map(str::to_string),
+    };
+    Some((value.get("attemptID")?.as_str()?.to_string(), attempt))
+}
+
+/// Persists every OAuth attempt, keyed by id.
+fn persist_oauth_attempts(app: &App) {
+    let values: Vec<Value> = app
+        .oauth_attempts
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .map(|(id, attempt)| {
+            let mut value = oauth_attempt_to_value(attempt);
+            value["attemptID"] = json!(id);
+            value
+        })
+        .collect();
+    let _ = save_json(&app.oauth_attempts_file, &json!(values));
+}
+
 /// `CredentialListOutput`: the stored credentials, in `data` mode.
 async fn credential_list(State(app): State<Shared>) -> Json<Value> {
     let data = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
@@ -4376,6 +4518,7 @@ async fn automation_create(State(app): State<Shared>, body: Option<Json<Value>>)
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .insert(id.clone(), info.clone());
+    persist_automations(&app);
     let app2 = app.clone();
     tokio::spawn(async move {
         run_automation(app2, id).await;
@@ -4439,16 +4582,25 @@ async fn automation_resume(State(app): State<Shared>, Path(automation): Path<Str
 /// `DELETE /api/experimental/automation/{id}`.
 async fn automation_delete(State(app): State<Shared>, Path(automation): Path<String>) -> StatusCode {
     let removed = app.automations.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&automation);
-    if removed.is_some() { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+    if removed.is_some() {
+        persist_automations(&app);
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 /// Edits one automation's document, bumping `time.updated`.
 fn edit_automation(app: &App, id: &str, edit: impl FnOnce(&mut Value)) -> Option<Value> {
-    let mut automations = app.automations.lock().unwrap_or_else(|poison| poison.into_inner());
-    let info = automations.get_mut(id)?;
-    edit(info);
-    info["time"]["updated"] = json!(now());
-    Some(info.clone())
+    let updated = {
+        let mut automations = app.automations.lock().unwrap_or_else(|poison| poison.into_inner());
+        let info = automations.get_mut(id)?;
+        edit(info);
+        info["time"]["updated"] = json!(now());
+        info.clone()
+    };
+    persist_automations(app);
+    Some(updated)
 }
 
 /// Runs an automation's action once and records the outcome.
@@ -5635,6 +5787,7 @@ async fn integration_oauth_connect(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .insert(attempt_id.clone(), attempt);
+    persist_oauth_attempts(&app);
 
     if let Some(listener) = loopback {
         let app_bg = app.clone();
@@ -5703,6 +5856,7 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
         {
             entry.status = "expired".to_string();
         }
+        persist_oauth_attempts(app);
         return Err("oauth attempt expired".to_string());
     }
 
@@ -5728,6 +5882,7 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
                 entry.status = "failed".to_string();
                 entry.error = Some(error.clone());
             }
+            persist_oauth_attempts(app);
             return Err(error);
         }
     };
@@ -5788,6 +5943,7 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
         entry.status = "complete".to_string();
         entry.error = None;
     }
+    persist_oauth_attempts(app);
     Ok(())
 }
 
@@ -5817,6 +5973,11 @@ async fn integration_oauth_status(
         }),
         _ => json!({ "status": "pending", "time": time }),
     };
+    let changed = attempt.status == "expired";
+    drop(attempts);
+    if changed {
+        persist_oauth_attempts(&app);
+    }
     Json(json!({ "location": { "directory": app.directory }, "data": data })).into_response()
 }
 
@@ -5854,6 +6015,8 @@ async fn integration_oauth_cancel(
     let mut attempts = app.oauth_attempts.lock().unwrap_or_else(|poison| poison.into_inner());
     if attempts.get(&attempt_id).map(|attempt| attempt.integration == integration).unwrap_or(false) {
         attempts.remove(&attempt_id);
+        drop(attempts);
+        persist_oauth_attempts(&app);
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -9210,7 +9373,8 @@ pub(crate) mod fixtures {
             ptys: std::sync::Mutex::new(HashMap::new()),
             watches: std::sync::Mutex::new(HashMap::new()),
             blob_dir: directory.join("blobs"),
-            automations: std::sync::Mutex::new(HashMap::new()),
+            automations: std::sync::Mutex::new(load_automations(&directory.join("automations.json"))),
+            automations_file: directory.join("automations.json"),
             pty_tickets: std::sync::Mutex::new(HashMap::new()),
             forms: std::sync::Mutex::new(HashMap::new()),
             permission_requests: std::sync::Mutex::new(HashMap::new()),
@@ -9225,7 +9389,8 @@ pub(crate) mod fixtures {
             wellknown: std::sync::Mutex::new(Vec::new()),
             mcp_tickets: std::sync::Mutex::new(HashMap::new()),
             lsp,
-            oauth_attempts: std::sync::Mutex::new(HashMap::new()),
+            oauth_attempts: std::sync::Mutex::new(load_oauth_attempts(&directory.join("oauth_attempts.json"))),
+            oauth_attempts_file: directory.join("oauth_attempts.json"),
             command_attempts: std::sync::Mutex::new(HashMap::new()),
             browser_tunnels: std::sync::Mutex::new(HashMap::new()),
             browser_attachments: std::sync::Mutex::new(HashMap::new()),
@@ -9257,6 +9422,12 @@ mod goal_tests;
 
 #[cfg(test)]
 mod credential_tests;
+
+#[cfg(test)]
+mod automation_tests;
+
+#[cfg(test)]
+mod oauth_attempt_tests;
 
 #[cfg(test)]
 mod pty_socket {
