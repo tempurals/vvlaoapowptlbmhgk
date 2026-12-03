@@ -1031,6 +1031,14 @@ Durable verification logs are under `/data/verification` on the instabox. Full-w
   the file, ignoring a missing or malformed document. The restart-survival test creates a key over
   HTTP, recreates the app over the same directory, checks the credential and its active state, then
   deletes it and verifies the reloaded app sees an empty list.
+- Persistent terminals persist to `<data>/opencode/ptys/<id>.json` on create and after every output
+  chunk, with info, screen text, replay bytes and base offset. Restart lists them as exited,
+  `GET /api/experimental/persistent-pty/{id}` and its snapshot read the persisted record, and delete
+  removes both live and persisted state. Live child processes still end with the server: there is no
+  keeper daemon, so `POST /api/experimental/persistent-pty/handoff` remains null and process
+  continuity is explicitly not claimed. Test `pty_restart_tests::terminal_snapshots_survive_a_restart`
+  runs a shell, waits for its output, restarts the app over the same directory, checks the exited
+  listing and snapshot text, then deletes it.
 - Automations persist to `<data>/opencode/automations.json` (array of records, mode 0600). Startup
   reloads them and restarts a scheduler task per automation; create, pause, resume, delete and each
   run rewrite the file. The restart test creates an hourly automation over HTTP, reloads the app,

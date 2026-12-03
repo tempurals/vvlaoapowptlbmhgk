@@ -136,6 +136,8 @@ pub(crate) struct App {
     pub(crate) pairings: std::sync::Mutex<HashMap<String, f64>>,
     /// The persistent terminals this server started, by id.
     pub(crate) ptys: std::sync::Mutex<HashMap<String, PtyRecord>>,
+    /// Where terminal snapshots persist across restarts.
+    pub(crate) pty_state_dir: std::path::PathBuf,
     /// The paths a client asked to watch, keyed by resolved path. Dropping the watcher unregisters it.
     pub(crate) watches: std::sync::Mutex<HashMap<String, notify::RecommendedWatcher>>,
     /// Where blob contents and their metadata live, sharded by hash.
@@ -351,6 +353,7 @@ async fn main() -> std::io::Result<()> {
     let credentials_file = paths.data.join("credentials.json");
     let automations_file = paths.data.join("automations.json");
     let oauth_attempts_file = paths.data.join("oauth_attempts.json");
+    let pty_state_dir = paths.data.join("ptys");
     let app = Arc::new(App {
         store,
         config: std::sync::RwLock::new(config),
@@ -371,6 +374,7 @@ async fn main() -> std::io::Result<()> {
         credentials_file,
         pairings: std::sync::Mutex::new(HashMap::new()),
         ptys: std::sync::Mutex::new(HashMap::new()),
+        pty_state_dir,
         watches: std::sync::Mutex::new(HashMap::new()),
         blob_dir: paths.data.join("blobs"),
         automations: std::sync::Mutex::new(load_automations(&automations_file)),
@@ -2950,6 +2954,54 @@ fn persist_oauth_attempts(app: &App) {
     let _ = save_json(&app.oauth_attempts_file, &json!(values));
 }
 
+/// Writes one terminal's info, screen and replay so it can be inspected after a restart.
+pub(crate) fn persist_pty(app: &App, id: &str) {
+    let document = {
+        let ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(record) = ptys.get(id) else { return };
+        let screen = record.screen.lock().map(|screen| screen.clone()).unwrap_or_default();
+        let (replay, base) = {
+            let replay = record.replay.lock().unwrap_or_else(|poison| poison.into_inner());
+            (base64::engine::general_purpose::STANDARD.encode(&replay.data), replay.base)
+        };
+        json!({
+            "info": record.info,
+            "session": record.session,
+            "screen": screen,
+            "replay": replay,
+            "replayBase": base,
+        })
+    };
+    let _ = std::fs::create_dir_all(&app.pty_state_dir);
+    let _ = save_json(&app.pty_state_dir.join(format!("{id}.json")), &document);
+}
+
+/// Reads a persisted terminal; a snapshot of a process that no longer runs is reported as exited.
+fn persisted_pty(app: &App, id: &str) -> Option<Value> {
+    let mut document = load_json(&app.pty_state_dir.join(format!("{id}.json")))?;
+    if document["info"]["status"] == json!("running") {
+        document["info"]["status"] = json!("exited");
+        document["info"]["exitCode"] = Value::Null;
+    }
+    Some(document)
+}
+
+/// Every persisted terminal not running in this process.
+fn persisted_pty_list(app: &App) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(&app.pty_state_dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_suffix(".json")?.to_string();
+            if app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&id) {
+                return None;
+            }
+            persisted_pty(app, &id).map(|document| document["info"].clone())
+        })
+        .collect()
+}
+
 /// `CredentialListOutput`: the stored credentials, in `data` mode.
 async fn credential_list(State(app): State<Shared>) -> Json<Value> {
     let data = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
@@ -3689,6 +3741,7 @@ pub(crate) async fn start_pty(
             generation: 0,
         },
     );
+    persist_pty(&app, &id);
     let _ = app.bus.send(opencode_core::event::pty_created(&app.sequencer, &app.directory, &pty_view(&info)));
     if !session.is_empty() {
         let _ = app
@@ -3736,6 +3789,8 @@ async fn read_pty(
                     }
                     held.drain(..cut);
                 }
+                drop(held);
+                persist_pty(&app, &id);
             }
         }
     }
@@ -3861,7 +3916,10 @@ async fn pty_get(State(app): State<Shared>, Path(pty): Path<String>) -> Response
         .map(|record| record.info.clone());
     match info {
         Some(info) => Json(json!({ "data": info })).into_response(),
-        None => not_found("terminal"),
+        None => match persisted_pty(&app, &pty) {
+            Some(document) => Json(json!({ "data": document["info"] })).into_response(),
+            None => not_found("terminal"),
+        },
     }
 }
 
@@ -3901,7 +3959,15 @@ async fn pty_update(State(app): State<Shared>, Path(pty): Path<String>, body: Op
 /// `DELETE /api/experimental/persistent-pty/{id}`: stops the terminal and forgets it.
 async fn pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> StatusCode {
     let record = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&pty);
-    let Some(mut record) = record else { return StatusCode::NOT_FOUND };
+    let Some(mut record) = record else {
+        let path = app.pty_state_dir.join(format!("{pty}.json"));
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            return StatusCode::NO_CONTENT;
+        }
+        return StatusCode::NOT_FOUND;
+    };
+    let _ = std::fs::remove_file(app.pty_state_dir.join(format!("{pty}.json")));
     if let Some(child) = record.child.as_mut() {
         let _ = child.start_kill();
     }
@@ -5131,7 +5197,24 @@ async fn pty_snapshot(State(app): State<Shared>, Path(pty): Path<String>) -> Res
             (info, text)
         })
     };
-    let Some((info, text)) = found else { return not_found("terminal") };
+    let Some((info, text)) = found else {
+        let Some(document) = persisted_pty(&app, &pty) else { return not_found("terminal") };
+        let info = document["info"].clone();
+        let text = document["screen"].as_str().unwrap_or_default().to_string();
+        let cols = info["size"]["cols"].as_i64().unwrap_or(80).max(1) as usize;
+        let rows = info["size"]["rows"].as_i64().unwrap_or(24).max(1) as usize;
+        let screen = screen_text(&text, cols, rows);
+        let checkpoint = base64::engine::general_purpose::STANDARD.encode(screen.as_bytes());
+        return Json(json!({
+            "data": {
+                "info": info,
+                "text": screen,
+                "checkpoint": checkpoint,
+                "cursor": { "x": 0, "y": rows.saturating_sub(1) },
+            },
+        }))
+        .into_response();
+    };
     let cols = info["size"]["cols"].as_i64().unwrap_or(80).max(1) as usize;
     let rows = info["size"]["rows"].as_i64().unwrap_or(24).max(1) as usize;
     let screen = screen_text(&text, cols, rows);
@@ -5171,6 +5254,7 @@ async fn pty_shutdown(State(app): State<Shared>) -> StatusCode {
     }
     ptys.clear();
     app.pty_tickets.lock().unwrap_or_else(|poison| poison.into_inner()).clear();
+    let _ = std::fs::remove_dir_all(&app.pty_state_dir);
     StatusCode::NO_CONTENT
 }
 
@@ -5198,13 +5282,14 @@ fn pty_view(info: &Value) -> Value {
 
 /// `PtyListOutput`: every terminal this server started, including session-less ones.
 async fn api_pty_list(State(app): State<Shared>) -> Json<Value> {
-    let data: Vec<Value> = app
+    let mut data: Vec<Value> = app
         .ptys
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .values()
         .map(|record| pty_view(&record.info))
         .collect();
+    data.extend(persisted_pty_list(&app).iter().map(pty_view));
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
 
@@ -5248,7 +5333,10 @@ async fn api_pty_get(State(app): State<Shared>, Path(pty): Path<String>) -> Resp
         .map(|record| record.info.clone());
     match info {
         Some(info) => Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&info) })).into_response(),
-        None => not_found("terminal"),
+        None => match persisted_pty(&app, &pty) {
+            Some(document) => Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&document["info"]) })).into_response(),
+            None => not_found("terminal"),
+        },
     }
 }
 
@@ -5266,7 +5354,15 @@ async fn api_pty_update(State(app): State<Shared>, Path(pty): Path<String>, body
 /// `DELETE /api/pty/{id}`.
 async fn api_pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> StatusCode {
     let record = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&pty);
-    let Some(mut record) = record else { return StatusCode::NOT_FOUND };
+    let Some(mut record) = record else {
+        let path = app.pty_state_dir.join(format!("{pty}.json"));
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            return StatusCode::NO_CONTENT;
+        }
+        return StatusCode::NOT_FOUND;
+    };
+    let _ = std::fs::remove_file(app.pty_state_dir.join(format!("{pty}.json")));
     if let Some(child) = record.child.as_mut() {
         let _ = child.start_kill();
     }
@@ -9371,6 +9467,7 @@ pub(crate) mod fixtures {
             credentials_file: directory.join("credentials.json"),
             pairings: std::sync::Mutex::new(HashMap::new()),
             ptys: std::sync::Mutex::new(HashMap::new()),
+            pty_state_dir: directory.join("ptys"),
             watches: std::sync::Mutex::new(HashMap::new()),
             blob_dir: directory.join("blobs"),
             automations: std::sync::Mutex::new(load_automations(&directory.join("automations.json"))),
@@ -9428,6 +9525,9 @@ mod automation_tests;
 
 #[cfg(test)]
 mod oauth_attempt_tests;
+
+#[cfg(test)]
+mod pty_restart_tests;
 
 #[cfg(test)]
 mod pty_socket {

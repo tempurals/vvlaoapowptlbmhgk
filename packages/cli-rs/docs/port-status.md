@@ -14,7 +14,7 @@ The legacy `scripts/parity.py` compares filtered shapes, now rejects one-sided e
 - Image generation: OpenAI/compatible generation and multipart edits, inline/URL results, MIME detection, token usage, variants and active keys. Other provider protocols and provider/model transport overlays remain incomplete.
 - Video generation: xAI-compatible job submission/polling with a downloaded, stored video blob. Other video protocols and all voice sessions remain unsupported; voice model discovery is incomplete.
 - Browser tunnel: live attachment registration over `/api/experimental/browser/attachment`, ticket issuance through `experimental.browser/tunnel.ticket`, and the single-use header-authenticated binary relay. This registration socket is a Rust extension because the desktop attachment runs out of process; the tunnel route matches upstream.
-- PTY handoff returns null; a persistent daemon and restart transfer are not implemented.
+- Persistent terminals persist metadata, screen text and replay across restarts and are listed as exited; live child processes are not kept alive (no keeper daemon), so PTY handoff remains partial.
 - Arbitrary plugin RPC registration/dispatch remains unimplemented.
 - The goal command is implemented (`/goal <objective>`, pause, resume, clear) with a round-limited continuation loop and `opencode.goal/get`; interrupted turns pause the goal.
 - Credentials, OAuth attempts and automations persist (owner-only JSON) and reload at startup; shell jobs, goals and several registries remain in memory.
