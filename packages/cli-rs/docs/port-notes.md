@@ -1026,6 +1026,12 @@ Durable verification logs are under `/data/verification` on the instabox. Full-w
   single-use ticket bound to the newest live generation. The existing tunnel route consumes it and
   relays binary frames both ways. The registration socket is a Rust extension: upstream keeps the
   attachment in-process, while this port must accept an out-of-process desktop attachment.
+- Goal command: `POST /api/session/{id}/command` with name `goal` creates a goal and starts the
+  first synthetic round; `pause`, `resume`, and `clear` update the session state. A background loop
+  waits for the running turn and any queued prompt, then schedules continuation rounds up to
+  `GOAL_MAX_ROUNDS` (10), pausing with `Reached the round limit`. Interrupting the turn pauses the
+  goal with `Interrupted`. `POST /api/rpc/opencode.goal/get` returns `{objective,status,reason?}`.
+  The test covers create, 10 rounds, pause/resume/clear, and the no-goal error.
 - Real rust-analyzer verification: `rustup component add rust-analyzer` installs the binary; the
   ignored test `lsp::tests::real_rust_analyzer_reports_a_type_error_and_hover` starts it against a
   temp Cargo project and asserts a `mismatched types` diagnostic plus an `i32` hover. It passes

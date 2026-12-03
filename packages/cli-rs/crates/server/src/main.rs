@@ -178,6 +178,8 @@ pub(crate) struct App {
     pub(crate) browser_attachments: std::sync::Mutex<HashMap<String, BrowserAttachment>>,
     /// Video generation jobs by id: the provider, model, token, and any completed blob.
     pub(crate) video_jobs: std::sync::Mutex<HashMap<String, Value>>,
+    /// Goal state by session: objective, status, rounds and the pause reason.
+    pub(crate) goals: std::sync::Mutex<HashMap<String, Value>>,
 }
 
 /// How much raw output a terminal keeps for replay.
@@ -381,6 +383,7 @@ async fn main() -> std::io::Result<()> {
         browser_tunnels: std::sync::Mutex::new(HashMap::new()),
         browser_attachments: std::sync::Mutex::new(HashMap::new()),
         video_jobs: std::sync::Mutex::new(HashMap::new()),
+        goals: std::sync::Mutex::new(HashMap::new()),
     });
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -988,6 +991,23 @@ async fn rpc_call(
         ("lsp", "status") => {
             let servers = app.lsp.status(std::path::Path::new(&app.directory)).await;
             json!({ "servers": servers })
+        }
+        ("opencode.goal", "get") => {
+            let session = input.get("sessionID").and_then(Value::as_str).unwrap_or_default();
+            let goal = app.goals.lock().unwrap_or_else(|poison| poison.into_inner()).get(session).cloned();
+            match goal {
+                Some(goal) => {
+                    let mut value = json!({
+                        "objective": goal["objective"],
+                        "status": goal["status"],
+                    });
+                    if let Some(reason) = goal.get("reason").filter(|reason| !reason.is_null()) {
+                        value["reason"] = reason.clone();
+                    }
+                    value
+                }
+                None => Value::Null,
+            }
         }
         ("experimental.browser", "tunnel.ticket") | ("browser", "tunnel.ticket") => {
             let session = input.get("sessionID").and_then(Value::as_str).unwrap_or_default().trim();
@@ -2206,6 +2226,15 @@ async fn interrupt(State(app): State<Shared>, Path(id): Path<String>) -> Json<Va
         }
         None => false,
     };
+    drop(turns);
+    if interrupted {
+        let mut goals = app.goals.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(goal) = goals.get_mut(&id).filter(|goal| goal["status"] == json!("active")) {
+            goal["status"] = json!("paused");
+            goal["reason"] = json!("Interrupted");
+            goal["updatedAt"] = json!(now());
+        }
+    }
     Json(json!({ "interrupted": interrupted }))
 }
 
@@ -4475,31 +4504,8 @@ async fn session_synthetic(State(app): State<Shared>, Path(id): Path<String>, bo
         .map(str::to_string)
         .unwrap_or_else(|| opencode_core::session::id("msg"));
 
-    let _ = app.store.append(
-        &id,
-        opencode_core::message::Message::synthetic(
-            message_id.clone(),
-            text.clone(),
-            description.clone(),
-            metadata.clone(),
-        ),
-    ).await;
-    let _ = app.bus.send(opencode_core::event::session_synthetic(
-        &app.sequencer,
-        &id,
-        &text,
-        description.as_deref(),
-        metadata.clone(),
-    ));
-
-    let session_model = app.store.get(&id).await.and_then(|row| row.get("model").cloned());
-    if let Some((provider, model)) = pick_model(&app, &Value::Null, session_model.as_ref()) {
-        let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
-        let assistant_id = assistant.id().to_string();
-        let _ = app.store.append(&id, assistant).await;
-        let (cancel, receiver) = tokio::sync::watch::channel(false);
-        app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), cancel);
-        tokio::spawn(crate::turn::run(app.clone(), id.clone(), provider, model, receiver, assistant_id));
+    if let Err(error) = spawn_synthetic(&app, &id, &message_id, text.clone(), description.clone(), metadata.clone()).await {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
     }
 
     let mut payload = json!({ "text": text });
@@ -4520,6 +4526,196 @@ async fn session_synthetic(State(app): State<Shared>, Path(id): Path<String>, bo
         },
     }))
     .into_response()
+}
+
+/// Records a synthetic user message and starts the assistant turn that answers it. Shared by
+/// `POST /api/session/{id}/synthetic` and the goal loop.
+async fn spawn_synthetic(
+    app: &Shared,
+    session: &str,
+    message_id: &str,
+    text: String,
+    description: Option<String>,
+    metadata: Option<Value>,
+) -> Result<(), String> {
+    app.store
+        .append(
+            session,
+            opencode_core::message::Message::synthetic(
+                message_id.to_string(),
+                text.clone(),
+                description.clone(),
+                metadata.clone(),
+            ),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let _ = app.bus.send(opencode_core::event::session_synthetic(
+        &app.sequencer,
+        session,
+        &text,
+        description.as_deref(),
+        metadata,
+    ));
+    let session_model = app.store.get(session).await.and_then(|row| row.get("model").cloned());
+    let Some((provider, model)) = pick_model(app, &Value::Null, session_model.as_ref()) else {
+        return Err("no model configured".to_string());
+    };
+    let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
+    let assistant_id = assistant.id().to_string();
+    let _ = app.store.append(session, assistant).await;
+    let (cancel, receiver) = tokio::sync::watch::channel(false);
+    app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(session.to_string(), cancel);
+    tokio::spawn(crate::turn::run(app.clone(), session.to_string(), provider, model, receiver, assistant_id));
+    Ok(())
+}
+
+/// How many assistant rounds one goal may run before it pauses.
+const GOAL_MAX_ROUNDS: i64 = 10;
+
+/// `POST /api/session/{id}/command` with `goal`: create, pause, resume, or clear the session's goal.
+async fn session_goal_command(app: &Shared, session: &str, text: &str) -> Response {
+    let argument = text.trim().trim_matches('"').trim();
+    let control = argument.to_lowercase();
+    if control == "pause" {
+        let mut goals = app.goals.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(goal) = goals.get_mut(session) else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No goal is set." }))).into_response();
+        };
+        if goal["status"] != json!("active") {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No active goal to pause." }))).into_response();
+        }
+        goal["status"] = json!("paused");
+        goal["reason"] = json!("Paused by the user");
+        goal["updatedAt"] = json!(now());
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if control == "resume" {
+        let objective = {
+            let mut goals = app.goals.lock().unwrap_or_else(|poison| poison.into_inner());
+            let Some(goal) = goals.get_mut(session) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No goal is set." }))).into_response();
+            };
+            if goal["status"] != json!("paused") {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No paused goal to resume." }))).into_response();
+            }
+            goal["status"] = json!("active");
+            goal["reason"] = Value::Null;
+            goal["rounds"] = json!(1);
+            goal["updatedAt"] = json!(now());
+            goal["objective"].as_str().unwrap_or_default().to_string()
+        };
+        let text = format!(
+            "Objective: {objective}\n\nThe user resumed the goal. Continue working toward it: take the next concrete step and verify the result."
+        );
+        let id = opencode_core::session::id("msg");
+        let metadata = json!({ "source": "goal" });
+        if let Err(error) = spawn_synthetic(app, session, &id, text, Some("Goal resumed".to_string()), Some(metadata)).await {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
+        }
+        spawn_goal_loop(app, session);
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if control == "clear" {
+        let removed = app.goals.lock().unwrap_or_else(|poison| poison.into_inner()).remove(session);
+        if removed.is_none() {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No goal is set." }))).into_response();
+        }
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if argument.is_empty() {
+        let current = app.goals.lock().unwrap_or_else(|poison| poison.into_inner()).get(session).cloned();
+        let state = current
+            .map(|goal| format!("Current goal: {}.", goal["objective"].as_str().unwrap_or_default()))
+            .unwrap_or_else(|| "No goal is set.".to_string());
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("{state} Usage: /goal <objective>, /goal pause, /goal resume, /goal clear") })),
+        )
+            .into_response();
+    }
+    let goal = json!({
+        "id": opencode_core::session::id("goal"),
+        "objective": argument,
+        "status": "active",
+        "rounds": 1,
+        "maxRounds": GOAL_MAX_ROUNDS,
+        "reason": Value::Null,
+        "createdAt": now(),
+        "updatedAt": now(),
+    });
+    app.goals
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(session.to_string(), goal);
+    let text = format!(
+        "Objective: {argument}\n\nWork until the objective is met. Inspect the current state, take the next concrete step, and verify the result before continuing."
+    );
+    let id = opencode_core::session::id("msg");
+    let metadata = json!({ "source": "goal" });
+    if let Err(error) = spawn_synthetic(app, session, &id, text, Some("Goal started".to_string()), Some(metadata)).await {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
+    }
+    spawn_goal_loop(app, session);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Starts the background loop that continues an active goal after each round.
+fn spawn_goal_loop(app: &Shared, session: &str) {
+    let app = app.clone();
+    let session = session.to_string();
+    tokio::spawn(async move { goal_loop(app, session).await });
+}
+
+/// Continues an active goal one round at a time. The loop waits for the running turn and any queued prompt before
+/// scheduling the next synthetic round; pausing, clearing, or reaching the round limit ends it.
+async fn goal_loop(app: Shared, session: String) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        if app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&session) {
+            continue;
+        }
+        if app
+            .inbox
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&session)
+            .is_some_and(|queue| !queue.is_empty())
+        {
+            continue;
+        }
+        let goal = app.goals.lock().unwrap_or_else(|poison| poison.into_inner()).get(&session).cloned();
+        let Some(goal) = goal else { return };
+        if goal["status"] != json!("active") {
+            return;
+        }
+        let max = goal["maxRounds"].as_i64().unwrap_or(GOAL_MAX_ROUNDS);
+        let rounds = goal["rounds"].as_i64().unwrap_or(1) + 1;
+        {
+            let mut goals = app.goals.lock().unwrap_or_else(|poison| poison.into_inner());
+            let Some(goal) = goals.get_mut(&session) else { return };
+            if goal["status"] != json!("active") {
+                return;
+            }
+            if rounds > max {
+                goal["status"] = json!("paused");
+                goal["reason"] = json!("Reached the round limit");
+                goal["updatedAt"] = json!(now());
+                return;
+            }
+            goal["rounds"] = json!(rounds);
+            goal["updatedAt"] = json!(now());
+        }
+        let text = format!(
+            "Objective: {}\n\nRound {rounds} of at most {max}. Continue with the next concrete step and verify the result.",
+            goal["objective"].as_str().unwrap_or_default()
+        );
+        let id = opencode_core::session::id("msg");
+        let metadata = json!({ "source": "goal" });
+        if spawn_synthetic(&app, &session, &id, text, Some("Goal round".to_string()), Some(metadata)).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// The text of a command template under the project or config `command` directory, if it exists.
@@ -4550,6 +4746,10 @@ async fn session_command(State(app): State<Shared>, Path(id): Path<String>, body
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name is required" }))).into_response();
     };
     let arguments = input.get("text").and_then(Value::as_str).unwrap_or_default();
+
+    if name == "goal" {
+        return session_goal_command(&app, &id, arguments).await;
+    }
 
     // An MCP prompt is addressed as `server:name`; its arguments and text come from the server.
     if let Some((server, prompt_name)) = name.split_once(':') {
@@ -8964,6 +9164,7 @@ pub(crate) mod fixtures {
             browser_tunnels: std::sync::Mutex::new(HashMap::new()),
             browser_attachments: std::sync::Mutex::new(HashMap::new()),
             video_jobs: std::sync::Mutex::new(HashMap::new()),
+            goals: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -8984,6 +9185,9 @@ mod builtins_tests;
 
 #[cfg(test)]
 mod video_tests;
+
+#[cfg(test)]
+mod goal_tests;
 
 #[cfg(test)]
 mod pty_socket {

@@ -119,6 +119,10 @@ pub fn commands(automation: bool) -> Vec<Value> {
             "name": "review",
             "description": "review changes [commit|branch|pr], defaults to uncommitted"
         }),
+        json!({
+            "name": "goal",
+            "description": "keep working until an objective is met [pause|resume|clear]"
+        }),
     ];
     if automation {
         commands.push(json!({

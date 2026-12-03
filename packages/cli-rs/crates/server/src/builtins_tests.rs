@@ -36,7 +36,7 @@ async fn builtin_skills_commands_and_references_are_served() {
 
     let commands: Value = http.get(format!("{base}/api/command")).send().await.unwrap().json().await.unwrap();
     let names: Vec<&str> = commands["data"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
-    assert_eq!(names, ["init", "review", "automation"]);
+    assert_eq!(names, ["init", "review", "goal", "automation"]);
 
     let file = http
         .get(format!("{base}/api/experimental/skill/report/file/SKILL.md"))

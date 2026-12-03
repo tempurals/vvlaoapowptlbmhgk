@@ -72,7 +72,7 @@ lines = [
     "- Browser tunnel: live attachment registration over `/api/experimental/browser/attachment`, ticket issuance through `experimental.browser/tunnel.ticket`, and the single-use header-authenticated binary relay. This registration socket is a Rust extension because the desktop attachment runs out of process; the tunnel route matches upstream.",
     "- PTY handoff returns null; a persistent daemon and restart transfer are not implemented.",
     "- Arbitrary plugin RPC registration/dispatch remains unimplemented.",
-    "- The `goal` command is not registered; built-in skills/commands cover `opencode`, `report`, `codemode-agents`, `browser`, `init`, `review`, and `automation`.",
+    "- The goal command is implemented (`/goal <objective>`, pause, resume, clear) with a round-limited continuation loop and `opencode.goal/get`; interrupted turns pause the goal.",
     "- Credentials, OAuth state, jobs, automations and several registries are not all durable across restarts.",
     "- LSP has mock tests plus an ignored real rust-analyzer test; run it with `cargo test -p opencode-core lsp::tests::real_rust_analyzer -- --ignored`.",
     "- Snapshots copy transcripts, not workspace files, and can cost O(transcript length × steps).",
