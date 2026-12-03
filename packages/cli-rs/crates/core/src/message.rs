@@ -59,7 +59,16 @@ impl ToolPart {
 #[derive(Clone, Debug)]
 pub enum Message {
     User { id: String, created: f64, text: String },
-    Assistant { id: String, created: f64, completed: Option<f64>, agent: String, model: Value, parts: Vec<Part> },
+    Assistant {
+        id: String,
+        created: f64,
+        completed: Option<f64>,
+        agent: String,
+        model: Value,
+        parts: Vec<Part>,
+        /// Input and output tokens the provider reported across the turn's rounds.
+        usage: Option<(i64, i64)>,
+    },
     /// A synthetic user turn (`SessionMessageSynthetic`): server-injected text the model answers like a prompt.
     Synthetic {
         id: String,
@@ -89,6 +98,8 @@ pub enum Message {
         exit: Option<f64>,
         output: Option<Value>,
     },
+    /// The end of an execution (`SessionMessageIdle`): its outcome, after the assistant's last part.
+    Idle { id: String, created: f64, completed: Option<f64>, outcome: String },
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +123,7 @@ impl Message {
             // The client appends a streaming delta to an existing text part; a message with no part would swallow
             // every delta of its turn.
             parts: vec![Part::Text(String::new())],
+            usage: None,
         }
     }
 
@@ -147,20 +159,31 @@ impl Message {
         Self::Synthetic { id, created: now(), text, description, metadata }
     }
 
+    /// The end of an execution, recorded in the transcript with its outcome.
+    pub fn idle(outcome: &str) -> Self {
+        let at = now();
+        Self::Idle { id: id("msg"), created: at, completed: Some(at), outcome: outcome.to_string() }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::User { id, .. }
             | Self::Assistant { id, .. }
             | Self::Synthetic { id, .. }
             | Self::Shell { id, .. }
-            | Self::Compaction { id, .. } => id,
+            | Self::Compaction { id, .. }
+            | Self::Idle { id, .. } => id,
         }
     }
 
     pub fn parts_mut(&mut self) -> Option<&mut Vec<Part>> {
         match self {
             Self::Assistant { parts, .. } => Some(parts),
-            Self::User { .. } | Self::Synthetic { .. } | Self::Shell { .. } | Self::Compaction { .. } => None,
+            Self::User { .. }
+            | Self::Synthetic { .. }
+            | Self::Shell { .. }
+            | Self::Compaction { .. }
+            | Self::Idle { .. } => None,
         }
     }
 
@@ -181,6 +204,7 @@ impl Message {
             }
             Self::Compaction { summary, .. } => summary.clone(),
             Self::Synthetic { text, .. } => text.clone(),
+            Self::Idle { .. } => String::new(),
         }
     }
 
@@ -190,6 +214,7 @@ impl Message {
             Self::Assistant { .. } => "assistant",
             Self::Shell { .. } => "shell",
             Self::Compaction { .. } => "compaction",
+            Self::Idle { .. } => "idle",
             // Synthetic text is what the model answers, so it enters the request as a user turn.
             Self::Synthetic { .. } => "user",
         }
@@ -216,15 +241,18 @@ impl Message {
                 }
                 value
             }
-            Self::Compaction { id, created, completed, reason, status, summary, error } => {
-                let mut time = json!({ "created": created });
-                if let Some(completed) = completed {
-                    time["completed"] = json!(completed);
-                }
+            Self::Compaction { id, created, completed: _, reason, status, summary, error } => {
                 let mut value = json!({
                     "id": id,
-                    "time": time,
+                    "time": { "created": created },
                     "type": "compaction",
+                    "cost": 0.0,
+                    "tokens": {
+                        "input": 0,
+                        "output": 0,
+                        "reasoning": 0,
+                        "cache": { "read": 0, "write": 0 },
+                    },
                     "status": status,
                     "reason": reason,
                     "summary": summary,
@@ -255,7 +283,10 @@ impl Message {
                 }
                 value
             }
-            Self::Assistant { id, created, completed, agent, model, parts } => {
+            Self::Idle { id, created, completed: _, outcome } => {
+                json!({ "id": id, "time": { "created": created }, "type": "idle", "outcome": outcome })
+            }
+            Self::Assistant { id, created, completed, agent, model, parts, usage } => {
                 let mut time = json!({ "created": created });
                 if let Some(completed) = completed {
                     time["completed"] = json!(completed);
@@ -267,12 +298,20 @@ impl Message {
                         Part::Tool(tool) => tool.to_value(),
                     })
                     .collect();
+                let (input, output) = usage.unwrap_or((0, 0));
                 json!({
                     "id": id,
                     "time": time,
                     "type": "assistant",
                     "agent": agent,
                     "model": model,
+                    "cost": 0.0,
+                    "tokens": {
+                        "input": input,
+                        "output": output,
+                        "reasoning": 0,
+                        "cache": { "read": 0, "write": 0 },
+                    },
                     "content": content,
                 })
             }
@@ -298,6 +337,11 @@ impl Message {
                     agent: value.get("agent").and_then(Value::as_str).unwrap_or("build").to_string(),
                     model: value.get("model").cloned().unwrap_or(Value::Null),
                     parts,
+                    usage: value
+                        .get("tokens")
+                        .and_then(|tokens| {
+                            Some((tokens.get("input")?.as_i64()?, tokens.get("output")?.as_i64()?))
+                        }),
                 })
             }
             "synthetic" => Some(Self::Synthetic {
@@ -325,6 +369,12 @@ impl Message {
                 status: value.get("status")?.as_str()?.to_string(),
                 exit: value.get("exit").and_then(Value::as_f64),
                 output: value.get("output").cloned(),
+            }),
+            "idle" => Some(Self::Idle {
+                id,
+                created,
+                completed: value["time"].get("completed").and_then(Value::as_f64),
+                outcome: value.get("outcome")?.as_str()?.to_string(),
             }),
             _ => None,
         }

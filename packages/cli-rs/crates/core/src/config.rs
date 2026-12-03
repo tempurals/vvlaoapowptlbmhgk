@@ -11,7 +11,10 @@ use serde_json::Value;
 pub struct Model {
     pub id: String,
     pub name: String,
+    pub model_type: String,
     pub context: i64,
+    /// The input-token limit, when the model declares one separately from its context window.
+    pub input_limit: Option<i64>,
     pub output: i64,
     pub tools: bool,
     pub input: Vec<String>,
@@ -66,11 +69,10 @@ impl Config {
 
     /// The configured default, else the first model of the first provider.
     pub fn default_model(&self) -> Option<(&Provider, &Model)> {
-        if let Some((provider, model)) = self.default.as_ref().and_then(|(p, m)| self.model(p, m)) {
+        if let Some((provider, model)) = self.default.as_ref().and_then(|(p, m)| self.model(p, m)).filter(|(_, model)| model.model_type == "chat") {
             return Some((provider, model));
         }
-        let provider = self.providers.first()?;
-        Some((provider, provider.models.first()?))
+        self.providers.iter().find_map(|provider| provider.models.iter().find(|model| model.model_type == "chat").map(|model| (provider, model)))
     }
 
     pub fn model(&self, provider: &str, model: &str) -> Option<(&Provider, &Model)> {
@@ -121,17 +123,20 @@ impl Model {
     fn from_value(id: &str, value: &Value) -> Option<Self> {
         let capabilities = value.get("capabilities");
         let limit = value.get("limit");
+        let model_type = value.get("type").and_then(Value::as_str).unwrap_or("chat");
         let strings = |key: &str| -> Vec<String> {
             capabilities
                 .and_then(|caps| caps.get(key))
                 .and_then(Value::as_array)
                 .map(|list| list.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_else(|| vec!["text".to_string()])
+                .unwrap_or_else(|| vec![if key == "output" && matches!(model_type, "image" | "video") { model_type.to_string() } else { "text".to_string() }])
         };
         Some(Self {
             id: id.to_string(),
             name: value.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
+            model_type: model_type.to_string(),
             context: limit.and_then(|limit| limit.get("context")).and_then(Value::as_i64).unwrap_or(128_000),
+            input_limit: limit.and_then(|limit| limit.get("input")).and_then(Value::as_i64),
             output: limit.and_then(|limit| limit.get("output")).and_then(Value::as_i64).unwrap_or(8_192),
             tools: capabilities.and_then(|caps| caps.get("tools")).and_then(Value::as_bool).unwrap_or(true),
             input: strings("input"),

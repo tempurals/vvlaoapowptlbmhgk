@@ -59,13 +59,19 @@ pub async fn run(
     // A text or reasoning part counts the parts before it in the assistant message.
     let mut text_ordinal: i64 = 0;
     let mut reasoning_ordinal: i64 = 0;
+    let mut total_input: i64 = 0;
+    let mut total_output: i64 = 0;
+    let mut was_interrupted = false;
 
     let _ = app.bus.send(event::execution_started(&app.sequencer, &session));
+    let started_at = opencode_core::session::now();
+    let _ = app.store.update(&session, move |session| session.busy = Some(started_at)).await;
     // Step 0 is the transcript as the turn found it; step N is the state after round N.
     capture_snapshot(&app, &session, &message_id, 0).await;
 
     for _round in 0..MAX_ROUNDS {
         if *cancel.borrow() {
+            was_interrupted = true;
             break;
         }
 
@@ -180,6 +186,8 @@ pub async fn run(
             }
         };
 
+        total_input += streamed.input;
+        total_output += streamed.output;
         text.push_str(&streamed.text);
         app.store.set_text(&session, &message_id, &text).await;
 
@@ -290,14 +298,24 @@ pub async fn run(
         }
 
         if streamed.interrupted {
+            was_interrupted = true;
             break;
         }
     }
 
-    let _ = app.store.complete(&session, &message_id).await;
+    let _ = app.store.complete(&session, &message_id, total_input, total_output).await;
+    let outcome = if was_interrupted { "interrupted" } else { "succeeded" };
+    let _ = app.store.append(&session, opencode_core::message::Message::idle(outcome)).await;
+    let finished_at = opencode_core::session::now();
+    let _ = app.store.update(&session, move |session| {
+        session.idle = Some(finished_at);
+        session.outcome = Some(outcome.to_string());
+    }).await;
+    // Clear the active map before `session.idle`: a client that reads `/api/session/active` when idle arrives must
+    // not see the turn it just saw end.
+    app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&session);
     let _ = app.bus.send(event::execution_succeeded(&app.sequencer, &session));
     let _ = app.bus.send(event::session_idle(&app.sequencer, &session));
-    app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&session);
     tokio::spawn(crate::drain_inbox(app.clone(), session.clone()));
 }
 

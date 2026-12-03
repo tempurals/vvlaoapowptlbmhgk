@@ -2,12 +2,30 @@
 
 Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.
 
-**195 / 195 endpoints implemented.**
+**195 / 195 generated endpoints have registered routes.**
+
+Checkboxes below measure route registration only, not functional or semantic completeness.
+The legacy `scripts/parity.py` compares filtered shapes, now rejects one-sided empty collections and labels empty fixtures; its counts are not proof of parity.
+`scripts/media_parity.py` uses identical isolated configuration and a mock provider, compares successful image responses and requests exactly, and checks structured error fields without requiring identical diagnostic wording.
+
+## Functional limitations
+
+- Image generation: OpenAI/compatible generation and multipart edits, inline/URL results, MIME detection, token usage, variants and active keys. Other provider protocols and provider/model transport overlays remain incomplete.
+- Video generation and voice sessions remain unsupported; voice model discovery is incomplete.
+- Browser tunnel binary relay is tested, but production attachment registration and ticket issuance remain unwired.
+- PTY handoff returns null; a persistent daemon and restart transfer are not implemented.
+- Arbitrary plugin RPC registration/dispatch remains unimplemented.
+- The `goal` command is not registered; built-in skills/commands cover `opencode`, `report`, `codemode-agents`, `browser`, `init`, `review`, and `automation`.
+- Credentials, OAuth state, jobs, automations and several registries are not all durable across restarts.
+- A compaction queued behind a running turn may serialize after the `idle` row instead of before it.
+- LSP tests use mocks; the sandbox's rust-analyzer shim failed, so real rust-analyzer parity is unverified.
+- Snapshots copy transcripts, not workspace files, and can cost O(transcript length × steps).
 
 A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,
 `write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with
-`session.idle` across OpenAI, Anthropic, and Gemini tool-calling protocols, with live `/api/session/active` tracking. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio, streamable HTTP (with OAuth discovery/PKCE), legacy SSE, and client WebSocket (`/api/experimental/client-mcp`); persistent LSP
-servers back edit diagnostics, project diagnostics, hover, definitions, symbols (`lsp` tool + `/api/experimental/lsp/*`).
+`session.idle` across OpenAI, Anthropic, and Gemini tool-calling protocols, with live `/api/session/active` tracking
+and queued compaction that waits for a running turn. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio, streamable HTTP (with OAuth discovery/PKCE), legacy SSE, and client WebSocket (`/api/experimental/client-mcp`); persistent LSP
+servers back edit diagnostics, project diagnostics, hover, definitions, symbols (`lsp` tool + `/api/experimental/lsp/*`). Built-in skills and commands (`opencode`, `report`, `codemode-agents`, `browser`; `init`, `review`, `automation`) and the personal-workspace reference are served from embedded TypeScript text.
 
 Terminal sockets redeem single-use tickets: `/api/pty/{pty}/connect` carries raw chunks with a cursor meta frame,
 and `/api/experimental/persistent-pty/{pty}/connect` carries replay, framed input, resize and exit frames.
@@ -15,7 +33,7 @@ and `/api/experimental/persistent-pty/{pty}/connect` carries replay, framed inpu
 A port extension, outside the generated client: each assistant turn persists a transcript snapshot at step
 boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snapshot}/restore` reloads one.
 
-## experimental (80/80)
+## experimental routes (80/80)
 
 - [x] `GET /api/experimental/session/stats`
 - [x] `POST /api/experimental/session/import`
@@ -98,7 +116,7 @@ boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snaps
 - [x] `GET /api/experimental/flag`
 - [x] `PATCH /api/experimental/config`
 
-## session (39/39)
+## session routes (39/39)
 
 - [x] `GET /api/session`
 - [x] `POST /api/session`
@@ -140,7 +158,7 @@ boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snaps
 - [x] `GET /api/session/:sessionID/permission/:requestID`
 - [x] `POST /api/session/:sessionID/permission/:requestID/reply`
 
-## integration (11/11)
+## integration routes (11/11)
 
 - [x] `GET /api/integration`
 - [x] `GET /api/integration/:integrationID`
@@ -154,7 +172,7 @@ boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snaps
 - [x] `GET /api/integration/:integrationID/connect/command/:attemptID`
 - [x] `DELETE /api/integration/:integrationID/connect/command/:attemptID`
 
-## pty (6/6)
+## pty routes (6/6)
 
 - [x] `GET /api/pty`
 - [x] `POST /api/pty`
@@ -163,7 +181,7 @@ boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snaps
 - [x] `DELETE /api/pty/:ptyID`
 - [x] `POST /api/pty/:ptyID/connect-token`
 
-## vcs (6/6)
+## vcs routes (6/6)
 
 - [x] `POST /api/vcs/init`
 - [x] `GET /api/vcs`
@@ -172,7 +190,7 @@ boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snaps
 - [x] `GET /api/vcs/branch`
 - [x] `GET /api/vcs/diff`
 
-## credential (5/5)
+## credential routes (5/5)
 
 - [x] `GET /api/credential`
 - [x] `POST /api/credential`
@@ -180,7 +198,7 @@ boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snaps
 - [x] `POST /api/credential/:credentialID/activate`
 - [x] `DELETE /api/credential/:credentialID`
 
-## shell (5/5)
+## shell routes (5/5)
 
 - [x] `GET /api/shell`
 - [x] `POST /api/shell`
@@ -188,111 +206,111 @@ boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snaps
 - [x] `GET /api/shell/:id/output`
 - [x] `DELETE /api/shell/:id`
 
-## permission (4/4)
+## permission routes (4/4)
 
 - [x] `GET /api/permission/request`
 - [x] `GET /api/permission/saved`
 - [x] `PATCH /api/permission/saved/:id`
 - [x] `DELETE /api/permission/saved/:id`
 
-## plugin (4/4)
+## plugin routes (4/4)
 
 - [x] `GET /api/plugin`
 - [x] `GET /api/plugin/gui`
 - [x] `POST /api/plugin/check`
 - [x] `POST /api/plugin/update`
 
-## worktree (4/4)
+## worktree routes (4/4)
 
 - [x] `GET /api/worktree`
 - [x] `POST /api/worktree`
 - [x] `DELETE /api/worktree`
 - [x] `POST /api/worktree/refresh`
 
-## debug (3/3)
+## debug routes (3/3)
 
 - [x] `POST /api/debug/heap-dump`
 - [x] `GET /api/debug/location`
 - [x] `DELETE /api/debug/location`
 
-## fs (3/3)
+## fs routes (3/3)
 
 - [x] `GET /api/fs/read/*`
 - [x] `GET /api/fs/list`
 - [x] `GET /api/fs/find`
 
-## agent (2/2)
+## agent routes (2/2)
 
 - [x] `GET /api/agent`
 - [x] `GET /api/agent/:agentID`
 
-## config (2/2)
+## config routes (2/2)
 
 - [x] `GET /api/config`
 - [x] `GET /api/config/shell`
 
-## location (2/2)
+## location routes (2/2)
 
 - [x] `GET /api/location`
 - [x] `POST /api/location/reload`
 
-## mcp (2/2)
+## mcp routes (2/2)
 
 - [x] `GET /api/mcp`
 - [x] `GET /api/mcp/resource`
 
-## model (2/2)
+## model routes (2/2)
 
 - [x] `GET /api/model`
 - [x] `GET /api/model/default`
 
-## project (2/2)
+## project routes (2/2)
 
 - [x] `GET /api/project`
 - [x] `PATCH /api/project/:projectID`
 
-## provider (2/2)
+## provider routes (2/2)
 
 - [x] `GET /api/provider`
 - [x] `GET /api/provider/:providerID`
 
-## websearch (2/2)
+## websearch routes (2/2)
 
 - [x] `GET /api/websearch/provider`
 - [x] `POST /api/websearch`
 
-## command (1/1)
+## command routes (1/1)
 
 - [x] `GET /api/command`
 
-## connect (1/1)
+## connect routes (1/1)
 
 - [x] `GET /auth/connect/:code`
 
-## event (1/1)
+## event routes (1/1)
 
 - [x] `GET /api/event`
 
-## form (1/1)
+## form routes (1/1)
 
 - [x] `GET /api/form`
 
-## info (1/1)
+## info routes (1/1)
 
 - [x] `GET /api/info`
 
-## pair (1/1)
+## pair routes (1/1)
 
 - [x] `POST /api/pair`
 
-## reference (1/1)
+## reference routes (1/1)
 
 - [x] `GET /api/reference`
 
-## rpc (1/1)
+## rpc routes (1/1)
 
 - [x] `POST /api/rpc/:rpcID/:method`
 
-## skill (1/1)
+## skill routes (1/1)
 
 - [x] `GET /api/skill`

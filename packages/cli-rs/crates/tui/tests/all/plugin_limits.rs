@@ -754,6 +754,7 @@ fn panels_and_overlays_are_held_to_the_limits() {
     let harness = support::mount(100, 30, deps);
     still(&harness);
     settle(&harness);
+    harness.wait_for("Fix the parser");
     for command in ["limits.panel", "limits.overlay"] {
         let (frame, held) = {
             let _limits = limits::set(Limits { nodes: 12, ..small() });

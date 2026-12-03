@@ -1,0 +1,103 @@
+"""Regenerate docs/port-status.md from the routes `crates/server` actually serves."""
+
+import collections
+import pathlib
+import re
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+METHODS = (ROOT / "crates/api/src/generated/methods.rs").read_text()
+MAIN = (ROOT / "crates/server/src/main.rs").read_text()
+
+ENTRY = re.compile(r"endpoint!\(\s*\n?\s*\"\s*`(?P<method>[A-Z]+) (?P<path>[^`]+)`[^\"]*\"", re.S)
+endpoints = [(m.group("method"), m.group("path").strip()) for m in ENTRY.finditer(METHODS)]
+
+# router lines look like `.route("/api/thing/{id}", get(handler).post(other))`
+served = set()
+# Routes may wrap after `.route(`, so scan to the matching close paren instead of reading a line.
+at = 0
+while True:
+    start = MAIN.find(".route(", at)
+    if start == -1:
+        break
+    index = start + len(".route(")
+    depth = 1
+    while index < len(MAIN) and depth:
+        if MAIN[index] == "(":
+            depth += 1
+        elif MAIN[index] == ")":
+            depth -= 1
+        index += 1
+    call = MAIN[start:index]
+    at = index
+    route = re.search(r'\.route\(\s*"([^"]+)"', call)
+    if not route:
+        continue
+    path = route.group(1)
+    for method in re.findall(r"\b(get|post|patch|put|delete)\(", call):
+        served.add((method.upper(), path))
+
+
+def norm(path: str) -> str:
+    path = re.sub(r":\w+", "*", path)
+    path = re.sub(r"\{\*?\w+\}", "*", path)
+    return path.rstrip("/") or "/"
+
+
+normalized = {(m, norm(p)) for m, p in served}
+
+groups = collections.defaultdict(list)
+done = 0
+for method, path in endpoints:
+    key = path.strip("/").split("/")[1] if path.strip("/").count("/") else path.strip("/")
+    registered = (method, norm(path)) in normalized
+    done += registered
+    groups[key].append((method, path, registered))
+
+lines = [
+    "# Rust server port status",
+    "",
+    "Generated from `crates/api/src/generated/methods.rs` and the routes `crates/server` serves.",
+    "",
+    f"**{done} / {len(endpoints)} generated endpoints have registered routes.**",
+    "",
+    "Checkboxes below measure route registration only, not functional or semantic completeness.",
+    "The legacy `scripts/parity.py` compares filtered shapes, now rejects one-sided empty collections and labels empty fixtures; its counts are not proof of parity.",
+    "`scripts/media_parity.py` uses identical isolated configuration and a mock provider, compares successful image responses and requests exactly, and checks structured error fields without requiring identical diagnostic wording.",
+    "",
+    "## Functional limitations",
+    "",
+    "- Image generation: OpenAI/compatible generation and multipart edits, inline/URL results, MIME detection, token usage, variants and active keys. Other provider protocols and provider/model transport overlays remain incomplete.",
+    "- Video generation and voice sessions remain unsupported; voice model discovery is incomplete.",
+    "- Browser tunnel binary relay is tested, but production attachment registration and ticket issuance remain unwired.",
+    "- PTY handoff returns null; a persistent daemon and restart transfer are not implemented.",
+    "- Arbitrary plugin RPC registration/dispatch remains unimplemented.",
+    "- The `goal` command is not registered; built-in skills/commands cover `opencode`, `report`, `codemode-agents`, `browser`, `init`, `review`, and `automation`.",
+    "- Credentials, OAuth state, jobs, automations and several registries are not all durable across restarts.",
+    "- A compaction queued behind a running turn may serialize after the `idle` row instead of before it.",
+    "- LSP tests use mocks; the sandbox's rust-analyzer shim failed, so real rust-analyzer parity is unverified.",
+    "- Snapshots copy transcripts, not workspace files, and can cost O(transcript length × steps).",
+    "",
+    "A turn streams `session.text.delta` / `session.reasoning.delta`, runs tools (`read`, `list`, `glob`, `grep`,",
+    "`write`, `edit`, `bash`, `webfetch`) with `permission.asked` for anything not read-only, and settles with",
+    "`session.idle` across OpenAI, Anthropic, and Gemini tool-calling protocols, with live `/api/session/active` tracking",
+    "and queued compaction that waits for a running turn. Storage is sqlite with keyset-paged transcripts; MCP servers run over stdio, streamable HTTP (with OAuth discovery/PKCE), legacy SSE, and client WebSocket (`/api/experimental/client-mcp`); persistent LSP",
+    "servers back edit diagnostics, project diagnostics, hover, definitions, symbols (`lsp` tool + `/api/experimental/lsp/*`). Built-in skills and commands (`opencode`, `report`, `codemode-agents`, `browser`; `init`, `review`, `automation`) and the personal-workspace reference are served from embedded TypeScript text.",
+    "",
+    "Terminal sockets redeem single-use tickets: `/api/pty/{pty}/connect` carries raw chunks with a cursor meta frame,",
+    "and `/api/experimental/persistent-pty/{pty}/connect` carries replay, framed input, resize and exit frames.",
+    "",
+    "A port extension, outside the generated client: each assistant turn persists a transcript snapshot at step",
+    "boundaries under `GET /api/session/{id}/snapshot`, and `POST …/snapshot/{snapshot}/restore` reloads one.",
+    "",
+]
+for group in sorted(groups, key=lambda g: (-len(groups[g]), g)):
+    rows = groups[group]
+    count = sum(1 for row in rows if row[2])
+    lines.append(f"## {group} routes ({count}/{len(rows)})")
+    lines.append("")
+    for method, path, registered in rows:
+        lines.append(f"- [{'x' if registered else ' '}] `{method} {path}`")
+    lines.append("")
+
+(ROOT / "docs/port-status.md").write_text("\n".join(lines))
+print(f"{done} / {len(endpoints)} routes registered; functional completeness is not implied")

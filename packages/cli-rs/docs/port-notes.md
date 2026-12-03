@@ -647,9 +647,12 @@ Pinned by `wire::usage_flag_and_artifact_shapes_match_the_generated_types`.
             "cost":0.0,"tokens":{"input":0.0,"output":1.0}}}
 ```
 
-Image and video generation answer 400 because this port's config carries no image/video model; a video job lookup is
-404. Voice reports no engines (`{"models":[],"default":null}`) and a voice session is 400, since no voice transport
-exists.
+- Image generation now supports configured OpenAI/compatible image models, including multipart edits and URL results
+  materialized to base64. Other image protocols remain unsupported. Video generation remains unsupported and video job
+  lookup is 404. Voice reports no engines (`{"models":[],"default":null}`) and a voice session is 400, since no voice transport exists.
+- Command-based integration auth (`POST/GET/DELETE /api/integration/{id}/connect/command` and `.well-known/opencode`
+  `auth.command` discovery) spawns the configured command, captures stdout as an active key credential, reports
+  stderr on non-zero exit, and kills pending child processes on cancellation or expiration.
 
 Pinned by `wire::generate_and_voice_shapes_match_the_generated_types`.
 
@@ -935,18 +938,92 @@ Tests:
   tickets (`x-opencode-browser-ticket`, `x-opencode-browser-session`, `x-opencode-browser-connection`,
   `x-opencode-browser-protocol=1`, `location[directory]`), rejects `?ticket=` query parameters with `403` and
   non-WebSocket upgrades with `400`, and relays bidirectional binary WebSocket frames over the attachment channels.
+  The test inserts tickets directly; production attachment registration and ticket issuance are still unwired.
 - **RPC & message pagination**: `POST /api/rpc/{rpc}/{method}` dispatches built-in namespaces (`server`, `session`,
   `mcp`, `lsp`); `GET /api/session/{id}/message` omits `cursor.next` when there is no next page, matching TypeScript.
 - **Workspace crate graph & allowlist**: registered `core` (layer 0) and `server` (layer 2) in
   `crates/cli/tests/deps.rs` and `[tests]` of `deps-allow.txt` so `opencode-cli --test deps` passes.
-- **Expanded live parity** (`scripts/parity.py`): 37 GET endpoints + 11 session POST/GET flows pass side-by-side
-  against the TypeScript server with exit code `0`.
+- **Legacy shape probes** (`scripts/parity.py`): 37 GET endpoints + 11 session POST/GET flows, with optional-field
+  exemptions and heterogeneous fixtures. Historical passing scores were filtered shapes, not semantic parity.
+  One-sided empty collections are now mismatches instead of automatic successes.
 
 Tests:
 
 - `active_and_tunnel_and_rpc::active_sessions_reports_running_turns_and_clears_on_idle`
 - `active_and_tunnel_and_rpc::browser_tunnel_redeems_header_ticket_and_relays_binary_frames`
 - `opencode-cli --test deps`, `opencode-parity`, and `opencode-tui --tests`
+
+## Image transport, model types and reproducible bug fixes
+
+`crates/core/src/media.rs` and the server image handler implement OpenAI/compatible image generation and multipart
+edits. Inputs are validated before provider access. Results are base64 images with detected or provider-reported MIME
+types, token usage and protocol-native metadata. Active integration keys override configured keys; generated sessions
+are not created. Missing models, wrong capabilities and unavailable variants fail without falling back to another model.
+
+Requests reuse the server's HTTP client. References and aggregate results are bounded to 32 MiB; JSON responses are
+bounded to 64 MiB, including chunked bodies. Provider requests time out after 180 seconds and downloads after 60 seconds.
+Bearer tokens are not attached to image-download requests, and provider diagnostic bodies are not echoed to clients.
+
+Configuration preserves model types. `GET /api/model` defaults to chat models; repeated `types` parameters select and
+deduplicate requested types. An image/video model cannot become the session default. The image API supports OpenAI
+and OpenAI-compatible image packages, not every provider in upstream's media catalog. General provider/model HTTP
+overlays, custom native-provider attribution and inpainting masks remain incomplete.
+
+`scripts/media_parity.py` starts isolated Rust and TypeScript servers with identical config and a local mock provider.
+It warms the global-config Location (generation does not use the project Location) before comparing requests. Twelve
+cases pass: generation, integer-valued counts, edits, downloads, default variants, missing/wrong models, missing variants,
+zero counts, invalid aspects, rate limiting and empty provider results. Successful response bodies and normalized
+provider requests are compared exactly. Error status and structured identity/reason/retry fields are compared; diagnostic
+wording is allowed to differ. This validates one API family, not all 195 routes or live paid-provider behavior.
+
+Bug fixes:
+
+- PTY replay clamps future cursors, including `u64::MAX`, to the available end instead of indexing beyond the buffer.
+- The plugin failure test awaits the independent stderr reader. A deterministic 250 ms delayed-stderr fixture made
+  the previous assertion fail (exit 101); the unchanged stack-trace predicate passes with the wait (exit 0).
+- The dialog test awaits deferred JSX mounting; the resource-limit frame comparison waits for its session fixture's
+  title before capturing either frame. Neither change relaxes the original predicates or serializes the tests.
+- The future-entry approval-store fixture explicitly uses mode 0600, so a group-writable shell umask does not turn it
+  into a deliberately unsafe store. Production permission validation remains unchanged.
+- Speculative process-wide pipe-test mutexes were removed: pipe counters and claim registries are thread-local.
+- The legacy parity script rejects one-sided empty collections and failed session operations; four Python regression
+  tests cover collection and required-field/type comparisons.
+
+Durable verification logs are under `/data/verification` on the instabox. Full-workspace results must be read from
+`workspace-final.log` and its recorded exit code, not inferred from isolated reruns or filtered/truncated output.
+
+## Built-in skills, commands, references and compaction queueing
+
+- `GET /api/skill` serves the TypeScript built-ins from embedded text: `opencode` (with the
+  `opencode://` API section when the local `opencode_api` flag is on), `report` (with a runtime
+  diagnostics snapshot), `codemode-agents`, and `browser`. User skills are discovered from the
+  project and config `skill`/`skills` directories plus `~/.agents/skills` and `~/.claude/skills`;
+  `/api/experimental/skill/{id}/file/*` serves built-in `SKILL.md` and `opencode/api.md`.
+- `GET /api/command` lists `init`, `review`, and `automation`, and the command endpoint expands
+  their embedded templates (`${path}` for `init`, `$ARGUMENTS` for all).
+- `GET /api/reference` returns the personal-workspace `files` reference when the `home_memory`
+  flag is on (local/dev by default, or `experimental.home_memory`); its description and source
+  match the TypeScript plugin.
+- `/api/experimental/flag` resolves `full_codemode` from the channel, `OPENCODE_FLAGS`, and
+  `experimental` config instead of a hardcoded false.
+- `session.compact` asked for while a turn runs now queues a `compaction` inbox item instead of
+  compacting concurrently; the item is delivered after idle and its message is the compaction
+  record. This also made `session.inbox` deterministic in the parity flow after waiting for idle.
+- The `goal` command and the browser attachment-backed skill enablement remain out of scope and
+  are listed in the generated functional limitations.
+- Sessions now carry `time.busy`, `time.idle` and the last `outcome`; each settled turn appends an
+  `idle` transcript row. Assistant messages record the provider's input/output token usage, and
+  `/api/session/{id}/context` starts at the last compaction row like TypeScript.
+- Known ordering difference: a compaction queued during a running turn can appear after the
+  `idle` row in Rust, while TypeScript records the queued compaction before it. The messages are
+  the same; only their `session.message` order differs in that case.
+
+Tests: `builtins_tests::builtin_skills_commands_and_references_are_served`,
+`builtins_tests::embedded_builtins_keep_the_typescript_text_and_api_switch`, and the extended
+`active_and_tunnel_and_rpc::active_sessions_reports_running_turns_and_clears_on_idle` (queued
+compaction). Built-in `opencode`/`codemode-agents` contents, `init`/`review` command entries and
+the normalized `files` reference description were compared byte-for-byte with the TypeScript
+server.
 
 ## Test rig
 

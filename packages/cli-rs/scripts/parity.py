@@ -13,6 +13,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -173,6 +174,25 @@ def post(url, headers, body):
         return 0, str(error)
 
 
+def wait_idle(base, session, headers, timeout=45):
+    """Waits until no turn runs and no compaction is still running, so settled reads are compared."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, body = fetch(f"{base}/api/session/active", headers)
+        idle = status == 200 and isinstance(body, dict) and session not in (body.get("data") or {})
+        if idle:
+            status, messages = fetch(f"{base}/api/session/{session}/message", headers)
+            data = messages.get("data") if isinstance(messages, dict) else None
+            if status == 200 and isinstance(data, list):
+                if not any(
+                    message.get("type") == "compaction" and message.get("status") == "running"
+                    for message in data
+                    if isinstance(message, dict)
+                ):
+                    return
+        time.sleep(0.2)
+
+
 def post_flows(rust, ts, ts_headers):
     """Create a session on both servers, then compare the prompt and compact responses."""
     failures = 0
@@ -210,7 +230,7 @@ def post_flows(rust, ts, ts_headers):
     for name, path, body in flows:
         rust_status, rust_body = post(rust + path.format(id=rust_id), {}, body)
         ts_status, ts_body = post(ts + path.format(id=ts_id), ts_headers, body)
-        if rust_status != ts_status:
+        if rust_status != ts_status or not 200 <= rust_status < 300:
             failures += 1
             print(f"{name:34} {rust_status:>5} {ts_status:>5}  STATUS")
             continue
@@ -220,18 +240,15 @@ def post_flows(rust, ts, ts_headers):
             print(f"{name:34} {rust_status:>5} {ts_status:>5}  rust-only {only_rust[:3]}; ts-only {only_ts[:3]}; types {mismatched[:3]}")
         else:
             print(f"{name:34} {rust_status:>5} {ts_status:>5}  ok")
+    wait_idle(rust, rust_id, {})
+    wait_idle(ts, ts_id, ts_headers)
     for name, path in per_session_gets:
         rust_status, rust_body = fetch(rust + path.format(id=rust_id), {})
         ts_status, ts_body = fetch(ts + path.format(id=ts_id), ts_headers)
-        if rust_status != ts_status:
+        if rust_status != ts_status or not 200 <= rust_status < 300:
             failures += 1
             print(f"{name:34} {rust_status:>5} {ts_status:>5}  STATUS")
             continue
-        if isinstance(rust_body, dict) and isinstance(ts_body, dict):
-            rd, td = rust_body.get("data"), ts_body.get("data")
-            if isinstance(rd, list) and isinstance(td, list) and (not rd or not td):
-                print(f"{name:34} {rust_status:>5} {ts_status:>5}  ok (empty on one side)")
-                continue
         only_rust, only_ts, mismatched = compare(rust_body, ts_body)
         if only_rust or only_ts or mismatched:
             failures += 1
@@ -268,14 +285,11 @@ def main():
             print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  unreachable")
             failures += 1
             continue
-        if isinstance(rust_body, dict) and isinstance(ts_body, dict):
-            rust_data, ts_data = rust_body.get("data"), ts_body.get("data")
-            if isinstance(rust_data, list) and isinstance(ts_data, list) and (not rust_data or not ts_data):
-                print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  ok (empty on one side)")
-                continue
         only_rust, only_ts, mismatched = compare(rust_body, ts_body)
         if not only_rust and not only_ts and not mismatched:
-            print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  ok ({len(shape(rust_body))} paths)")
+            empty = isinstance(rust_body, dict) and rust_body.get("data") == [] and isinstance(ts_body, dict) and ts_body.get("data") == []
+            label = "empty fixture; no element behavior tested" if empty else f"{len(shape(rust_body))} paths"
+            print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  filtered shape match ({label})")
             continue
         failures += 1
         detail = []
@@ -286,7 +300,7 @@ def main():
         if mismatched:
             detail.append(f"types {mismatched[:4]}")
         print(f"{endpoint:34} {rust_status:>5} {ts_status:>5}  {'; '.join(detail)}")
-    print(f"\n{len(ENDPOINTS) - failures}/{len(ENDPOINTS)} endpoints match")
+    print(f"\n{len(ENDPOINTS) - failures}/{len(ENDPOINTS)} filtered GET shapes match; this is not semantic parity")
     failures += post_flows(args.rust, args.ts, ts_headers)
     return 0 if failures == 0 else 1
 

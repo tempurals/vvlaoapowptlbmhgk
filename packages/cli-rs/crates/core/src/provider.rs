@@ -772,6 +772,8 @@ mod tests {
         let mut model = Model {
             id: "m".to_string(),
             name: "M".to_string(),
+            model_type: "chat".to_string(),
+            input_limit: None,
             context: 1,
             output: 1,
             tools: true,

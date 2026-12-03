@@ -726,6 +726,11 @@ fn an_entry_this_client_cannot_read_stays() {
     let project = Project::new();
     let approvals = project.approvals();
     fs::write(project.store(), r#"[{"future": 1}]"#).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(project.store(), fs::Permissions::from_mode(0o600)).unwrap();
+    }
     approvals.decide(&artifact(std::path::Path::new("/p/plugin.so"), "aa"), approval::Decision::Approved).unwrap();
     let stored: serde_json::Value = serde_json::from_slice(&fs::read(project.store()).unwrap()).unwrap();
     assert_eq!(stored[0], serde_json::json!({ "future": 1 }), "{stored}");

@@ -52,6 +52,12 @@ pub struct Session {
     pub model: Option<Value>,
     pub created: f64,
     pub updated: f64,
+    /// Start of the most recent execution; `idle` keeps the previous execution's end while it runs.
+    pub busy: Option<f64>,
+    /// End of the most recent completed execution.
+    pub idle: Option<f64>,
+    /// Outcome of the last completed execution: `succeeded`, `failed`, or `interrupted`.
+    pub outcome: Option<String>,
     pub archived: Option<f64>,
     /// A staged revert (`SessionRevert`), cleared once committed or discarded.
     pub revert: Option<Value>,
@@ -71,6 +77,9 @@ impl Session {
             model: None,
             created: now,
             updated: now,
+            busy: None,
+            idle: None,
+            outcome: None,
             archived: None,
             revert: None,
             fork: None,
@@ -87,6 +96,9 @@ impl Session {
             model: value.get("model").cloned(),
             created: value["time"]["created"].as_f64().unwrap_or_default(),
             updated: value["time"]["updated"].as_f64().unwrap_or_default(),
+            busy: value["time"].get("busy").and_then(Value::as_f64),
+            idle: value["time"].get("idle").and_then(Value::as_f64),
+            outcome: value.get("outcome").and_then(Value::as_str).map(str::to_string),
             archived: value["time"].get("archived").and_then(Value::as_f64),
             revert: value.get("revert").cloned(),
             fork: value.get("fork").cloned(),
@@ -103,14 +115,23 @@ impl Session {
             "tokens".into(),
             json!({"input": 0.0, "output": 0.0, "reasoning": 0.0, "cache": {"read": 0.0, "write": 0.0}}),
         );
-        object.insert(
-            "time".into(),
-            match self.archived {
-                Some(archived) => json!({"created": self.created, "updated": self.updated, "archived": archived}),
-                None => json!({"created": self.created, "updated": self.updated}),
-            },
-        );
+        let mut time = Map::new();
+        time.insert("created".into(), json!(self.created));
+        time.insert("updated".into(), json!(self.updated));
+        if let Some(busy) = self.busy {
+            time.insert("busy".into(), json!(busy));
+        }
+        if let Some(idle) = self.idle {
+            time.insert("idle".into(), json!(idle));
+        }
+        if let Some(archived) = self.archived {
+            time.insert("archived".into(), json!(archived));
+        }
+        object.insert("time".into(), Value::Object(time));
         object.insert("location".into(), json!({"directory": self.directory}));
+        if let Some(outcome) = &self.outcome {
+            object.insert("outcome".into(), json!(outcome));
+        }
         if let Some(parent) = &self.parent_id {
             object.insert("parentID".into(), json!(parent));
         }

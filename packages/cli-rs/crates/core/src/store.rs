@@ -499,10 +499,11 @@ impl Store {
     }
 
     /// Marks the assistant message finished.
-    pub async fn complete(&self, session: &str, message: &str) -> std::io::Result<Option<Value>> {
-        self.mutate(session, message, |stored| {
-            if let Message::Assistant { completed, .. } = stored {
+    pub async fn complete(&self, session: &str, message: &str, input: i64, output: i64) -> std::io::Result<Option<Value>> {
+        self.mutate(session, message, move |stored| {
+            if let Message::Assistant { completed, usage, .. } = stored {
                 *completed = Some(crate::session::now());
+                *usage = Some((input, output));
             }
         })
         .await
@@ -675,7 +676,7 @@ mod tests {
         let assistant_id = assistant.id().to_string();
         store.append(&id, assistant).await.unwrap();
         store.set_text(&id, &assistant_id, "hi there").await;
-        store.complete(&id, &assistant_id).await.unwrap();
+        store.complete(&id, &assistant_id, 0, 0).await.unwrap();
 
         let transcript = store.messages(&id).await;
         assert_eq!(transcript.len(), 2);

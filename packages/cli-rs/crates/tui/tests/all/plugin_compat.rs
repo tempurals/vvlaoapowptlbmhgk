@@ -665,6 +665,10 @@ fn a_dialog_of_its_own_shows_its_jsx_and_closes() {
     let tui = &pipe.harness.tui;
     tui.keymap.dispatch("v2probe.show", None);
     pipe.settle();
+    pipe.until("the dialog's deferred JSX is mounted", || {
+        let screen = pipe.harness.app.text();
+        screen.contains("Own dialog") && screen.contains("shown 0")
+    });
     let screen = pipe.harness.app.text();
     assert!(screen.contains("Own dialog") && screen.contains("shown 0"), "{screen}");
     tui.keymap.dispatch("v2probe.base", None);
