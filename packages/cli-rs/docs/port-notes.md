@@ -296,8 +296,12 @@ GET  .../persistent-pty/{id}       -> status "exited" after the process ends
 DELETE ...                         -> 204, then GET 404
 ```
 
-The full-screen terminal pane's socket protocol (`snapshot`, `connect-token`, `handoff`) is still unimplemented; the
-HTTP create/list/read/update/get/delete endpoints above are.
+A separate vault process owns duplicated master descriptors, so terminals keep running when the server restarts.
+`opencode-server --pty-daemon <socket>` listens on a Unix socket with newline-framed JSON plus SCM_RIGHTS descriptor
+passing: `handoff {id,info,session}` stores a duplicate, and `reclaim {id}` returns it. On startup the server reclaims
+every vaulted terminal, rebuilds its screen/replay from the snapshot, and resumes reading the master. Deleting or
+shutting down a terminal forgets its vault entry. A terminal therefore survives a server kill while its child keeps
+running, and `GET /api/pty` reports it as `running` again after the restart.
 
 ## Filesystem write and watch
 
@@ -441,8 +445,9 @@ Pinned by `wire::mcp_and_command_shapes_match_the_generated_types` and the core 
 ## Terminal socket endpoints
 
 `GET .../persistent-pty/{id}/snapshot` returns the terminal's screen and a base64 checkpoint the pane can write into
-its emulator; `POST .../connect-token` issues a five-minute ticket; `POST .../handoff` has no socket listener to hand
-a terminal to and answers `{"handoff": null}`; `POST .../shutdown` kills and forgets every terminal.
+its emulator; `POST .../connect-token` issues a five-minute ticket; `POST .../handoff` returns the vault-backed
+handoff record (`{"handoff": null}` when the terminal is not live); `POST .../shutdown` kills and forgets every
+terminal and stops the vault.
 
 ```
 snapshot      -> {"text":"snap\n","checkpoint":"c25hcAo=","cursor":{"x":0,"y":23}}

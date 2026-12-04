@@ -13,6 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 
 mod pty;
 mod builtins;
+mod vault;
 
 use base64::Engine;
 use notify::Watcher;
@@ -138,6 +139,9 @@ pub(crate) struct App {
     pub(crate) ptys: std::sync::Mutex<HashMap<String, PtyRecord>>,
     /// Where terminal snapshots persist across restarts.
     pub(crate) pty_state_dir: std::path::PathBuf,
+    /// The PTY vault that holds master descriptors across server restarts.
+    pub(crate) vault: std::sync::Mutex<Option<Arc<vault::Client>>>,
+    pub(crate) vault_socket: std::path::PathBuf,
     /// The paths a client asked to watch, keyed by resolved path. Dropping the watcher unregisters it.
     pub(crate) watches: std::sync::Mutex<HashMap<String, notify::RecommendedWatcher>>,
     /// Where blob contents and their metadata live, sharded by hash.
@@ -335,6 +339,10 @@ async fn main() -> std::io::Result<()> {
                 println!("{VERSION}");
                 return Ok(());
             }
+            "--pty-daemon" => {
+                let socket = args.next().unwrap_or_default();
+                return vault::serve(std::path::Path::new(&socket));
+            }
             other => eprintln!("opencode-server: unknown argument {other}"),
         }
     }
@@ -354,6 +362,7 @@ async fn main() -> std::io::Result<()> {
     let automations_file = paths.data.join("automations.json");
     let oauth_attempts_file = paths.data.join("oauth_attempts.json");
     let pty_state_dir = paths.data.join("ptys");
+    let vault_socket = paths.data.join("pty-vault.sock");
     let app = Arc::new(App {
         store,
         config: std::sync::RwLock::new(config),
@@ -375,6 +384,8 @@ async fn main() -> std::io::Result<()> {
         pairings: std::sync::Mutex::new(HashMap::new()),
         ptys: std::sync::Mutex::new(HashMap::new()),
         pty_state_dir,
+        vault: std::sync::Mutex::new(None),
+        vault_socket,
         watches: std::sync::Mutex::new(HashMap::new()),
         blob_dir: paths.data.join("blobs"),
         automations: std::sync::Mutex::new(load_automations(&automations_file)),
@@ -3002,6 +3013,74 @@ fn persisted_pty_list(app: &App) -> Vec<Value> {
         .collect()
 }
 
+/// Connects to (or starts) the PTY vault for this server.
+async fn vault_client(app: &App) -> Option<Arc<vault::Client>> {
+    if let Some(client) = app.vault.lock().unwrap_or_else(|poison| poison.into_inner()).as_ref() {
+        return Some(client.clone());
+    }
+    let socket = app.vault_socket.clone();
+    let client = tokio::task::spawn_blocking(move || vault::ensure(&socket)).await.ok()?.ok()?;
+    let mut slot = app.vault.lock().unwrap_or_else(|poison| poison.into_inner());
+    let client = slot.get_or_insert(client).clone();
+    Some(client)
+}
+
+/// Reclaims terminals whose master descriptors the vault kept across a restart, restoring their screen/replay from
+/// the persisted snapshot and resuming the reader on the reclaimed descriptor.
+async fn restore_vault(app: &Shared) {
+    let Some(vault) = vault_client(app).await else { return };
+    let Ok(entries) = vault.list() else { return };
+    for entry in entries {
+        let Some(id) = entry["id"].as_str().map(str::to_string) else { continue };
+        if app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&id) {
+            continue;
+        }
+        let Ok(Some((info, session, descriptor))) = vault.reclaim(&id) else { continue };
+        let file = std::fs::File::from(descriptor);
+        let Ok(cloned) = file.try_clone() else { continue };
+        let master = std::sync::Arc::new(std::sync::Mutex::new(cloned));
+        let mut screen_text = String::new();
+        let mut replay = PtyReplay::default();
+        if let Some(document) = persisted_pty(app, &id) {
+            screen_text = document["screen"].as_str().unwrap_or_default().to_string();
+            replay.base = document["replayBase"].as_u64().unwrap_or(0);
+            if let Some(encoded) = document["replay"].as_str() {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                    replay.data = bytes;
+                }
+            }
+        }
+        let screen = std::sync::Arc::new(std::sync::Mutex::new(screen_text));
+        let replay = std::sync::Arc::new(std::sync::Mutex::new(replay));
+        let (output, _) = tokio::sync::broadcast::channel(256);
+        let (events, _) = tokio::sync::broadcast::channel(64);
+        app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+            id.clone(),
+            PtyRecord {
+                info,
+                session: session.clone(),
+                screen: screen.clone(),
+                child: None,
+                master,
+                output: output.clone(),
+                events: events.clone(),
+                replay: replay.clone(),
+                attachments: std::sync::Mutex::new(Vec::new()),
+                generation: 0,
+            },
+        );
+        tokio::spawn(read_pty(
+            app.clone(),
+            id,
+            tokio::fs::File::from_std(file),
+            screen,
+            replay,
+            output,
+            events,
+        ));
+    }
+}
+
 /// `CredentialListOutput`: the stored credentials, in `data` mode.
 async fn credential_list(State(app): State<Shared>) -> Json<Value> {
     let data = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
@@ -3742,6 +3821,11 @@ pub(crate) async fn start_pty(
         },
     );
     persist_pty(&app, &id);
+    if let Some(vault) = vault_client(&app).await {
+        if let Ok(file) = master.lock().unwrap_or_else(|poison| poison.into_inner()).try_clone() {
+            let _ = vault.handoff(&id, &info, session, std::os::fd::AsFd::as_fd(&file));
+        }
+    }
     let _ = app.bus.send(opencode_core::event::pty_created(&app.sequencer, &app.directory, &pty_view(&info)));
     if !session.is_empty() {
         let _ = app
@@ -3908,6 +3992,7 @@ fn screen_text(text: &str, cols: usize, rows: usize) -> String {
 
 /// `GET /api/experimental/persistent-pty/{id}`.
 async fn pty_get(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
+    restore_vault(&app).await;
     let info = app
         .ptys
         .lock()
@@ -3958,6 +4043,9 @@ async fn pty_update(State(app): State<Shared>, Path(pty): Path<String>, body: Op
 
 /// `DELETE /api/experimental/persistent-pty/{id}`: stops the terminal and forgets it.
 async fn pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> StatusCode {
+    if let Some(vault) = vault_client(&app).await {
+        let _ = vault.forget(&pty);
+    }
     let record = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&pty);
     let Some(mut record) = record else {
         let path = app.pty_state_dir.join(format!("{pty}.json"));
@@ -5189,6 +5277,7 @@ fn mcp_prompt_text(result: &Value) -> String {
 
 /// `PersistentPtySnapshot`: the terminal's screen, and a checkpoint a client can write into its own emulator.
 async fn pty_snapshot(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
+    restore_vault(&app).await;
     let found = {
         let ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
         ptys.get(&pty).map(|record| {
@@ -5246,6 +5335,9 @@ async fn pty_connect_token(State(app): State<Shared>, Path(pty): Path<String>) -
 
 /// `POST /api/experimental/persistent-pty/shutdown`: stops every terminal.
 async fn pty_shutdown(State(app): State<Shared>) -> StatusCode {
+    if let Some(vault) = vault_client(&app).await {
+        let _ = vault.shutdown();
+    }
     let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
     for record in ptys.values_mut() {
         if let Some(child) = record.child.as_mut() {
@@ -5282,6 +5374,7 @@ fn pty_view(info: &Value) -> Value {
 
 /// `PtyListOutput`: every terminal this server started, including session-less ones.
 async fn api_pty_list(State(app): State<Shared>) -> Json<Value> {
+    restore_vault(&app).await;
     let mut data: Vec<Value> = app
         .ptys
         .lock()
@@ -5325,6 +5418,7 @@ async fn api_pty_create(State(app): State<Shared>, body: Option<Json<Value>>) ->
 
 /// `PtyGetOutput`.
 async fn api_pty_get(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
+    restore_vault(&app).await;
     let info = app
         .ptys
         .lock()
@@ -5353,6 +5447,9 @@ async fn api_pty_update(State(app): State<Shared>, Path(pty): Path<String>, body
 
 /// `DELETE /api/pty/{id}`.
 async fn api_pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> StatusCode {
+    if let Some(vault) = vault_client(&app).await {
+        let _ = vault.forget(&pty);
+    }
     let record = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&pty);
     let Some(mut record) = record else {
         let path = app.pty_state_dir.join(format!("{pty}.json"));
@@ -9468,6 +9565,8 @@ pub(crate) mod fixtures {
             pairings: std::sync::Mutex::new(HashMap::new()),
             ptys: std::sync::Mutex::new(HashMap::new()),
             pty_state_dir: directory.join("ptys"),
+            vault: std::sync::Mutex::new(None),
+            vault_socket: directory.join("pty-vault.sock"),
             watches: std::sync::Mutex::new(HashMap::new()),
             blob_dir: directory.join("blobs"),
             automations: std::sync::Mutex::new(load_automations(&directory.join("automations.json"))),

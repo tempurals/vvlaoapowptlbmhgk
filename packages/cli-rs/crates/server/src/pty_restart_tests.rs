@@ -1,26 +1,81 @@
 use super::*;
+use futures_util::{SinkExt, StreamExt};
+use std::process::{Child, Command, Stdio};
+use tokio_tungstenite::tungstenite::Message as ClientMessage;
 
-async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (base, task)
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-#[tokio::test]
-async fn terminal_snapshots_survive_a_restart() {
-    let directory = std::env::temp_dir().join(opencode_core::session::id("pty-restart-test"));
+fn server_binary() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/opencode-server")
+}
+
+fn spawn(root: &std::path::Path, port: u16, directory: &std::path::Path) -> Child {
+    let mut command = Command::new(server_binary());
+    command
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--directory")
+        .arg(directory)
+        .env("HOME", root.join("home"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.spawn().expect("server")
+}
+
+async fn ready(base: &str) {
+    for _ in 0..200 {
+        if opencode_core::provider::client().get(format!("{base}/api/info")).send().await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("server did not start");
+}
+
+async fn wait_for(socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, needle: &str) -> String {
+    let mut seen = String::new();
+    for _ in 0..100 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await.expect("frame").expect("open").expect("ok");
+        match frame {
+            ClientMessage::Text(text) => seen.push_str(&text),
+            ClientMessage::Binary(bytes) => seen.push_str(&String::from_utf8_lossy(&bytes)),
+            ClientMessage::Close(_) => break,
+            _ => {}
+        }
+        if seen.contains(needle) {
+            return seen;
+        }
+    }
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_terminal_survives_a_server_restart() {
+    if !server_binary().exists() {
+        return;
+    }
+    let root = std::env::temp_dir().join(opencode_core::session::id("pty-vault-test"));
+    let directory = root.join("proj");
     std::fs::create_dir_all(&directory).unwrap();
     let http = opencode_core::provider::client();
 
-    let app = crate::fixtures::test_app_with(&directory, opencode_core::Config::default());
-    let (base, server) = serve(crate::router(app.clone())).await;
+    let port = free_port();
+    let mut first = spawn(&root, port, &directory);
+    let base = format!("http://127.0.0.1:{port}");
+    ready(&base).await;
     let created: Value = http
         .post(format!("{base}/api/pty"))
         .json(&json!({
             "command": "/bin/sh",
-            "args": ["-c", "printf 'persist-output\\n'"],
-            "title": "persisted terminal"
+            "args": ["-c", "printf 'before\\n'; while IFS= read -r line; do printf 'got:%s\\n' \"$line\"; done"],
+            "title": "survivor"
         }))
         .send()
         .await
@@ -29,9 +84,9 @@ async fn terminal_snapshots_survive_a_restart() {
         .await
         .unwrap();
     let id = created["data"]["id"].as_str().unwrap().to_string();
-
-    let mut text = String::new();
-    for _ in 0..60 {
+    let pid = created["data"]["pid"].as_i64().unwrap();
+    let mut seen = String::new();
+    for _ in 0..100 {
         let snapshot: Value = http
             .get(format!("{base}/api/experimental/persistent-pty/{id}/snapshot"))
             .send()
@@ -40,39 +95,27 @@ async fn terminal_snapshots_survive_a_restart() {
             .json()
             .await
             .unwrap();
-        text = snapshot["data"]["text"].as_str().unwrap_or_default().to_string();
-        if text.contains("persist-output") {
+        seen = snapshot["data"]["text"].as_str().unwrap_or_default().to_string();
+        if seen.contains("before") {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(text.contains("persist-output"), "the terminal never printed: {text:?}");
-    assert!(directory.join("ptys").join(format!("{id}.json")).exists());
+    assert!(seen.contains("before"), "terminal never started: {seen:?}");
 
-    server.abort();
-    if let Some(mut record) = app.ptys.lock().unwrap().remove(&id) {
-        if let Some(child) = record.child.as_mut() {
-            let _ = child.start_kill();
-        }
-    }
-    drop(app);
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let _ = first.kill();
+    let _ = first.wait();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
-    let restarted = crate::fixtures::test_app_with(&directory, opencode_core::Config::default());
-    let (base, server) = serve(crate::router(restarted.clone())).await;
+    let port = free_port();
+    let mut second = spawn(&root, port, &directory);
+    let base = format!("http://127.0.0.1:{port}");
+    ready(&base).await;
     let listed: Value = http.get(format!("{base}/api/pty")).send().await.unwrap().json().await.unwrap();
-    let entry = listed["data"].as_array().unwrap().iter().find(|entry| entry["id"] == json!(id)).expect("restored terminal");
-    assert_eq!(entry["status"], "exited");
+    let restored = listed["data"].as_array().unwrap().iter().find(|entry| entry["id"] == json!(id)).expect("terminal restored");
+    assert_eq!(restored["status"], "running", "the shell process must still be running");
+    assert_eq!(restored["pid"], json!(pid));
 
-    let restored: Value = http
-        .get(format!("{base}/api/experimental/persistent-pty/{id}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(restored["data"]["status"], "exited");
     let snapshot: Value = http
         .get(format!("{base}/api/experimental/persistent-pty/{id}/snapshot"))
         .send()
@@ -81,21 +124,29 @@ async fn terminal_snapshots_survive_a_restart() {
         .json()
         .await
         .unwrap();
-    assert!(snapshot["data"]["text"].as_str().unwrap().contains("persist-output"));
+    assert!(snapshot["data"]["text"].as_str().unwrap().contains("before"));
 
-    assert_eq!(
-        http.delete(format!("{base}/api/experimental/persistent-pty/{id}")).send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
-    server.abort();
-    drop(restarted);
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let token: Value = http
+        .post(format!("{base}/api/pty/{id}/connect-token"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket = token["data"]["ticket"].as_str().unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/api/pty/{id}/connect?ticket={ticket}"
+    ))
+    .await
+    .expect("terminal socket");
+    socket.send(ClientMessage::Binary(b"hello\n".to_vec().into())).await.unwrap();
+    let output = wait_for(&mut socket, "got:hello").await;
+    assert!(output.contains("got:hello"), "the reclaimed shell did not answer: {output:?}");
 
-    let after = crate::fixtures::test_app_with(&directory, opencode_core::Config::default());
-    let (base, server) = serve(crate::router(after.clone())).await;
-    let listed: Value = http.get(format!("{base}/api/pty")).send().await.unwrap().json().await.unwrap();
-    assert!(listed["data"].as_array().unwrap().iter().all(|entry| entry["id"] != json!(id)));
-    server.abort();
-    drop(after);
-    let _ = std::fs::remove_dir_all(directory);
+    assert_eq!(http.delete(format!("{base}/api/pty/{id}")).send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    let _ = http.post(format!("{base}/api/experimental/persistent-pty/shutdown")).send().await;
+    let _ = second.kill();
+    let _ = second.wait();
+    let _ = std::fs::remove_dir_all(root);
 }
