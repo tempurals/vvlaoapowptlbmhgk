@@ -13,6 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 
 mod pty;
 mod builtins;
+mod rpc_bridge;
 mod vault;
 mod voice;
 mod workspace;
@@ -145,6 +146,8 @@ pub(crate) struct App {
     pub(crate) pty_state_dir: std::path::PathBuf,
     /// Where transcript snapshots also keep the workspace files they captured.
     pub(crate) snapshot_dir: std::path::PathBuf,
+    /// Plugin RPC hosts connected over a Unix socket; `None` until `--rpc-bridge` starts one.
+    pub(crate) rpc_bridge: std::sync::Mutex<Option<Arc<rpc_bridge::Bridge>>>,
     /// The PTY vault that holds master descriptors across server restarts.
     pub(crate) vault: std::sync::Mutex<Option<Arc<vault::Client>>>,
     pub(crate) vault_socket: std::path::PathBuf,
@@ -338,6 +341,7 @@ impl App {
 async fn main() -> std::io::Result<()> {
     let mut port: u16 = 0;
     let mut directory = std::env::current_dir()?.to_string_lossy().into_owned();
+    let mut rpc_bridge_socket: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -351,6 +355,7 @@ async fn main() -> std::io::Result<()> {
                 let socket = args.next().unwrap_or_default();
                 return vault::serve(std::path::Path::new(&socket));
             }
+            "--rpc-bridge" => rpc_bridge_socket = args.next().map(std::path::PathBuf::from),
             other => eprintln!("opencode-server: unknown argument {other}"),
         }
     }
@@ -397,6 +402,7 @@ async fn main() -> std::io::Result<()> {
         ptys: std::sync::Mutex::new(HashMap::new()),
         pty_state_dir,
         snapshot_dir,
+        rpc_bridge: std::sync::Mutex::new(None),
         vault: std::sync::Mutex::new(None),
         vault_socket,
         watches: std::sync::Mutex::new(HashMap::new()),
@@ -426,6 +432,12 @@ async fn main() -> std::io::Result<()> {
         goals: std::sync::Mutex::new(load_goals(&goals_file)),
         goals_file,
     });
+
+    let rpc_socket = rpc_bridge_socket.unwrap_or_else(|| paths.data.join("rpc-bridge.sock"));
+    match rpc_bridge::Bridge::serve(rpc_socket).await {
+        Ok(bridge) => *app.rpc_bridge.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(bridge),
+        Err(error) => eprintln!("opencode-server: the plugin RPC bridge did not start: {error}"),
+    }
 
     let automation_ids: Vec<String> = app
         .automations
@@ -1043,8 +1055,8 @@ async fn migration_status() -> Json<Value> {
     Json(json!({ "status": "completed" }))
 }
 
-/// `POST /api/rpc/{rpc}/{method}`: dispatches built-in server RPCs (`server`, `session`, `mcp`, `lsp`) and
-/// answers `{ "output": null }` for unregistered plugin namespaces so callers stay compatible.
+/// `POST /api/rpc/{rpc}/{method}`: dispatches built-in server RPCs (`server`, `session`, `mcp`, `lsp`) and forwards
+/// any other id to the plugin host registered for it, with the generated client's error shapes.
 async fn rpc_call(
     State(app): State<Shared>,
     Path((rpc, method)): Path<(String, String)>,
@@ -1146,9 +1158,43 @@ async fn rpc_call(
                 "path": "/api/experimental/browser/tunnel",
             })
         }
-        _ => Value::Null,
+        _ => return dispatch_plugin_rpc(&app, &rpc, &method, input).await,
     };
     Json(json!({ "output": output })).into_response()
+}
+
+/// Forwards one call to an externally registered plugin RPC host. An unroutable id answers the same
+/// `rpc.unavailable` a closed registry does; a host defect answers `rpc.internal` without leaking its message.
+async fn dispatch_plugin_rpc(app: &App, rpc: &str, method: &str, input: Value) -> Response {
+    let bridge = app.rpc_bridge.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+    let Some(bridge) = bridge else {
+        return rpc_error("rpc.unavailable", format!("RPC is unavailable: {rpc}"));
+    };
+    match bridge.call(rpc, method, input).await {
+        Ok(output) => Json(json!({ "output": output })).into_response(),
+        Err(rpc_bridge::Failure::Unavailable(message)) => rpc_error("rpc.unavailable", message),
+        Err(rpc_bridge::Failure::MethodNotFound(message)) => rpc_error("rpc.method_not_found", message),
+        Err(rpc_bridge::Failure::HostError { kind, message, data }) => {
+            let mut body = json!({ "_tag": "RpcError", "type": kind, "message": message });
+            if let Some(data) = data {
+                body["data"] = data;
+            }
+            (StatusCode::BAD_REQUEST, Json(body)).into_response()
+        }
+        Err(rpc_bridge::Failure::Internal) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "_tag": "RpcInternalError", "type": "rpc.internal", "message": "RPC call failed" })),
+        )
+            .into_response(),
+    }
+}
+
+fn rpc_error(kind: &str, message: String) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "_tag": "RpcError", "type": kind, "message": message })),
+    )
+        .into_response()
 }
 
 /// `McpResourceCatalogOutput`: what the connected MCP servers advertise, with the server each entry came from.
@@ -9745,6 +9791,7 @@ pub(crate) mod fixtures {
             ptys: std::sync::Mutex::new(HashMap::new()),
             pty_state_dir: directory.join("ptys"),
             snapshot_dir: directory.join("snapshots"),
+            rpc_bridge: std::sync::Mutex::new(None),
             vault: std::sync::Mutex::new(None),
             vault_socket: directory.join("pty-vault.sock"),
             watches: std::sync::Mutex::new(HashMap::new()),
@@ -9814,6 +9861,9 @@ mod durable_tests;
 
 #[cfg(test)]
 mod workspace_snapshot_tests;
+
+#[cfg(test)]
+mod rpc_bridge_tests;
 
 #[cfg(test)]
 mod pty_socket {

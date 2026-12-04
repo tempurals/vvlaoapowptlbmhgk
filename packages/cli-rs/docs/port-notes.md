@@ -861,6 +861,25 @@ against a local SSE mock provider, asserts step 0 and step 1 exist, reads the tr
 restores, and checks the transcript matches the snapshot and no longer contains the later message. The store contract
 is pinned by `store::tests::a_snapshot_restores_the_transcript_it_captured`.
 
+## Plugin RPC hosts
+
+The server runs an RPC bridge at `<data>/opencode/rpc-bridge.sock`. An external plugin host connects and sends
+newline-framed JSON:
+
+```
+{"op":"register","id":"demo","methods":["echo","fail"]}   -> {"ok":true}
+{"op":"unregister","id":"demo"}                           -> {"ok":true}
+{"callID":"…","output":…}  or  {"callID":"…","error":{"type":…,"message":…,"data":…}}
+```
+
+The server forwards calls as `{"op":"call","callID":"…","id":"demo","method":"echo","input":…}`.
+`POST /api/rpc/{id}/{method}` dispatches to the registered host and answers `{"output":…}`; the generated client's
+error shapes are kept: an unregistered id answers 400 `rpc.unavailable`, an unregistered method 400
+`rpc.method_not_found` (as `{"_tag":"RpcError",…}`), a host error 400 with the host's `type`/`message`/`data`, and a
+disconnected or timed-out host 500 `{"_tag":"RpcInternalError","type":"rpc.internal"}` without leaking its message.
+Registrations stack per id, so the newest host handles calls and unregistering falls back to the previous one; a host
+that disconnects loses its registrations. Pinned by `rpc_bridge_tests`.
+
 ## Remote MCP transports
 
 `crates/core/src/mcp.rs` now speaks both stdio and remote MCP:
