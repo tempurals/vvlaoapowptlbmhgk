@@ -102,6 +102,8 @@ OPTIONAL = {
     ".data[].limit.input", ".data.limit.input",
     # Assistant and compaction usage/error fields are optional and depend on the provider outcome.
     ".data[].cost", ".data[].tokens", ".data[].error", ".data[].error.type", ".data[].error.message",
+    ".data[].tokens.input", ".data[].tokens.output", ".data[].tokens.reasoning",
+    ".data[].tokens.cache", ".data[].tokens.cache.read", ".data[].tokens.cache.write",
     ".data.models[].available", ".data.models[].engine", ".data.models[].model", ".data.models[].name",
 }
 
