@@ -9045,6 +9045,7 @@ mod wire {
             r#"{ "providers": { "flama": {
                  "settings": { "baseURL": "https://ai.tryflama.com/v1", "apiKey": "k" },
                  "models": { "deepseek": { "name": "DeepSeek",
+                    "limit": { "context": 200000, "input": 100000, "output": 50000 },
                     "variants": [ { "id": "low", "settings": { "reasoningEffort": "low" } } ] } } } } }"#,
         );
         let selected = json!({ "providerID": "flama", "id": "deepseek", "variant": "low" });
@@ -9059,6 +9060,7 @@ mod wire {
         let info = model_info(provider, &plain);
         assert_eq!(info["variants"][0]["id"], json!("low"));
         assert_eq!(info["variants"][0]["settings"]["reasoningEffort"], json!("low"));
+        assert_eq!(info["limit"], json!({ "context": 200000, "input": 100000, "output": 50000 }));
     }
 
     #[test]

@@ -99,6 +99,7 @@ OPTIONAL = {
     ".data[].variants[].id", ".data[].variants[].settings.reasoningEffort",
     ".data.variants[].id", ".data.variants[].settings.reasoningEffort",
     ".data.default", ".data.models",
+    ".data[].limit.input", ".data.limit.input",
     ".data.models[].available", ".data.models[].engine", ".data.models[].model", ".data.models[].name",
 }
 
