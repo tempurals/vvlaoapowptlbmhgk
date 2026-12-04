@@ -4,7 +4,8 @@
 //! Comments are stripped before parsing; a `providers` entry missing a `settings.baseURL` is skipped rather than
 //! failing the whole file, so one broken provider does not take the client down.
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use crate::catalog::Catalog;
 
 /// One configured model, in the fields the wire `ModelInfo` needs.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +20,11 @@ pub struct Model {
     pub body: Map<String, Value>,
     pub settings: Option<Value>,
     pub model_type: String,
+    pub family: Option<String>,
+    pub status: String,
+    pub released: i64,
+    pub cost: Value,
+    pub compatibility: Option<Value>,
     pub context: i64,
     /// The input-token limit, when the model declares one separately from its context window.
     pub input_limit: Option<i64>,
@@ -138,7 +144,88 @@ impl Config {
     }
 }
 
+impl Config {
+    /// Adds catalog providers the client can use: opencode's public free models and any provider whose env key is
+    /// set, plus configured providers keep their explicit models. The catalog never overrides a config entry.
+    pub fn merge_catalog(&mut self, catalog: &Catalog, env: impl Fn(&str) -> Option<String>) {
+        for provider in &catalog.providers {
+            if self.provider(&provider.id).is_some() {
+                continue;
+            }
+            let configured_key = provider.env.iter().find_map(|name| env(name));
+            let public = provider.id == "opencode";
+            if !public && configured_key.is_none() {
+                continue;
+            }
+            let mut models = Vec::new();
+            let mut base_url = None;
+            let mut package = None;
+            for model in &provider.models {
+                if model.status == "deprecated" || (public && configured_key.is_none() && !model.free) {
+                    continue;
+                }
+                if !matches!(model.model_type.as_str(), "chat" | "image" | "video" | "embedding" | "transcription" | "realtime") {
+                    continue;
+                }
+                if base_url.is_none() {
+                    base_url = model.base_url.clone();
+                    package = model.package.clone();
+                }
+                models.push(Model::from_catalog(model));
+            }
+            let Some(base_url) = base_url else { continue };
+            self.providers.push(Provider {
+                id: provider.id.clone(),
+                name: provider.name.clone(),
+                package: package.unwrap_or_default(),
+                headers: Vec::new(),
+                body: Map::new(),
+                base_url: base_url.trim_end_matches('/').to_string(),
+                api_key: configured_key.or_else(|| public.then(|| "public".to_string())),
+                models,
+            });
+        }
+        self.providers.sort_by(|left, right| left.id.cmp(&right.id));
+    }
+}
+
 impl Model {
+    fn from_catalog(value: &crate::catalog::Model) -> Self {
+        let variants = value
+            .reasoning
+            .iter()
+            .map(|effort| Variant {
+                id: effort.clone(),
+                headers: Vec::new(),
+                body: Map::new(),
+                settings: Some(json!({ "reasoningEffort": effort })),
+            })
+            .collect();
+        Self {
+            id: value.id.clone(),
+            name: value.name.clone(),
+            package: value.package.clone().unwrap_or_default(),
+            headers: Vec::new(),
+            body: Map::new(),
+            settings: None,
+            model_type: value.model_type.clone(),
+            family: value.family.clone(),
+            status: value.status.clone(),
+            released: value.released,
+            cost: value.cost.clone(),
+            compatibility: value.compatibility.clone(),
+            context: value.context,
+            input_limit: value.input_limit,
+            output: value.output_limit,
+            tools: value.tools,
+            input: value.input.clone(),
+            output_modalities: value.output.clone(),
+            reasoning: !value.reasoning.is_empty(),
+            temperature: value.temperature,
+            variants,
+            variant: None,
+        }
+    }
     fn from_value(id: &str, value: &Value, provider_package: &str, provider_headers: &[(String, String)], provider_body: &Map<String, Value>) -> Option<Self> {
         let capabilities = value.get("capabilities");
         let limit = value.get("limit");
@@ -160,6 +247,11 @@ impl Model {
             body,
             settings: value.get("settings").cloned().filter(|settings| settings.is_object()),
             model_type: model_type.to_string(),
+            family: value.get("family").and_then(Value::as_str).map(str::to_string),
+            status: value.get("status").and_then(Value::as_str).unwrap_or("active").to_string(),
+            released: 0,
+            cost: json!([]),
+            compatibility: None,
             context: limit.and_then(|limit| limit.get("context")).and_then(Value::as_i64).unwrap_or(128_000),
             input_limit: limit.and_then(|limit| limit.get("input")).and_then(Value::as_i64),
             output: limit.and_then(|limit| limit.get("output")).and_then(Value::as_i64).unwrap_or(8_192),
@@ -374,6 +466,54 @@ mod tests {
         assert_eq!(model.body["nested"]["right"], serde_json::json!(true));
         assert_eq!(model.settings.as_ref().and_then(|value| value.get("reasoningEffort")), Some(&serde_json::json!("low")));
         assert_eq!(provider.base_url, "https://x");
+    }
+
+    #[test]
+    fn the_catalog_adds_public_free_models_and_credentialed_providers_only() {
+        let catalog = crate::catalog::Catalog::from_value(&serde_json::json!({
+            "opencode": {"name": "OpenCode", "env": ["OPENCODE_API_KEY"], "models": {
+                "free": {"id": "free", "type": "chat", "name": "Free", "release_date": "2024-01-02",
+                    "modalities": {"input": ["text", "image/png"], "output": ["text"]},
+                    "capabilities": {"tools": {"supported": true}, "temperature": true,
+                        "reasoning": {"supported": true, "effort": ["low", "high"]}},
+                    "limit": {"context": 100, "input": 50, "output": 10},
+                    "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}},
+                    "api": {"chat-completions": {"base_url": "https://opencode.test/v1",
+                        "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}}},
+                    "recommended_api": "chat-completions"},
+                "paid": {"id": "paid", "type": "chat", "name": "Paid", "release_date": "2024-01-01",
+                    "limit": {"context": 1}, "cost": {"text": {"input": {"price": 1}, "output": {"price": 1}}},
+                    "api": {"chat-completions": {"base_url": "https://opencode.test/v1",
+                        "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}}}},
+                "old": {"id": "old", "type": "chat", "name": "Old", "status": "deprecated",
+                    "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}},
+                    "api": {"chat-completions": {"base_url": "https://opencode.test/v1"}}}
+            }},
+            "anthropic": {"name": "Anthropic", "env": ["ANTHROPIC_API_KEY"], "models": {
+                "claude": {"id": "claude", "type": "chat", "name": "Claude", "limit": {"context": 200},
+                    "api": {"messages": {"base_url": "https://anthropic.test", "sdk": {"opencodeai": "@opencode/ai/providers/anthropic"}}}}
+            }}
+        }));
+        let mut config = Config::default();
+        config.merge_catalog(&catalog, |_| None);
+        assert!(config.provider("anthropic").is_none());
+        let opencode = config.provider("opencode").expect("public models");
+        assert_eq!(opencode.api_key.as_deref(), Some("public"));
+        assert_eq!(opencode.models.len(), 1);
+        let free = &opencode.models[0];
+        assert_eq!(free.id, "free");
+        assert_eq!(free.context, 100);
+        assert_eq!(free.input_limit, Some(50));
+        assert_eq!(free.output, 10);
+        assert_eq!(free.input, vec!["text".to_string(), "image".to_string()]);
+        assert_eq!(free.package, "@opencode/ai/providers/openai-compatible");
+        assert_eq!(free.released, 1_704_153_600_000);
+        assert_eq!(free.variants.iter().map(|variant| variant.id.as_str()).collect::<Vec<_>>(), vec!["low", "high"]);
+
+        let mut config = Config::default();
+        config.merge_catalog(&catalog, |name| (name == "ANTHROPIC_API_KEY").then(|| "key".to_string()));
+        let anthropic = config.provider("anthropic").expect("credentialed provider");
+        assert_eq!(anthropic.api_key.as_deref(), Some("key"));
     }
 
 }

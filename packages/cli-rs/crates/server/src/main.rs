@@ -1763,12 +1763,17 @@ async fn vcs(State(app): State<Shared>) -> Json<Value> {
 
 /// Reads `opencode.jsonc` from the client's config directory; a missing file is an empty config.
 fn read_config(directory: &std::path::Path) -> opencode_core::Config {
+    let mut config = opencode_core::Config::default();
     for name in ["opencode.jsonc", "opencode.json"] {
         if let Ok(text) = std::fs::read_to_string(directory.join(name)) {
-            return opencode_core::Config::parse(&text);
+            config = opencode_core::Config::parse(&text);
+            break;
         }
     }
-    opencode_core::Config::default()
+    config.merge_catalog(&opencode_core::catalog::Catalog::bundled(), |name| {
+        std::env::var(name).ok().filter(|value| !value.is_empty())
+    });
+    config
 }
 
 /// `ProviderInfo`. Credentials never leave the server: `settings` carries the endpoint only.
@@ -1835,17 +1840,24 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
         "variants": model.variants.iter().map(variant_info).collect::<Vec<_>>(),
         "package": model.package,
         "settings": settings,
-        "compatibility": if model.reasoning {
+        "compatibility": model.compatibility.clone().unwrap_or_else(|| if model.reasoning {
             json!({ "reasoningField": "reasoning_content" })
         } else {
             json!({})
+        }),
+        "time": { "released": model.released },
+        "cost": if model.cost.as_array().is_some_and(|cost| !cost.is_empty()) {
+            model.cost.clone()
+        } else {
+            json!([{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }])
         },
-        "time": { "released": 0 },
-        "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }],
-        "status": "active",
+        "status": model.status,
         "enabled": true,
         "limit": limit,
     });
+    if let Some(family) = &model.family {
+        info["family"] = json!(family);
+    }
     if !model.body.is_empty() {
         info["body"] = Value::Object(model.body.clone());
     }
