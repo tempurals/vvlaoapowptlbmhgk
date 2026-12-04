@@ -428,8 +428,10 @@ in `scripts/image_protocol_parity.py`, which compares the provider request and p
 decodes it at startup with no network. `Config::merge_catalog` adds the `opencode` provider with its free, non-deprecated
 models and a `public` key when `OPENCODE_API_KEY` is absent, and adds any other provider only when one of its environment
 keys is set. Catalog models carry their recommended API's package and base URL, modalities, limits, cost, release time,
-compatibility and reasoning-effort variants. Configured providers are never overridden; their explicit model entries
-stay as written. Pinned by `catalog::tests` and `config::tests::the_catalog_adds_public_free_models_and_credentialed_providers_only`.
+compatibility and reasoning-effort variants. Configured providers keep their explicit package and base URL; their model entries are
+enriched from the catalog only where the config left defaults (name, family, release, cost, compatibility, reasoning
+variants, limits and capabilities), and a provider entry with no models inherits the catalog's model list. Explicit
+config fields always win. Pinned by `catalog::tests` and `config::tests::the_catalog_adds_public_free_models_and_credentialed_providers_only`.
 
 ## Provider and model overlays
 

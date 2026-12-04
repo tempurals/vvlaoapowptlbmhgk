@@ -1782,14 +1782,23 @@ fn provider_json(config: &opencode_core::Config, directory: &str) -> Value {
         .providers
         .iter()
         .map(|provider| {
-            json!({
+            let mut entry = json!({
                 "id": provider.id,
                 "integrationID": provider.id,
                 "name": provider.name,
                 "package": provider.package,
-                "activation": "active",
-                "settings": { "baseURL": provider.base_url },
-            })
+                "activation": "enabled",
+                "settings": { "baseURL": provider.base_url, "provider": provider.id },
+            });
+            if !provider.headers.is_empty() {
+                let headers: serde_json::Map<String, Value> =
+                    provider.headers.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+                entry["headers"] = Value::Object(headers);
+            }
+            if !provider.body.is_empty() {
+                entry["body"] = Value::Object(provider.body.clone());
+            }
+            entry
         })
         .collect();
     json!({ "location": { "directory": directory }, "data": data })

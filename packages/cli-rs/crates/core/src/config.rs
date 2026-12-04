@@ -149,7 +149,22 @@ impl Config {
     /// set, plus configured providers keep their explicit models. The catalog never overrides a config entry.
     pub fn merge_catalog(&mut self, catalog: &Catalog, env: impl Fn(&str) -> Option<String>) {
         for provider in &catalog.providers {
-            if self.provider(&provider.id).is_some() {
+            if let Some(configured) = self.providers.iter_mut().find(|configured| configured.id == provider.id) {
+                if configured.models.is_empty() {
+                    configured.models = provider
+                        .models
+                        .iter()
+                        .filter(|model| model.status != "deprecated")
+                        .filter(|model| matches!(model.model_type.as_str(), "chat" | "image" | "video" | "embedding" | "transcription" | "realtime"))
+                        .map(Model::from_catalog)
+                        .collect();
+                } else {
+                    for model in &mut configured.models {
+                        if let Some(entry) = provider.models.iter().find(|entry| entry.id == model.id) {
+                            model.enrich(entry);
+                        }
+                    }
+                }
                 continue;
             }
             let configured_key = provider.env.iter().find_map(|name| env(name));
@@ -190,6 +205,47 @@ impl Config {
 }
 
 impl Model {
+    /// Fills the fields an explicit config left at their defaults from the catalog's entry for the same model.
+    fn enrich(&mut self, value: &crate::catalog::Model) {
+        if self.name == self.id {
+            self.name = value.name.clone();
+        }
+        if self.family.is_none() {
+            self.family = value.family.clone();
+        }
+        if self.released == 0 {
+            self.released = value.released;
+        }
+        if self.cost.as_array().is_none_or(|cost| cost.is_empty()) {
+            self.cost = value.cost.clone();
+        }
+        if self.compatibility.is_none() {
+            self.compatibility = value.compatibility.clone();
+        }
+        if self.variants.is_empty() && !value.reasoning.is_empty() {
+            self.variants = value
+                .reasoning
+                .iter()
+                .map(|effort| Variant {
+                    id: effort.clone(),
+                    headers: Vec::new(),
+                    body: Map::new(),
+                    settings: Some(json!({ "reasoningEffort": effort })),
+                })
+                .collect();
+        }
+        if self.context == 128_000 && self.input_limit.is_none() && self.output == 8_192 {
+            self.context = value.context;
+            self.input_limit = value.input_limit;
+            self.output = value.output_limit;
+        }
+        if self.tools && self.temperature && self.input == ["text"] && self.output_modalities == ["text"] {
+            self.tools = value.tools;
+            self.temperature = value.temperature;
+            self.input = value.input.clone();
+            self.output_modalities = value.output.clone();
+        }
+    }
     fn from_catalog(value: &crate::catalog::Model) -> Self {
         let variants = value
             .reasoning
@@ -514,6 +570,37 @@ mod tests {
         config.merge_catalog(&catalog, |name| (name == "ANTHROPIC_API_KEY").then(|| "key".to_string()));
         let anthropic = config.provider("anthropic").expect("credentialed provider");
         assert_eq!(anthropic.api_key.as_deref(), Some("key"));
+    }
+
+    #[test]
+    fn catalog_metadata_fills_configured_defaults_and_an_empty_model_list() {
+        let catalog = crate::catalog::Catalog::from_value(&serde_json::json!({
+            "xai": {"name": "xAI", "models": {
+                "grok-test": {"id": "grok-test", "type": "chat", "name": "Grok Test", "family": "grok",
+                    "release_date": "2025-06-01", "modalities": {"input": ["text", "image/png"], "output": ["text"]},
+                    "capabilities": {"tools": {"supported": true}, "temperature": true,
+                        "reasoning": {"supported": true, "effort": ["low"]}},
+                    "limit": {"context": 500000, "input": 100000, "output": 20000},
+                    "cost": {"text": {"input": {"price": 2}, "output": {"price": 4}}},
+                    "api": {"responses": {"base_url": "https://api.x.ai/v1", "sdk": {"opencodeai": "@opencode/ai/providers/xai"}}}}
+            }}
+        }));
+        let mut config = Config::parse(r#"{ "providers": { "xai": {
+            "package": "@opencode/ai/providers/xai", "settings": { "baseURL": "https://api.x.ai/v1", "apiKey": "k" },
+            "models": { "grok-test": {} } } } }"#);
+        config.merge_catalog(&catalog, |_| None);
+        let model = &config.provider("xai").expect("provider").models[0];
+        assert_eq!(model.name, "Grok Test");
+        assert_eq!(model.family.as_deref(), Some("grok"));
+        assert_eq!((model.context, model.input_limit, model.output), (500000, Some(100000), 20000));
+        assert_eq!(model.input, vec!["text".to_string(), "image".to_string()]);
+        assert_eq!(model.released, 1_748_736_000_000);
+        assert_eq!(model.variants.len(), 1);
+
+        let mut config = Config::parse(r#"{ "providers": { "xai": {
+            "package": "@opencode/ai/providers/xai", "settings": { "baseURL": "https://api.x.ai/v1", "apiKey": "k" } } } }"#);
+        config.merge_catalog(&catalog, |_| None);
+        assert_eq!(config.provider("xai").expect("provider").models.len(), 1);
     }
 
 }
