@@ -310,6 +310,12 @@ credential (active stored key, configured `apiKey`, or the provider's environmen
 openai-realtime from OpenAI, xai-realtime from xAI, gemini-live from Google, with OpenCode's hosted GPT-Live when an
 `opencode` provider is configured. The first offered model is `default`.
 
+A provider without a credential lists the models.dev voice catalog instead, marked `"available": false`: realtime
+models whose modalities include speech and whose tools capability is supported, newest first, filtered by the engine's
+API (`live`, `realtime`, `bidi-generate-content`). The catalog is `models.dev`'s v2 API, fetched at most hourly and
+cached under `<data>/opencode/models.dev.json` with its ETag; a failed refresh serves the stale copy. A configured
+model is offered only when the catalog knows it as a voice for that API (or when no catalog entry exists).
+
 `POST /api/experimental/voice/session` starts one and returns its transport:
 
 ```
@@ -405,6 +411,29 @@ disappears, while goals recorded active resume their round loop. Deleting a rest
 
 Pinned by `wire::compaction_automation_and_job_shapes_match_the_generated_types` (all four compaction events, the
 inbox row, `AutomationInfo` and `JobInfo`).
+
+## Video protocols
+
+`POST /api/experimental/generate/video` picks a protocol from the configured provider and model:
+`crates/core/src/video.rs` holds the body builders, submit fields, poll paths and status maps.
+
+```
+xai                 /videos/generations              request_id   image/last_frame/reference_images, generate_audio
+openrouter          /videos                          id           frame_images, input_references, 2k -> 2K
+minimax (H3)        /v2/video_generation             task_id      content items with roles, ratio 16:9 default
+minimax (Hailuo)    /v1/video_generation             task_id      first/last frame + subject_reference, then files/retrieve
+google-interactions /interactions                    id           input media + response_format {type: video}, background
+seedance (Ark)      /contents/generations/tasks      id           content items, ratio adaptive for auto
+```
+
+`GET .../generate/video/{id}` polls the protocol's path with its token and maps the provider's statuses: running,
+completed (a URL that is downloaded, or inline base64 from Google), failed/expired, or cancelled. OpenRouter and Google
+downloads carry the API key; Hailuo's task names a `file_id` whose `download_url` needs a second call. Every completed
+video becomes a blob. Pinned by `video::tests` (bodies, tokens, status mapping) and the server tests
+`video_tests::openrouter_video_jobs_submit_poll_and_download_with_the_provider_key` and
+`video_tests::hailuo_tasks_retrieve_their_file_before_downloading`. `scripts/video_parity.py` runs the TypeScript and
+Rust servers against one mock provider host for all six protocols; each submission's path, body, headers, poll sequence,
+completed job and downloaded bytes must match.
 
 ## Session extras: synthetic, command, move, shell
 

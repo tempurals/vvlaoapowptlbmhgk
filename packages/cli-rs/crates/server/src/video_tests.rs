@@ -142,3 +142,246 @@ async fn video_job_polls_the_provider_and_materializes_the_video_blob() {
     drop(app);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[tokio::test]
+async fn openrouter_video_jobs_submit_poll_and_download_with_the_provider_key() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let status_polls = polls.clone();
+    let provider = Router::new()
+        .route(
+            "/videos",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer video-key");
+                assert_eq!(body["model"], "google/veo-3");
+                assert_eq!(body["prompt"], "a garden");
+                assert_eq!(body["duration"], 8.0);
+                Json(json!({ "id": "job_1", "status": "pending" }))
+            }),
+        )
+        .route(
+            "/videos/job_1",
+            get(move || {
+                let polls = status_polls.clone();
+                async move {
+                    if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Json(json!({ "status": "in_progress" }))
+                    } else {
+                        Json(json!({
+                            "status": "completed",
+                            "unsigned_urls": [format!("http://127.0.0.1:{port}/asset")]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/asset",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer video-key");
+                ([(axum::http::header::CONTENT_TYPE, "video/mp4")], VIDEO)
+            }),
+        );
+    let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+
+    let directory = std::env::temp_dir().join(opencode_core::session::id("openrouter-video-test"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let config = opencode_core::Config::from_value(&json!({
+        "providers": {
+            "openrouter": {
+                "package": "@opencode/ai/providers/openrouter/videos",
+                "settings": {
+                    "baseURL": format!("http://127.0.0.1:{port}"),
+                    "apiKey": "inactive"
+                },
+                "models": { "google/veo-3": { "type": "video" } }
+            }
+        }
+    }));
+    let app = crate::fixtures::test_app_with(&directory, config);
+    app.credentials.lock().unwrap().push(json!({
+        "integrationID": "openrouter", "active": true, "value": { "type": "key", "key": "video-key" }
+    }));
+    let (base, server_task) = serve(crate::router(app.clone())).await;
+    let http = opencode_core::provider::client();
+
+    let started: Value = http
+        .post(format!("{base}/api/experimental/generate/video"))
+        .json(&json!({
+            "model": { "providerID": "openrouter", "id": "google/veo-3" },
+            "prompt": "a garden",
+            "duration": 8
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = started["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(started["data"]["status"], "running");
+
+    let first: Value = http
+        .get(format!("{base}/api/experimental/generate/video/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["data"]["status"], "running");
+
+    let done: Value = http
+        .get(format!("{base}/api/experimental/generate/video/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done["data"]["status"], "completed");
+    assert_eq!(done["data"]["blobs"][0]["mime"], "video/mp4");
+    let blob = done["data"]["blobs"][0]["id"].as_str().unwrap();
+    let bytes = http
+        .get(format!("{base}/api/experimental/blob/{blob}/content"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), VIDEO);
+
+    server_task.abort();
+    provider_task.abort();
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
+async fn hailuo_tasks_retrieve_their_file_before_downloading() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let status_polls = polls.clone();
+    let provider = Router::new()
+        .route(
+            "/v1/video_generation",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer hailuo-key");
+                assert_eq!(body["model"], "minimax-hailuo-02");
+                assert_eq!(body["prompt"], "a crane");
+                assert_eq!(body["first_frame_image"], "https://example.com/first.png");
+                Json(json!({ "task_id": "task_1", "base_resp": { "status_code": 0 } }))
+            }),
+        )
+        .route(
+            "/v1/query/video_generation",
+            get({
+                let polls = status_polls.clone();
+                move || {
+                    let polls = polls.clone();
+                    async move {
+                        if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Json(json!({ "status": "Processing", "base_resp": { "status_code": 0 } }))
+                        } else {
+                            Json(json!({
+                                "status": "Success",
+                                "file_id": "file_1",
+                                "video_width": 1280,
+                                "video_height": 720,
+                                "base_resp": { "status_code": 0 }
+                            }))
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/files/retrieve",
+            get(move || async move {
+                Json(json!({
+                    "file": { "download_url": format!("http://127.0.0.1:{port}/asset") },
+                    "base_resp": { "status_code": 0 }
+                }))
+            }),
+        )
+        .route(
+            "/asset",
+            get(|headers: HeaderMap| async move {
+                assert!(headers.get("authorization").is_none(), "Hailuo downloads are unauthenticated");
+                ([(axum::http::header::CONTENT_TYPE, "video/mp4")], VIDEO)
+            }),
+        );
+    let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+
+    let directory = std::env::temp_dir().join(opencode_core::session::id("hailuo-video-test"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let config = opencode_core::Config::from_value(&json!({
+        "providers": {
+            "minimax": {
+                "package": "@opencode/ai/providers/minimax/videos",
+                "settings": {
+                    "baseURL": format!("http://127.0.0.1:{port}"),
+                    "apiKey": "inactive"
+                },
+                "models": { "minimax-hailuo-02": { "type": "video" } }
+            }
+        }
+    }));
+    let app = crate::fixtures::test_app_with(&directory, config);
+    app.credentials.lock().unwrap().push(json!({
+        "integrationID": "minimax", "active": true, "value": { "type": "key", "key": "hailuo-key" }
+    }));
+    let (base, server_task) = serve(crate::router(app.clone())).await;
+    let http = opencode_core::provider::client();
+
+    let started: Value = http
+        .post(format!("{base}/api/experimental/generate/video"))
+        .json(&json!({
+            "model": { "providerID": "minimax", "id": "minimax-hailuo-02" },
+            "prompt": "a crane",
+            "start": { "url": "https://example.com/first.png" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = started["data"]["id"].as_str().unwrap().to_string();
+
+    let first: Value = http
+        .get(format!("{base}/api/experimental/generate/video/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["data"]["status"], "running");
+
+    let done: Value = http
+        .get(format!("{base}/api/experimental/generate/video/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done["data"]["status"], "completed");
+    let blob = done["data"]["blobs"][0]["id"].as_str().unwrap();
+    let bytes = http
+        .get(format!("{base}/api/experimental/blob/{blob}/content"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), VIDEO);
+
+    server_task.abort();
+    provider_task.abort();
+    let _ = std::fs::remove_dir_all(directory);
+}

@@ -128,6 +128,8 @@ pub(crate) struct App {
     pub(crate) allowed: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The provider connection, shared so its TLS sessions are reused across turns.
     pub(crate) http: reqwest::Client,
+    /// The models.dev voice catalog, fetched once and cached under the data directory.
+    pub(crate) models_dev: std::sync::RwLock<Arc<opencode_core::models_dev::Catalog>>,
     /// The MCP servers that started, and the tools each one offers.
     pub(crate) mcp: tokio::sync::Mutex<McpState>,
     /// The shells this server started, by id, for the terminal panes and the composer.
@@ -393,6 +395,9 @@ async fn main() -> std::io::Result<()> {
         saved: std::sync::Mutex::new(Vec::new()),
         allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
         http: opencode_core::provider::client(),
+        models_dev: std::sync::RwLock::new(Arc::new(opencode_core::models_dev::Catalog::new(
+            paths.data.join("models.dev.json"),
+        ))),
         mcp: tokio::sync::Mutex::new(mcp),
         shells: std::sync::Mutex::new(load_shells(&shells_file)),
         shells_file,
@@ -7434,12 +7439,12 @@ async fn generate_video(State(app): State<Shared>, body: Option<Json<Value>>) ->
             "message": format!("{}/{} is a {} model, not a video model", provider.id, model.id, model.model_type)
         }))).into_response();
     }
-    if !(provider.package.contains("xai") || provider.base_url.contains("x.ai")) {
+    let Some(protocol) = opencode_core::video::protocol(&provider, &model) else {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
             "_tag": "UnsupportedModelError", "providerID": provider.id, "modelID": model.id, "capability": "video",
             "message": "This provider's video protocol is not implemented"
         }))).into_response();
-    }
+    };
     let active_key = {
         let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
         credentials.iter().find(|entry| entry["integrationID"] == json!(provider.id) && entry["active"] == json!(true))
@@ -7448,53 +7453,22 @@ async fn generate_video(State(app): State<Shared>, body: Option<Json<Value>>) ->
     if let Some(key) = active_key {
         provider.api_key = Some(key);
     }
-    let mut request_body = json!({ "model": model.id, "prompt": input["prompt"] });
-    for (source, target) in [("start", "image"), ("end", "last_frame")] {
-        if let Some(file) = input.get(source).filter(|file| file.is_object()) {
-            let (Some(data), Some(mime)) =
-                (file.get("data").and_then(Value::as_str), file.get("mime").and_then(Value::as_str))
-            else {
-                return invalid(source, "image references need base64 data and a MIME type");
-            };
-            request_body[target] = json!({ "url": format!("data:{mime};base64,{data}") });
-        }
+    if input
+        .get("duration")
+        .and_then(Value::as_f64)
+        .is_some_and(|duration| duration <= 0.0 || duration > 60.0)
+    {
+        return invalid("duration", "duration must be between 1 and 60 seconds");
     }
-    if let Some(references) = input.get("references").and_then(Value::as_array) {
-        let images: Vec<Value> = references
-            .iter()
-            .filter(|file| file["mime"].as_str().map(|mime| mime.starts_with("image/")).unwrap_or(false))
-            .filter_map(|file| {
-                Some(json!({ "url": format!("data:{};base64,{}", file["mime"].as_str()?, file["data"].as_str()?) }))
-            })
-            .collect();
-        if !images.is_empty() {
-            request_body["reference_images"] = json!(images);
-        }
-    }
-    if let Some(duration) = input.get("duration").and_then(Value::as_u64) {
-        if duration == 0 || duration > 60 {
-            return invalid("duration", "duration must be between 1 and 60 seconds");
-        }
-        request_body["duration"] = json!(duration);
-    }
-    if let Some(aspect) = input.get("aspect").and_then(Value::as_str).filter(|aspect| *aspect != "auto") {
-        request_body["aspect_ratio"] = json!(aspect);
-    }
-    if let Some(resolution) = input.get("resolution").and_then(Value::as_str) {
-        request_body["resolution"] = json!(resolution);
-    }
-    if let Some(sound) = input.get("sound").and_then(Value::as_bool) {
-        request_body["generate_audio"] = json!(sound);
-    }
-    if let Some(variant) = &model.variant {
-        if let Some(object) = request_body.as_object_mut() {
-            object.extend(variant.body.clone());
-        }
-    }
-    let url = format!("{}/videos/generations", provider.base_url.trim_end_matches('/'));
+    let request_body = match opencode_core::video::body(protocol, &model, &input) {
+        Ok(body) => body,
+        Err(message) => return invalid("video", &message),
+    };
+    let (submit_path, _) = opencode_core::video::paths(protocol);
+    let url = format!("{}/{}", provider.base_url.trim_end_matches('/'), submit_path.trim_start_matches('/'));
     let mut request = app.http.post(url).timeout(std::time::Duration::from_secs(60)).json(&request_body);
     if let Some(key) = &provider.api_key {
-        request = request.bearer_auth(key);
+        request = authorize(request, protocol, key);
     }
     if let Some(variant) = &model.variant {
         for (name, value) in &variant.headers {
@@ -7516,12 +7490,16 @@ async fn generate_video(State(app): State<Shared>, body: Option<Json<Value>>) ->
         Ok(value) => value,
         Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": "Video provider returned invalid JSON" }))).into_response(),
     };
-    let Some(token) = started.get("request_id").and_then(Value::as_str) else {
-        return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": "Video provider returned no request id" }))).into_response();
+    let token = match opencode_core::video::token(protocol, &started) {
+        Ok(token) => token,
+        Err(message) => return (StatusCode::BAD_GATEWAY, Json(json!({
+            "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": message
+        }))).into_response(),
     };
     let id = video_id();
     let job = json!({
         "id": id,
+        "protocol": protocol.name(),
         "providerID": provider.id,
         "baseURL": provider.base_url,
         "apiKey": provider.api_key,
@@ -7563,12 +7541,15 @@ async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -
     let base = job["baseURL"].as_str().unwrap_or_default().trim_end_matches('/').to_string();
     let token = job["token"].as_str().unwrap_or_default();
     let provider_id = job["providerID"].as_str().unwrap_or_default().to_string();
+    let protocol = opencode_core::video::Protocol::parse(job["protocol"].as_str().unwrap_or("xai"))
+        .unwrap_or(opencode_core::video::Protocol::Xai);
+    let (_, poll_path) = opencode_core::video::paths(protocol);
     let mut request = app
         .http
-        .get(format!("{base}/videos/{token}"))
+        .get(format!("{base}{}", poll_path.replace("{token}", &percent_encode(token))))
         .timeout(std::time::Duration::from_secs(60));
     if let Some(key) = job["apiKey"].as_str() {
-        request = request.bearer_auth(key);
+        request = authorize(request, protocol, key);
     }
     if let Some(headers) = job["headers"].as_array() {
         for pair in headers {
@@ -7592,53 +7573,136 @@ async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -
         Ok(value) => value,
         Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video provider returned invalid JSON" }))).into_response(),
     };
-    match document["status"].as_str().unwrap_or_default() {
-        "pending" | "processing" | "running" => {
+    let poll = match protocol {
+        opencode_core::video::Protocol::MinimaxHailuo => {
+            if let Some(file_id) = opencode_core::video::hailuo_file(&document) {
+                let mut file_request = app
+                    .http
+                    .get(format!("{base}/v1/files/retrieve?file_id={}", percent_encode(&file_id)))
+                    .timeout(std::time::Duration::from_secs(60));
+                if let Some(key) = job["apiKey"].as_str() {
+                    file_request = file_request.bearer_auth(key);
+                }
+                match file_request.send().await {
+                    Ok(response) => match response.json::<Value>().await {
+                        Ok(file) => match opencode_core::video::hailuo_download(&file) {
+                            Some(url) => opencode_core::video::Poll::Completed { url: Some(url), data: None },
+                            None => opencode_core::video::Poll::Failed {
+                                reason: "failed",
+                                message: "MiniMax Hailuo returned no download_url".to_string(),
+                            },
+                        },
+                        Err(_) => opencode_core::video::Poll::Failed {
+                            reason: "failed",
+                            message: "MiniMax Hailuo returned invalid JSON".to_string(),
+                        },
+                    },
+                    Err(_) => opencode_core::video::Poll::Failed {
+                        reason: "failed",
+                        message: "MiniMax Hailuo file request failed".to_string(),
+                    },
+                }
+            } else {
+                opencode_core::video::decode(protocol, &document)
+            }
+        }
+        _ => opencode_core::video::decode(protocol, &document),
+    };
+    match poll {
+        opencode_core::video::Poll::Running => {
             Json(json!({ "data": { "id": id, "status": "running" } })).into_response()
         }
-        "done" | "completed" => {
-            let Some(address) = document["video"]["url"].as_str() else {
-                return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video provider returned no video" }))).into_response();
+        opencode_core::video::Poll::Cancelled => Json(json!({
+            "data": { "id": id, "status": "error", "error": "Video generation was cancelled", "reason": "cancelled" }
+        }))
+        .into_response(),
+        opencode_core::video::Poll::Failed { reason, message } => Json(json!({
+            "data": { "id": id, "status": "error", "error": message, "reason": reason }
+        }))
+        .into_response(),
+        opencode_core::video::Poll::Completed { url, data } => {
+            let (mime, bytes) = match (url, data) {
+                (None, None) => {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video provider returned no video" }))).into_response();
+                }
+                (None, Some((mime, bytes))) => (mime, bytes),
+                (Some(address), _) => {
+                    let Some(address) = reqwest::Url::parse(&address).ok().filter(|url| {
+                        matches!(url.scheme(), "http" | "https")
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    }) else {
+                        return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video URL must use HTTP(S)" }))).into_response();
+                    };
+                    let mut download = app.http.get(address).timeout(std::time::Duration::from_secs(180));
+                    let needs_key = matches!(
+                        protocol,
+                        opencode_core::video::Protocol::OpenRouter
+                            | opencode_core::video::Protocol::GoogleInteractions
+                    );
+                    if let Some(key) = job["apiKey"].as_str().filter(|_| needs_key) {
+                        download = authorize(download, protocol, key);
+                    }
+                    let response = match download.send().await {
+                        Ok(response) => response,
+                        Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video download failed" }))).into_response(),
+                    };
+                    let mime = response
+                        .headers()
+                        .get("content-type")
+                        .and_then(|mime| mime.to_str().ok())
+                        .filter(|mime| mime.starts_with("video/"))
+                        .unwrap_or("video/mp4")
+                        .to_string();
+                    let bytes = match download_bytes(response, 512 * 1024 * 1024).await {
+                        Ok(bytes) => bytes,
+                        Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": error }))).into_response(),
+                    };
+                    (mime, bytes)
+                }
             };
-            let Ok(url) = reqwest::Url::parse(address) else {
-                return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video provider returned an invalid URL" }))).into_response();
-            };
-            if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
-                return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video URL must use HTTP(S)" }))).into_response();
-            }
-            let response = match app.http.get(url).timeout(std::time::Duration::from_secs(180)).send().await {
-                Ok(response) => response,
-                Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video download failed" }))).into_response(),
-            };
-            let bytes = match download_bytes(response, 512 * 1024 * 1024).await {
-                Ok(bytes) => bytes,
-                Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": error }))).into_response(),
-            };
-            let blob = match write_blob_bytes(&app, "video.mp4", None, "video/mp4", &bytes).await {
+            let blob = match write_blob_bytes(&app, "video.mp4", None, &mime, &bytes).await {
                 Ok(blob) => blob,
                 Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
             };
-            let blobs = json!([blob]);
-            if let Some(job) = app
-                .video_jobs
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .get_mut(&id)
-            {
-                job["completed"] = blobs.clone();
-            }
-            Json(json!({ "data": { "id": id, "status": "completed", "blobs": blobs } })).into_response()
+            complete_video(&app, &id, blob).await
         }
-        "failed" | "expired" => {
-            let reason = if document["status"] == json!("expired") { "expired" } else { "failed" };
-            let message = document["error"]["message"].as_str().unwrap_or("Video generation failed").to_string();
-            Json(json!({ "data": { "id": id, "status": "error", "error": message, "reason": reason } })).into_response()
-        }
-        other => (StatusCode::BAD_GATEWAY, Json(json!({
-            "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider",
-            "message": format!("Video provider returned unknown status: {other}")
-        }))).into_response(),
     }
+}
+
+/// Records a materialized video on its job and answers the completed shape.
+async fn complete_video(app: &App, id: &str, blob: Value) -> Response {
+    let blobs = json!([blob]);
+    if let Some(job) = app
+        .video_jobs
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get_mut(id)
+    {
+        job["completed"] = blobs.clone();
+    }
+    Json(json!({ "data": { "id": id, "status": "completed", "blobs": blobs } })).into_response()
+}
+
+/// Authorizes a provider request the way its protocol expects.
+fn authorize(request: reqwest::RequestBuilder, protocol: opencode_core::video::Protocol, key: &str) -> reqwest::RequestBuilder {
+    match protocol {
+        opencode_core::video::Protocol::GoogleInteractions => request.header("x-goog-api-key", key),
+        _ => request.bearer_auth(key),
+    }
+}
+
+/// Percent-encodes everything outside RFC 3986's unreserved set, for tokens placed in URL paths and queries.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Reads a bounded response body; a declared or streamed overflow is an error.
@@ -7730,7 +7794,7 @@ fn decision_answers(questions: &[Value], parsed: &Value) -> Vec<Value> {
 
 /// `ExperimentalVoiceModelsOutput`: the configured realtime models of providers with a usable credential.
 async fn voice_models(State(app): State<Shared>) -> Json<Value> {
-    Json(voice::models(&app))
+    Json(voice::models(&app).await)
 }
 
 /// `ExperimentalVoiceSessionOutput`: starts a provider voice session and returns its transport.
@@ -9782,6 +9846,9 @@ pub(crate) mod fixtures {
             saved: std::sync::Mutex::new(Vec::new()),
             allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
             http: opencode_core::provider::client(),
+            models_dev: std::sync::RwLock::new(Arc::new(opencode_core::models_dev::Catalog::new(
+                directory.join("models.dev.json"),
+            ))),
             mcp: tokio::sync::Mutex::new(McpState::default()),
             shells: std::sync::Mutex::new(load_shells(&directory.join("shells.json"))),
             shells_file: directory.join("shells.json"),

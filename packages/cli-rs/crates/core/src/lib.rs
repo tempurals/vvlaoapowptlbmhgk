@@ -5,11 +5,13 @@ pub mod lsp;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod media;
+pub mod models_dev;
 pub mod message;
 pub mod provider;
 pub mod session;
 pub mod store;
 pub mod tool;
+pub mod video;
 
 pub use config::{Config, Model, Provider};
 pub use message::Message;
