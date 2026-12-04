@@ -246,13 +246,6 @@ impl Message {
                     "id": id,
                     "time": { "created": created },
                     "type": "compaction",
-                    "cost": 0.0,
-                    "tokens": {
-                        "input": 0,
-                        "output": 0,
-                        "reasoning": 0,
-                        "cache": { "read": 0, "write": 0 },
-                    },
                     "status": status,
                     "reason": reason,
                     "summary": summary,

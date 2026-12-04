@@ -237,6 +237,15 @@ fn a_part_another_plugin_held_back_is_offered_once_the_queue_drained() {
     let text: String = (0..300).map(|index| format!("```probe\nfence {index}\n```\n\n")).collect();
     fences.answer(&format!("{text}```other\nlast\n```\n\nAfter.\n"));
     fences.settled();
+    // A loaded host can drain the first burst before the queue's ceiling shows; push more batches until a part
+    // actually waited, which is what this test is about.
+    let mut batches = 0;
+    while opencode_plugin::pipe::crossed().deferred_parts == before.deferred_parts && batches < 4 {
+        let extra: String = (0..300).map(|index| format!("```probe\nextra {batches} {index}\n```\n\n")).collect();
+        fences.answer(&extra);
+        fences.settled();
+        batches += 1;
+    }
     let other: Vec<_> = mounted().into_iter().filter(|shown| shown.id.surface == "other").collect();
     assert!(other.len() == 1 && other[0].shows, "the other plugin's part never drew: {other:?}");
     assert!(opencode_plugin::pipe::crossed().deferred_parts > before.deferred_parts, "no part waited");

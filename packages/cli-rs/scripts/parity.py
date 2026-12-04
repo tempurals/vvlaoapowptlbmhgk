@@ -100,6 +100,8 @@ OPTIONAL = {
     ".data.variants[].id", ".data.variants[].settings.reasoningEffort",
     ".data.default", ".data.models",
     ".data[].limit.input", ".data.limit.input",
+    # Assistant and compaction usage/error fields are optional and depend on the provider outcome.
+    ".data[].cost", ".data[].tokens", ".data[].error", ".data[].error.type", ".data[].error.message",
     ".data.models[].available", ".data.models[].engine", ".data.models[].model", ".data.models[].name",
 }
 
