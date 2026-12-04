@@ -15,6 +15,7 @@ mod pty;
 mod builtins;
 mod vault;
 mod voice;
+mod workspace;
 
 use base64::Engine;
 use notify::Watcher;
@@ -130,6 +131,8 @@ pub(crate) struct App {
     pub(crate) mcp: tokio::sync::Mutex<McpState>,
     /// The shells this server started, by id, for the terminal panes and the composer.
     pub(crate) shells: std::sync::Mutex<HashMap<String, ShellRecord>>,
+    /// Where shell records are saved; reloaded on startup.
+    pub(crate) shells_file: std::path::PathBuf,
     /// The credentials the user stored, as `CredentialEntry` documents. Persisted to `credentials_file`.
     pub(crate) credentials: std::sync::Mutex<Vec<Value>>,
     /// Where credentials are saved; reloaded on startup.
@@ -140,6 +143,8 @@ pub(crate) struct App {
     pub(crate) ptys: std::sync::Mutex<HashMap<String, PtyRecord>>,
     /// Where terminal snapshots persist across restarts.
     pub(crate) pty_state_dir: std::path::PathBuf,
+    /// Where transcript snapshots also keep the workspace files they captured.
+    pub(crate) snapshot_dir: std::path::PathBuf,
     /// The PTY vault that holds master descriptors across server restarts.
     pub(crate) vault: std::sync::Mutex<Option<Arc<vault::Client>>>,
     pub(crate) vault_socket: std::path::PathBuf,
@@ -193,6 +198,8 @@ pub(crate) struct App {
     pub(crate) video_jobs: std::sync::Mutex<HashMap<String, Value>>,
     /// Goal state by session: objective, status, rounds and the pause reason.
     pub(crate) goals: std::sync::Mutex<HashMap<String, Value>>,
+    /// Where goal state is saved; reloaded on startup.
+    pub(crate) goals_file: std::path::PathBuf,
 }
 
 /// How much raw output a terminal keeps for replay.
@@ -361,8 +368,11 @@ async fn main() -> std::io::Result<()> {
     let (bus, _) = tokio::sync::broadcast::channel(512);
     let credentials_file = paths.data.join("credentials.json");
     let automations_file = paths.data.join("automations.json");
+    let shells_file = paths.data.join("shells.json");
+    let goals_file = paths.data.join("goals.json");
     let oauth_attempts_file = paths.data.join("oauth_attempts.json");
     let pty_state_dir = paths.data.join("ptys");
+    let snapshot_dir = paths.data.join("snapshots");
     let vault_socket = paths.data.join("pty-vault.sock");
     let app = Arc::new(App {
         store,
@@ -379,12 +389,14 @@ async fn main() -> std::io::Result<()> {
         allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
         http: opencode_core::provider::client(),
         mcp: tokio::sync::Mutex::new(mcp),
-        shells: std::sync::Mutex::new(HashMap::new()),
+        shells: std::sync::Mutex::new(load_shells(&shells_file)),
+        shells_file,
         credentials: std::sync::Mutex::new(load_credentials(&credentials_file)),
         credentials_file,
         pairings: std::sync::Mutex::new(HashMap::new()),
         ptys: std::sync::Mutex::new(HashMap::new()),
         pty_state_dir,
+        snapshot_dir,
         vault: std::sync::Mutex::new(None),
         vault_socket,
         watches: std::sync::Mutex::new(HashMap::new()),
@@ -411,7 +423,8 @@ async fn main() -> std::io::Result<()> {
         browser_tunnels: std::sync::Mutex::new(HashMap::new()),
         browser_attachments: std::sync::Mutex::new(HashMap::new()),
         video_jobs: std::sync::Mutex::new(HashMap::new()),
-        goals: std::sync::Mutex::new(HashMap::new()),
+        goals: std::sync::Mutex::new(load_goals(&goals_file)),
+        goals_file,
     });
 
     let automation_ids: Vec<String> = app
@@ -423,6 +436,29 @@ async fn main() -> std::io::Result<()> {
         .collect();
     for id in automation_ids {
         tokio::spawn(run_automation(app.clone(), id));
+    }
+
+    let running_shells: Vec<(String, i64)> = app
+        .shells
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .filter(|(_, record)| record.info["status"] == json!("running"))
+        .filter_map(|(id, record)| record.info["pid"].as_i64().map(|pid| (id.clone(), pid)))
+        .collect();
+    for (id, pid) in running_shells {
+        tokio::spawn(watch_shell_pid(app.clone(), id, pid));
+    }
+    let active_goals: Vec<String> = app
+        .goals
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .filter(|(_, goal)| goal["status"] == json!("active"))
+        .map(|(session, _)| session.clone())
+        .collect();
+    for session in active_goals {
+        spawn_goal_loop(&app, &session);
     }
 
     let registration = paths.state.join(opencode_local::channel::filename("latest"));
@@ -2273,6 +2309,8 @@ async fn interrupt(State(app): State<Shared>, Path(id): Path<String>) -> Json<Va
             goal["reason"] = json!("Interrupted");
             goal["updatedAt"] = json!(now());
         }
+        drop(goals);
+        persist_goals(&app);
     }
     Json(json!({ "interrupted": interrupted }))
 }
@@ -2563,6 +2601,7 @@ pub(crate) async fn start_shell(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .insert(id.clone(), ShellRecord { info: info.clone(), file: file.clone(), child: Some(child) });
+    persist_shells(app);
     let _ = app.bus.send(opencode_core::event::shell_created(&app.sequencer, &app.directory, &info));
 
     let app2 = app.clone();
@@ -2598,6 +2637,7 @@ async fn wait_shell(app: Shared, id: String, timeout: Option<i64>) -> Option<She
                 let event =
                     opencode_core::event::shell_exited(&app.sequencer, &app.directory, &id, code, status);
                 drop(shells);
+                persist_shells(&app);
                 let _ = app.bus.send(event);
                 return Some(ShellExit { status, exit: code });
             }
@@ -2707,10 +2747,9 @@ async fn shell_output(
 async fn shell_remove(State(app): State<Shared>, Path(id): Path<String>) -> StatusCode {
     let record = app.shells.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&id);
     let Some(mut record) = record else { return StatusCode::NOT_FOUND };
-    if let Some(child) = record.child.as_mut() {
-        let _ = child.start_kill();
-    }
+    stop_shell(&mut record);
     let _ = tokio::fs::remove_file(&record.file).await;
+    persist_shells(&app);
     let _ = app.bus.send(opencode_core::event::shell_deleted(&app.sequencer, &app.directory, &id));
     StatusCode::NO_CONTENT
 }
@@ -2893,6 +2932,98 @@ fn load_automations(path: &std::path::Path) -> HashMap<String, Value> {
                 .filter_map(|entry| entry["id"].as_str().map(|id| (id.to_string(), entry.clone())))
                 .collect()
         })
+        .unwrap_or_default()
+}
+
+/// Persists shell records, including finished ones, so their output stays inspectable across a restart.
+fn persist_shells(app: &App) {
+    let values: Vec<Value> = app
+        .shells
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .map(|record| record.info.clone())
+        .collect();
+    let _ = save_json(&app.shells_file, &json!(values));
+}
+
+/// Loads shells from a previous run. A shell recorded as running with a live pid keeps running, because its output
+/// file is still open in the orphaned child; one whose pid is gone is marked killed.
+fn load_shells(path: &std::path::Path) -> HashMap<String, ShellRecord> {
+    let Some(value) = load_json(path) else { return HashMap::new() };
+    let Some(entries) = value.as_array() else { return HashMap::new() };
+    let mut shells = HashMap::new();
+    for entry in entries {
+        let Some(id) = entry["id"].as_str().map(str::to_string) else { continue };
+        let mut info = entry.clone();
+        if info["status"] == json!("running") {
+            let alive = info["pid"]
+                .as_i64()
+                .filter(|pid| *pid > 0)
+                .is_some_and(|pid| rustix::process::Pid::from_raw(pid as i32).is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok()));
+            if !alive {
+                info["status"] = json!("killed");
+                info["time"]["completed"] = json!(now());
+            }
+        }
+        let file = std::path::PathBuf::from(info["file"].as_str().unwrap_or_default());
+        shells.insert(id, ShellRecord { info, file, child: None });
+    }
+    shells
+}
+
+/// Stops a shell whether it is still our child or was adopted by the previous server process.
+fn stop_shell(record: &mut ShellRecord) {
+    if let Some(child) = record.child.as_mut() {
+        let _ = child.start_kill();
+        return;
+    }
+    if let Some(pid) = record.info["pid"].as_i64().filter(|pid| *pid > 0) {
+        if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// Watches a shell that outlived the server that started it, publishing its exit once the pid disappears.
+async fn watch_shell_pid(app: Shared, id: String, pid: i64) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if rustix::process::Pid::from_raw(pid as i32)
+            .is_none_or(|pid| rustix::process::test_kill_process(pid).is_err())
+        {
+            break;
+        }
+        if !app.shells.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&id) {
+            return;
+        }
+    }
+    let event = {
+        let mut shells = app.shells.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(record) = shells.get_mut(&id) else { return };
+        if record.child.is_some() || record.info["status"] != json!("running") {
+            return;
+        }
+        record.info["status"] = json!("killed");
+        record.info["time"]["completed"] = json!(now());
+        opencode_core::event::shell_exited(&app.sequencer, &app.directory, &id, None, "killed")
+    };
+    persist_shells(&app);
+    let _ = app.bus.send(event);
+}
+
+/// Persists goal state as an object keyed by session.
+fn persist_goals(app: &App) {
+    let goals = app.goals.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+    let _ = save_json(&app.goals_file, &json!(goals));
+}
+
+/// Loads goals from a previous run, keyed by session.
+fn load_goals(path: &std::path::Path) -> HashMap<String, Value> {
+    let Some(value) = load_json(path) else { return HashMap::new() };
+    value
+        .as_object()
+        .map(|entries| entries.iter().map(|(session, goal)| (session.clone(), goal.clone())).collect())
         .unwrap_or_default()
 }
 
@@ -4505,44 +4636,62 @@ async fn compact(
 
 /// `ExperimentalJobListOutput`: the shells that belong to a session.
 async fn job_list(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
-    let filter = query.get("sessionID").cloned();
-    let data: Vec<Value> = app
-        .shells
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .values()
-        .filter_map(|record| {
-            let session = record.info["metadata"]["sessionID"].as_str()?;
-            if filter.as_deref().is_some_and(|filter| filter != session) {
-                return None;
-            }
-            let status = if record.info["status"] == json!("running") { "running" } else { "completed" };
-            let mut time = json!({ "started": record.info["time"]["started"] });
-            if let Some(completed) = record.info["time"]["completed"].as_f64() {
-                time["completed"] = json!(completed);
-            }
-            Some(json!({
-                "kind": "shell",
-                "id": record.info["id"],
-                "sessionID": session,
-                "status": status,
-                "time": time,
-                "shellID": record.info["id"],
-                "command": record.info["command"],
-            }))
-        })
-        .collect();
+    let session_filter = query.get("sessionID").cloned();
+    let kind_filter = query.get("kind").cloned();
+    let status_filter = query.get("status").cloned();
+    let data: Vec<Value> = if kind_filter.as_deref().is_some_and(|kind| kind != "shell") {
+        Vec::new()
+    } else {
+        app.shells
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .filter_map(|record| {
+                let session = record.info["metadata"]["sessionID"].as_str()?;
+                if session_filter.as_deref().is_some_and(|filter| filter != session) {
+                    return None;
+                }
+                let status = shell_job_status(record);
+                if status_filter.as_deref().is_some_and(|filter| filter != status) {
+                    return None;
+                }
+                let mut time = json!({ "started": record.info["time"]["started"] });
+                if let Some(completed) = record.info["time"]["completed"].as_f64() {
+                    time["completed"] = json!(completed);
+                }
+                Some(json!({
+                    "kind": "shell",
+                    "id": record.info["id"],
+                    "sessionID": session,
+                    "status": status,
+                    "time": time,
+                    "shellID": record.info["id"],
+                    "command": record.info["command"],
+                }))
+            })
+            .collect()
+    };
     Json(json!({ "data": data }))
+}
+
+/// Maps a shell's process state to the background-job status the list reports.
+fn shell_job_status(record: &ShellRecord) -> &'static str {
+    match record.info["status"].as_str().unwrap_or("running") {
+        "running" => "running",
+        "exited" if record.info["exit"].as_f64() == Some(0.0) => "completed",
+        "exited" => "error",
+        "timeout" | "killed" => "cancelled",
+        _ => "completed",
+    }
 }
 
 /// `POST /api/experimental/job/{id}/cancel`: stops a running shell job.
 async fn job_cancel(State(app): State<Shared>, Path(id): Path<String>) -> StatusCode {
     let record = app.shells.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&id);
     let Some(mut record) = record else { return StatusCode::NOT_FOUND };
-    if let Some(child) = record.child.as_mut() {
-        let _ = child.start_kill();
-    }
+    stop_shell(&mut record);
     let _ = tokio::fs::remove_file(&record.file).await;
+    persist_shells(&app);
     StatusCode::NO_CONTENT
 }
 
@@ -4956,6 +5105,8 @@ async fn session_goal_command(app: &Shared, session: &str, text: &str) -> Respon
         goal["status"] = json!("paused");
         goal["reason"] = json!("Paused by the user");
         goal["updatedAt"] = json!(now());
+        drop(goals);
+        persist_goals(app);
         return StatusCode::NO_CONTENT.into_response();
     }
     if control == "resume" {
@@ -4973,6 +5124,7 @@ async fn session_goal_command(app: &Shared, session: &str, text: &str) -> Respon
             goal["updatedAt"] = json!(now());
             goal["objective"].as_str().unwrap_or_default().to_string()
         };
+        persist_goals(app);
         let text = format!(
             "Objective: {objective}\n\nThe user resumed the goal. Continue working toward it: take the next concrete step and verify the result."
         );
@@ -4989,6 +5141,7 @@ async fn session_goal_command(app: &Shared, session: &str, text: &str) -> Respon
         if removed.is_none() {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No goal is set." }))).into_response();
         }
+        persist_goals(app);
         return StatusCode::NO_CONTENT.into_response();
     }
     if argument.is_empty() {
@@ -5016,6 +5169,7 @@ async fn session_goal_command(app: &Shared, session: &str, text: &str) -> Respon
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .insert(session.to_string(), goal);
+    persist_goals(app);
     let text = format!(
         "Objective: {argument}\n\nWork until the objective is met. Inspect the current state, take the next concrete step, and verify the result before continuing."
     );
@@ -5069,11 +5223,14 @@ async fn goal_loop(app: Shared, session: String) {
                 goal["status"] = json!("paused");
                 goal["reason"] = json!("Reached the round limit");
                 goal["updatedAt"] = json!(now());
+                drop(goals);
+                persist_goals(&app);
                 return;
             }
             goal["rounds"] = json!(rounds);
             goal["updatedAt"] = json!(now());
         }
+        persist_goals(&app);
         let text = format!(
             "Objective: {}\n\nRound {rounds} of at most {max}. Continue with the next concrete step and verify the result.",
             goal["objective"].as_str().unwrap_or_default()
@@ -5497,8 +5654,14 @@ async fn api_pty_token(State(app): State<Shared>, Path(pty): Path<String>) -> Re
 /// Captures the transcript at one step boundary of an assistant turn. A failed capture never fails the turn.
 pub(crate) async fn capture_snapshot(app: &App, session: &str, message: &str, step: i64) {
     let messages = app.store.messages(session).await;
-    if let Err(error) = app.store.snapshot(session, message, step, messages).await {
-        eprintln!("opencode-server: snapshot for {session} at step {step} failed: {error}");
+    match app.store.snapshot(session, message, step, messages).await {
+        Ok(document) => {
+            let id = document["id"].as_str().unwrap_or_default().to_string();
+            let root = std::path::PathBuf::from(&app.directory);
+            let snapshots = app.snapshot_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || workspace::capture(&root, &snapshots, &id)).await;
+        }
+        Err(error) => eprintln!("opencode-server: snapshot for {session} at step {step} failed: {error}"),
     }
 }
 
@@ -5507,7 +5670,15 @@ async fn session_snapshots(State(app): State<Shared>, Path(id): Path<String>) ->
     if app.store.get(&id).await.is_none() {
         return not_found("session");
     }
-    Json(json!({ "data": app.store.snapshots(&id).await })).into_response()
+    let mut data = app.store.snapshots(&id).await;
+    for snapshot in &mut data {
+        if let Some(snapshot_id) = snapshot["id"].as_str()
+            && let Some(files) = workspace::files(&app.snapshot_dir, snapshot_id)
+        {
+            snapshot["files"] = json!(files);
+        }
+    }
+    Json(json!({ "data": data })).into_response()
 }
 
 /// `GET /api/session/{id}/snapshot/{snapshot}`: one snapshot, transcript included.
@@ -5516,7 +5687,12 @@ async fn session_snapshot_get(
     Path((id, snapshot)): Path<(String, String)>,
 ) -> Response {
     match app.store.snapshot_get(&id, &snapshot).await {
-        Some(value) => Json(json!({ "data": value })).into_response(),
+        Some(mut value) => {
+            if let Some(files) = workspace::files(&app.snapshot_dir, &snapshot) {
+                value["files"] = json!(files);
+            }
+            Json(json!({ "data": value })).into_response()
+        }
         None => not_found("snapshot"),
     }
 }
@@ -5527,7 +5703,13 @@ async fn session_snapshot_restore(
     Path((id, snapshot)): Path<(String, String)>,
 ) -> Response {
     match app.store.snapshot_restore(&id, &snapshot).await {
-        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Some(_)) => {
+            let root = std::path::PathBuf::from(&app.directory);
+            let snapshots = app.snapshot_dir.clone();
+            let snapshot = snapshot.clone();
+            let _ = tokio::task::spawn_blocking(move || workspace::restore(&root, &snapshots, &snapshot)).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(None) => not_found("snapshot"),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
@@ -9555,12 +9737,14 @@ pub(crate) mod fixtures {
             allowed: std::sync::Mutex::new(std::collections::HashSet::new()),
             http: opencode_core::provider::client(),
             mcp: tokio::sync::Mutex::new(McpState::default()),
-            shells: std::sync::Mutex::new(HashMap::new()),
+            shells: std::sync::Mutex::new(load_shells(&directory.join("shells.json"))),
+            shells_file: directory.join("shells.json"),
             credentials: std::sync::Mutex::new(load_credentials(&directory.join("credentials.json"))),
             credentials_file: directory.join("credentials.json"),
             pairings: std::sync::Mutex::new(HashMap::new()),
             ptys: std::sync::Mutex::new(HashMap::new()),
             pty_state_dir: directory.join("ptys"),
+            snapshot_dir: directory.join("snapshots"),
             vault: std::sync::Mutex::new(None),
             vault_socket: directory.join("pty-vault.sock"),
             watches: std::sync::Mutex::new(HashMap::new()),
@@ -9587,7 +9771,8 @@ pub(crate) mod fixtures {
             browser_tunnels: std::sync::Mutex::new(HashMap::new()),
             browser_attachments: std::sync::Mutex::new(HashMap::new()),
             video_jobs: std::sync::Mutex::new(HashMap::new()),
-            goals: std::sync::Mutex::new(HashMap::new()),
+            goals: std::sync::Mutex::new(load_goals(&directory.join("goals.json"))),
+            goals_file: directory.join("goals.json"),
         })
     }
 
@@ -9623,6 +9808,12 @@ mod oauth_attempt_tests;
 
 #[cfg(test)]
 mod pty_restart_tests;
+
+#[cfg(test)]
+mod durable_tests;
+
+#[cfg(test)]
+mod workspace_snapshot_tests;
 
 #[cfg(test)]
 mod pty_socket {

@@ -391,12 +391,17 @@ resume:    runCount 3
 delete:    204, then GET 404
 ```
 
-Jobs are the session's shells; cancelling one stops it:
+Jobs are the session's shells; cancelling one stops it, and `kind`/`status` filters narrow the list:
 
 ```
-GET  /api/experimental/job?sessionID=…  -> [{"kind":"shell","id":"sh_…","status":"running",…}]
-POST /api/experimental/job/{id}/cancel  -> 204, list is []
+GET  /api/experimental/job?sessionID=…          -> [{"kind":"shell","id":"sh_…","status":"running",…}]
+GET  …?status=completed                          -> exited shells with exit code 0
+POST /api/experimental/job/{id}/cancel           -> 204, list is []
 ```
+
+Shell records, their output files and their pids persist to `<data>/opencode/shells.json`; goals persist to
+`goals.json`. After a restart a shell whose pid still lives is listed running again and watched until the pid
+disappears, while goals recorded active resume their round loop. Deleting a restored shell kills the pid.
 
 Pinned by `wire::compaction_automation_and_job_shapes_match_the_generated_types` (all four compaction events, the
 inbox row, `AutomationInfo` and `JobInfo`).
@@ -844,6 +849,12 @@ POST /api/session/{id}/snapshot/{snapshot}/restore   -> 204
 
 The list omits transcripts; the single read includes them. Restore replaces the session transcript with the snapshot's
 copy, so anything appended after the boundary is dropped and the session resumes from that state.
+
+A snapshot also copies the workspace files of that step into `<data>/opencode/snapshots/<id>/files` (regular files at
+most 1 MiB, 500 per snapshot; `.git`, `node_modules`, `target`, `.opencode` and the server's own state are skipped),
+and restoring writes them back into the project, leaving files created after the snapshot alone. Snapshot documents
+report the captured count as `files`. Pinned by
+`workspace_snapshot_tests::a_snapshot_captures_and_restores_workspace_files`.
 
 The end-to-end test `session_snapshots::a_turn_snapshots_the_transcript_and_a_snapshot_restores_it` runs a real turn
 against a local SSE mock provider, asserts step 0 and step 1 exist, reads the transcript copy, appends a later message,
