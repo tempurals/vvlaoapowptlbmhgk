@@ -14,6 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 mod pty;
 mod builtins;
 mod vault;
+mod voice;
 
 use base64::Engine;
 use notify::Watcher;
@@ -7499,19 +7500,14 @@ fn decision_answers(questions: &[Value], parsed: &Value) -> Vec<Value> {
     answers
 }
 
-/// `ExperimentalVoiceModelsOutput`: no voice engine is configured.
+/// `ExperimentalVoiceModelsOutput`: the configured realtime models of providers with a usable credential.
 async fn voice_models(State(app): State<Shared>) -> Json<Value> {
-    let _ = app;
-    Json(json!({ "data": { "models": [], "default": Value::Null } }))
+    Json(voice::models(&app))
 }
 
-/// Voice sessions need a voice transport, which this server does not run.
-async fn voice_session() -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": "voice sessions are not supported by this port" })),
-    )
-        .into_response()
+/// `ExperimentalVoiceSessionOutput`: starts a provider voice session and returns its transport.
+async fn voice_session(State(app): State<Shared>, Json(input): Json<Value>) -> Response {
+    voice::session(&app, &input).await
 }
 
 /// `ExperimentalMachineListOutput`: the registered remote machines.

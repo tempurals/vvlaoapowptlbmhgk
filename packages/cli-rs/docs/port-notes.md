@@ -303,6 +303,26 @@ every vaulted terminal, rebuilds its screen/replay from the snapshot, and resume
 shutting down a terminal forgets its vault entry. A terminal therefore survives a server kill while its child keeps
 running, and `GET /api/pty` reports it as `running` again after the restart.
 
+## Voice sessions
+
+`GET /api/experimental/voice/models` offers the configured `realtime` models of each provider that has a usable
+credential (active stored key, configured `apiKey`, or the provider's environment variable): openai-live and
+openai-realtime from OpenAI, xai-realtime from xAI, gemini-live from Google, with OpenCode's hosted GPT-Live when an
+`opencode` provider is configured. The first offered model is `default`.
+
+`POST /api/experimental/voice/session` starts one and returns its transport:
+
+```
+{"model":"gpt-realtime","session":{"voice":"marin"},"transport":{"type":"webrtc","sdp":"v=0","dcid":4}}
+  -> {"data":{"transport":{"type":"webrtc","sdp":"<answer>"}}}                      (multipart to /realtime/calls)
+{"model":"grok-voice","transport":{"type":"websocket"}}
+  -> {"data":{"transport":{"type":"websocket","url":"wss://api.x.ai/v1/realtime?model=…","token":"…","expiresAt":…}}}
+```
+
+`openai-live` posts to `/live/sessions`, `gemini-live` exchanges its key for a constrained-websocket auth token at
+`/auth_tokens`, and both websocket engines redeem `/realtime/client_secrets`. A model this server does not offer
+answers 400 `InvalidRequestError`; a provider failure answers 503 `ServiceUnavailableError` with its service.
+
 ## Filesystem write and watch
 
 `POST /api/experimental/fs/write` takes the raw body and writes it to `path`, absolute or relative to the location
