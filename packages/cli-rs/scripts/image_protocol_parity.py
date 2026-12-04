@@ -56,6 +56,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         host = self.headers.get("host")
         address = f"http://{host}/asset/result"
         path = self.path
+        if path == "/resp/v1/responses":
+            return self.reply(200, None, b'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"in_progress","content":[]}}\n\ndata: {"type":"response.content_part.added","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}\n\ndata: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello"}\n\ndata: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]}}\n\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":3,"output_tokens":1},"output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]}]}}\n\n', "text/event-stream")
         if path == "/chat/v1/chat/completions":
             return self.reply(200, None, b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', "text/event-stream")
         if path in ("/xai/v1/images/generations", "/xai/v1/images/edits"):
@@ -119,7 +121,7 @@ def request(base, password, path, body=None):
 def ready(base, password, process, config_dir):
     deadline = time.monotonic() + 120
     expected = {(case["provider"], case["model"]) for case in CASES} | {("xai-overlay", "overlay-image")}
-    chat_expected = {("chat-overlay", "chat-model")}
+    chat_expected = {("chat-overlay", "chat-model"), ("responses-overlay", "responses-model")}
     query = urllib.parse.urlencode({"types": "image", "location[directory]": str(config_dir)})
     chat_query = urllib.parse.urlencode({"types": "chat", "location[directory]": str(config_dir)})
     while time.monotonic() < deadline:
@@ -195,6 +197,16 @@ def main():
             "body": {"seed": 7, "nested": {"provider": True}},
             "models": {"overlay-image": {
                 "type": "image", "name": "overlay-image", "package": "@opencode/ai/providers/xai/images",
+                "headers": {"x-shared": "model"}, "body": {"nested": {"model": True}},
+            }},
+        }
+        providers["responses-overlay"] = {
+            "package": "@opencode/ai/providers/openai",
+            "settings": {"baseURL": base_url + "/resp/v1", "apiKey": "fixture-key"},
+            "headers": {"x-base": "provider", "x-shared": "provider"},
+            "body": {"seed": 7, "nested": {"provider": True}},
+            "models": {"responses-model": {
+                "type": "chat", "name": "responses-model", "package": "@opencode/ai/providers/openai",
                 "headers": {"x-shared": "model"}, "body": {"nested": {"model": True}},
             }},
         }
@@ -291,6 +303,22 @@ def main():
             if not ok:
                 failures += 1
                 print(json.dumps(chat, sort_keys=True, default=str)[:3000])
+            responses = {}
+            for name in ["rust", "ts"]:
+                with LOCK:
+                    offset = len(REQUESTS)
+                status, response = request(bases[name], passwords[name], "/api/experimental/generate/text", {"model": {"providerID": "responses-overlay", "id": "responses-model"}, "prompt": "hello"})
+                with LOCK:
+                    responses[name] = {"status": status, "body": response, "wire": REQUESTS[offset:].copy()}
+            rust_submit = [item for item in responses["rust"]["wire"] if item["method"] == "POST"]
+            ts_submit = [item for item in responses["ts"]["wire"] if item["method"] == "POST"]
+            same = bool(rust_submit) and bool(ts_submit) and freeze(rust_submit[0]) == freeze(ts_submit[0])
+            same_body = freeze(responses["rust"]["body"]) == freeze(responses["ts"]["body"])
+            ok = responses["rust"]["status"] == responses["ts"]["status"] == 200 and same and same_body
+            print(f"{'responses':12} rust={responses['rust']['status']} ts={responses['ts']['status']} body={'same' if same_body else 'DIFF'} submit={'same' if same else 'DIFF'} {'PASS' if ok else 'FAIL'}")
+            if not ok:
+                failures += 1
+                print(json.dumps(responses, sort_keys=True, default=str)[:3000])
             error_cases = [
                 ("google-n", "google", "gemini-image", {"prompt": "x", "n": 2}),
                 ("zai-n", "zai", "glm-image", {"prompt": "x", "n": 1}),

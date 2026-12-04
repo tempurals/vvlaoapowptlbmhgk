@@ -412,6 +412,16 @@ disappears, while goals recorded active resume their round loop. Deleting a rest
 Pinned by `wire::compaction_automation_and_job_shapes_match_the_generated_types` (all four compaction events, the
 inbox row, `AutomationInfo` and `JobInfo`).
 
+## OpenAI Responses
+
+`provider::kind_for` routes the `openai`, `xai` and `meta` packages (and any `/responses` entrypoint) to the Responses
+API. `provider::stream` builds `input` items from the transcript (developer message, user `input_text`, assistant
+`output_text` plus replayed `function_call` items, and `function_call_output` results), sends `stream: true`,
+`store: false` and `include: ["reasoning.encrypted_content"]`, and lowers tool declarations to function tools.
+`responses_chunks` maps `response.output_text.delta`, reasoning summary deltas, function-call argument deltas and the
+completed event's usage. Pinned by `responses_events_carry_text_reasoning_tool_calls_and_usage` and the `responses` case
+in `scripts/image_protocol_parity.py`, which compares the provider request and public result with the TypeScript server.
+
 ## Provider and model overlays
 
 `crates/core/src/config.rs` merges the provider's `headers`, `body` and `package` with the model's own before a

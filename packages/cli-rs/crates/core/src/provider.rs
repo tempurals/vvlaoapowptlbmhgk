@@ -35,6 +35,7 @@ pub enum Kind {
     OpenAi,
     Anthropic,
     Gemini,
+    Responses,
 }
 
 /// Routes by package, name, or endpoint, in that order of confidence.
@@ -50,12 +51,21 @@ pub fn kind_for(provider: &Provider, model: &Model) -> Kind {
 fn kind_of(package: &str, provider: &Provider) -> Kind {
     let haystack = format!("{package} {} {}", provider.name, provider.base_url).to_lowercase();
     if haystack.contains("anthropic") || haystack.contains("claude") {
-        Kind::Anthropic
-    } else if haystack.contains("google") || haystack.contains("gemini") || haystack.contains("generativelanguage") {
-        Kind::Gemini
-    } else {
-        Kind::OpenAi
+        return Kind::Anthropic;
     }
+    if haystack.contains("google") || haystack.contains("gemini") || haystack.contains("generativelanguage") {
+        return Kind::Gemini;
+    }
+    let package = package.trim_end_matches('/');
+    let root = package.strip_suffix("/responses").unwrap_or(package);
+    let name = root.rsplit('/').next().unwrap_or(root);
+    if package.ends_with("/responses")
+        || package == "@ai-sdk/openai"
+        || (root.starts_with("@opencode/ai/providers/") && matches!(name, "openai" | "xai" | "meta"))
+    {
+        return Kind::Responses;
+    }
+    Kind::OpenAi
 }
 
 /// One event decoded from a reply.
@@ -283,6 +293,131 @@ pub fn gemini_chunk(line: &str) -> Option<Chunk> {
     let mut chunks = Vec::new();
     gemini_chunks(line, &mut chunks);
     chunks.into_iter().next()
+}
+
+/// The transcript as OpenAI Responses input items.
+fn responses_input(messages: &[Value]) -> Vec<Value> {
+    let mut input = Vec::new();
+    for message in messages {
+        match message["role"].as_str().unwrap_or_default() {
+            "system" | "developer" => {
+                let text = message["content"].as_str().unwrap_or_default();
+                if !text.is_empty() {
+                    input.push(json!({ "type": "message", "role": "developer", "content": text }));
+                }
+            }
+            "user" => {
+                let text = message["content"].as_str().unwrap_or_default();
+                input.push(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": text }],
+                }));
+            }
+            "assistant" => {
+                if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{ "type": "output_text", "text": text }],
+                    }));
+                }
+                for call in message.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": call["id"].as_str().unwrap_or_default(),
+                        "name": call["function"]["name"].as_str().unwrap_or_default(),
+                        "arguments": call["function"]["arguments"].as_str().unwrap_or("{}"),
+                    }));
+                }
+            }
+            "tool" => {
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": message["tool_call_id"].as_str().unwrap_or_default(),
+                    "output": message["content"].as_str().unwrap_or_default(),
+                }));
+            }
+            _ => {}
+        }
+    }
+    input
+}
+
+/// Chat Completions tool declarations in the Responses shape.
+fn responses_tools(tools: &Value) -> Value {
+    let converted = tools
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    let function = tool.get("function")?;
+                    Some(json!({
+                        "type": "function",
+                        "name": function["name"].as_str().unwrap_or_default(),
+                        "description": function["description"].as_str().unwrap_or_default(),
+                        "parameters": function.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                    }))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Value::Array(converted)
+}
+
+/// OpenAI Responses stream events, which carry text, reasoning summaries, function-call argument deltas and usage.
+fn responses_chunks(line: &str, out: &mut Vec<Chunk>) {
+    let Some(data) = line.strip_prefix("data:") else { return };
+    let data = data.trim();
+    if data == "[DONE]" {
+        out.push(Chunk::Done);
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(data) else { return };
+    match value["type"].as_str().unwrap_or_default() {
+        "response.output_text.delta" => {
+            if let Some(delta) = value["delta"].as_str().filter(|delta| !delta.is_empty()) {
+                out.push(Chunk::Text(delta.to_string()));
+            }
+        }
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" | "response.reasoning.delta" => {
+            if let Some(delta) = value["delta"].as_str().filter(|delta| !delta.is_empty()) {
+                out.push(Chunk::Reasoning(delta.to_string()));
+            }
+        }
+        "response.output_item.added" => {
+            let item = &value["item"];
+            if item["type"] == "function_call" {
+                out.push(Chunk::ToolCall {
+                    index: value["output_index"].as_u64().unwrap_or_default() as usize,
+                    id: item["call_id"].as_str().map(str::to_string),
+                    name: item["name"].as_str().map(str::to_string),
+                    arguments: String::new(),
+                });
+            }
+        }
+        "response.function_call_arguments.delta" => {
+            if let Some(delta) = value["delta"].as_str().filter(|delta| !delta.is_empty()) {
+                out.push(Chunk::ToolCall {
+                    index: value["output_index"].as_u64().unwrap_or_default() as usize,
+                    id: None,
+                    name: None,
+                    arguments: delta.to_string(),
+                });
+            }
+        }
+        "response.completed" | "response.incomplete" => {
+            let usage = &value["response"]["usage"];
+            if let (Some(input), Some(output)) = (usage["input_tokens"].as_i64(), usage["output_tokens"].as_i64()) {
+                out.push(Chunk::Usage { input, output });
+            }
+            out.push(Chunk::Done);
+        }
+        "response.failed" | "error" => out.push(Chunk::Done),
+        _ => {}
+    }
 }
 
 /// Reads the socket and the cancel flag together, so an interrupt lands between chunks.
@@ -585,7 +720,7 @@ async fn send(request: reqwest::RequestBuilder, key: &str, style: Kind) -> Resul
             .header("x-api-key", key)
             .header("anthropic-version", "2023-06-01"),
         Kind::Gemini => request,
-        Kind::OpenAi => request.bearer_auth(key),
+        Kind::OpenAi | Kind::Responses => request.bearer_auth(key),
     };
     let response = request.send().await.map_err(|error| Error::Transport(error.to_string()))?;
     if !response.status().is_success() {
@@ -618,6 +753,20 @@ pub async fn stream(
                 body["tool_choice"] = json!("auto");
             }
             (format!("{}/chat/completions", provider.base_url), body, openai_chunks)
+        }
+        Kind::Responses => {
+            let mut body = json!({
+                "model": model.id,
+                "input": responses_input(messages),
+                "stream": true,
+                "store": false,
+                "include": ["reasoning.encrypted_content"],
+            });
+            if let Some(tools) = tools {
+                body["tools"] = responses_tools(tools);
+                body["tool_choice"] = json!("auto");
+            }
+            (format!("{}/responses", provider.base_url), body, responses_chunks)
         }
         Kind::Anthropic => {
             let (system, conversation) = anthropic_messages(messages);
@@ -996,6 +1145,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn responses_events_carry_text_reasoning_tool_calls_and_usage() {
+        let mut chunks = Vec::new();
+        responses_chunks(r#"data: {"type":"response.output_text.delta","delta":"he"}"#, &mut chunks);
+        responses_chunks(r#"data: {"type":"response.reasoning_summary_text.delta","delta":"hm"}"#, &mut chunks);
+        responses_chunks(r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"read"}}"#, &mut chunks);
+        responses_chunks(r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":\"a\"}"}"#, &mut chunks);
+        responses_chunks(r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":3}}}"#, &mut chunks);
+        assert_eq!(chunks[0], Chunk::Text("he".into()));
+        assert_eq!(chunks[1], Chunk::Reasoning("hm".into()));
+        assert_eq!(chunks[2], Chunk::ToolCall { index: 1, id: Some("c1".into()), name: Some("read".into()), arguments: String::new() });
+        assert_eq!(chunks[3], Chunk::ToolCall { index: 1, id: None, name: None, arguments: "{\"path\":\"a\"}".into() });
+        assert_eq!(chunks[4], Chunk::Usage { input: 7, output: 3 });
+        assert_eq!(chunks[5], Chunk::Done);
+        let mut tools = Vec::new();
+        responses_chunks(r#"data: {"type":"response.completed","response":{"usage":{}}}"#, &mut tools);
+        assert_eq!(tools, vec![Chunk::Done]);
+    }
     #[test]
     fn routes_by_package_name_and_endpoint() {
         let mut provider = Provider {
