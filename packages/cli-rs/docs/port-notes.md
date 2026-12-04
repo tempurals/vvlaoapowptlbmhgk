@@ -412,6 +412,37 @@ disappears, while goals recorded active resume their round loop. Deleting a rest
 Pinned by `wire::compaction_automation_and_job_shapes_match_the_generated_types` (all four compaction events, the
 inbox row, `AutomationInfo` and `JobInfo`).
 
+## Provider and model overlays
+
+`crates/core/src/config.rs` merges the provider's `headers`, `body` and `package` with the model's own before a
+request is built: headers win case-insensitively, body records merge deeply, and the model's package replaces the
+provider's for protocol routing. Chat/decision requests apply the merged body and headers in `provider::stream`, image
+requests in `media`/`image_protocols`, and video submissions and polls carry the merged headers (the body merge happens in
+`video::body`). `scripts/image_protocol_parity.py` includes `overlays` and `chat-overlays` cases that compare the merged
+provider request and public result against the TypeScript server; `scripts/video_parity.py` does the same for video.
+
+## Image protocols
+
+`POST /api/experimental/generate/image` picks a protocol from the provider package and base URL:
+`crates/core/src/image_protocols.rs` holds each body builder, path, auth header, sizing rules and response mapping.
+
+```
+openai / openai-compatible  /images/generations, /images/edits   bearer, multipart edits
+xai                         /images/generations, /images/edits    bearer, one image or images[] data URLs
+google                      /models/{id}:generateContent          x-goog-api-key, inlineData parts
+zai                         /images/generations                   bearer, exact WIDTHxHEIGHT
+alibaba                     /services/aigc/multimodal-generation/generation  bearer, messages + parameters
+minimax                     /image_generation                     bearer, presets or exact width/height
+meta                        /images/generations, /images/edits    bearer, size hint from aspect
+cloudflare-workers-ai       /ai/run/{id}                          bearer, JSON or FLUX.2 multipart
+```
+
+Google maps candidate inline data, finish reasons (content-filter stops become a `content_filter` failure), usage token
+counts and candidate metadata; Z.ai and Alibaba download their URL results; MiniMax distinguishes `base_resp` failures and
+inline base64 from URLs; Meta uses the response `output_format` for the image MIME; Cloudflare reads raw image bodies as
+well as the Run API envelope. Pinned by `image_protocols::tests` and `scripts/image_protocol_parity.py`, which compares
+each submission body, headers, result body and downloaded bytes against the TypeScript server.
+
 ## Video protocols
 
 `POST /api/experimental/generate/video` picks a protocol from the configured provider and model:
@@ -431,9 +462,7 @@ completed (a URL that is downloaded, or inline base64 from Google), failed/expir
 downloads carry the API key; Hailuo's task names a `file_id` whose `download_url` needs a second call. Every completed
 video becomes a blob. Pinned by `video::tests` (bodies, tokens, status mapping) and the server tests
 `video_tests::openrouter_video_jobs_submit_poll_and_download_with_the_provider_key` and
-`video_tests::hailuo_tasks_retrieve_their_file_before_downloading`. `scripts/video_parity.py` runs the TypeScript and
-Rust servers against one mock provider host for all six protocols; each submission's path, body, headers, poll sequence,
-completed job and downloaded bytes must match.
+`video_tests::hailuo_tasks_retrieve_their_file_before_downloading`.
 
 ## Session extras: synthetic, command, move, shell
 

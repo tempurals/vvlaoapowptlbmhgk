@@ -4,32 +4,41 @@ use serde_json::{Value, json};
 
 use crate::{Model, Provider};
 
-const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
-const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) struct ImageSource {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{message}")]
-    Invalid { message: String, field: &'static str },
+    Invalid { message: String, field: Option<&'static str> },
     #[error("{0}")]
     Unsupported(String),
     #[error("{message}")]
     Provider { message: String, reason: &'static str, status: Option<u16>, retry_after_ms: Option<u64> },
 }
 
-fn invalid(field: &'static str, message: impl Into<String>) -> Error {
-    Error::Invalid { message: message.into(), field }
+pub(crate) fn invalid(field: &'static str, message: impl Into<String>) -> Error {
+    Error::Invalid { message: message.into(), field: Some(field) }
 }
 
-fn provider_error(message: impl Into<String>) -> Error {
+pub(crate) fn request_error(message: impl Into<String>) -> Error {
+    Error::Invalid { message: message.into(), field: None }
+}
+
+pub(crate) fn provider_error(message: impl Into<String>) -> Error {
     Error::Provider { message: message.into(), reason: "provider", status: None, retry_after_ms: None }
 }
 
-fn invalid_output(status: u16, message: impl Into<String>) -> Error {
+pub(crate) fn invalid_output(status: u16, message: impl Into<String>) -> Error {
     Error::Provider { message: message.into(), reason: "provider", status: Some(status), retry_after_ms: None }
 }
 
-fn endpoint(base: &str, path: &str) -> Result<url::Url, Error> {
+pub(crate) fn endpoint(base: &str, path: &str) -> Result<url::Url, Error> {
     let mut url = url::Url::parse(base).map_err(|_| invalid("model", "Invalid provider base URL"))?;
     if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
         return Err(invalid("model", "Provider URL must use HTTP(S) without embedded credentials"));
@@ -114,7 +123,7 @@ async fn response_bytes(response: reqwest::Response, limit: usize) -> Result<Vec
     Ok(bytes)
 }
 
-async fn checked_bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) async fn checked_bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
     let status = response.status();
     if status.is_success() {
         return response_bytes(response, limit).await;
@@ -135,7 +144,7 @@ async fn checked_bytes(response: reqwest::Response, limit: usize) -> Result<Vec<
     })
 }
 
-fn image_mime(bytes: &[u8], hint: Option<&str>, status: u16) -> Result<String, Error> {
+pub(crate) fn image_mime(bytes: &[u8], hint: Option<&str>, status: u16) -> Result<String, Error> {
     if let Some(format) = hint {
         return match format {
             "png" => Ok("image/png".into()),
@@ -180,31 +189,39 @@ fn edit_body(fields: &serde_json::Map<String, Value>, images: &[(String, Vec<u8>
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
-pub async fn image(client: &reqwest::Client, provider: &Provider, model: &Model, input: &Value) -> Result<Value, Error> {
-    if model.model_type != "image" {
-        return Err(Error::Unsupported(format!("{}/{} is a {} model, not an image model", provider.id, model.id, model.model_type)));
-    }
-    if !matches!(provider.package.as_str(), "" | "@ai-sdk/openai" | "@ai-sdk/openai-compatible" | "@opencode/ai/providers/openai/images" | "@opencode/ai/providers/openai-compatible/images") {
-        return Err(Error::Unsupported("This provider's image protocol is not implemented".into()));
-    }
-    let prompt = input.get("prompt").and_then(Value::as_str).ok_or_else(|| invalid("prompt", "prompt must be a string"))?;
-    let count = input.get("n").map(|count| count.as_f64().filter(|count| count.is_finite() && *count > 0.0 && count.fract() == 0.0 && *count <= 9_007_199_254_740_991.0).ok_or_else(|| invalid("n", "n must be a positive safe integer"))).transpose()?;
-    let mut fields = serde_json::Map::new();
-    if let Some(count) = count { fields.insert("n".into(), json!(count as u64)); }
-    if let Some(size) = image_size(&model.id, input)? { fields.insert("size".into(), json!(size)); }
-    if let Some(variant) = &model.variant {
-        fields.extend(variant.body.clone());
-    }
-    if fields.contains_key("mask") {
-        return Err(invalid("model.variant", "Image masks in variant bodies are not supported"));
-    }
-    fields.insert("model".into(), json!(model.id));
-    fields.insert("prompt".into(), json!(prompt));
-    let sources = input.get("images").map(|images| images.as_array().ok_or_else(|| invalid("images", "images must be an array"))).transpose()?;
+pub(crate) fn image_prompt(input: &Value) -> Result<&str, Error> {
+    input.get("prompt").and_then(Value::as_str).ok_or_else(|| invalid("prompt", "prompt must be a string"))
+}
+
+pub(crate) fn image_count(input: &Value) -> Result<Option<u64>, Error> {
+    input
+        .get("n")
+        .map(|count| {
+            count
+                .as_f64()
+                .filter(|count| count.is_finite() && *count > 0.0 && count.fract() == 0.0 && *count <= 9_007_199_254_740_991.0)
+                .map(|count| count as u64)
+                .ok_or_else(|| invalid("n", "n must be a positive safe integer"))
+        })
+        .transpose()
+}
+
+pub(crate) fn image_sources(input: &Value) -> Result<Vec<ImageSource>, Error> {
+    let sources = input
+        .get("images")
+        .map(|images| images.as_array().ok_or_else(|| invalid("images", "images must be an array")))
+        .transpose()?;
     let mut images = Vec::new();
     let mut total = 0usize;
     for source in sources.into_iter().flatten() {
-        let mime = source.get("mime").and_then(Value::as_str).filter(|mime| mime.starts_with("image/") && mime.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'+'))).ok_or_else(|| invalid("images", "Image references need a valid image MIME type"))?;
+        let mime = source
+            .get("mime")
+            .and_then(Value::as_str)
+            .filter(|mime| {
+                mime.starts_with("image/")
+                    && mime.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'+'))
+            })
+            .ok_or_else(|| invalid("images", "Image references need a valid image MIME type"))?;
         let data = source.get("data").and_then(Value::as_str).ok_or_else(|| invalid("images", "Image references need base64 data"))?;
         if data.len() > MAX_MEDIA_BYTES * 4 / 3 + 4 {
             return Err(invalid("images", "Image references exceed the size limit"));
@@ -214,10 +231,47 @@ pub async fn image(client: &reqwest::Client, provider: &Provider, model: &Model,
         if bytes.is_empty() || total > MAX_MEDIA_BYTES {
             return Err(invalid("images", "Image references are empty or exceed the size limit"));
         }
-        images.push((mime.to_string(), bytes));
+        images.push(ImageSource { mime: mime.to_string(), bytes });
     }
+    Ok(images)
+}
+
+pub(crate) fn data_url(source: &ImageSource) -> String {
+    format!("data:{};base64,{}", source.mime, STANDARD.encode(&source.bytes))
+}
+
+pub async fn image(client: &reqwest::Client, provider: &Provider, model: &Model, input: &Value) -> Result<Value, Error> {
+    if model.model_type != "image" {
+        return Err(Error::Unsupported(format!("{}/{} is a {} model, not an image model", provider.id, model.id, model.model_type)));
+    }
+    if let Some(protocol) = super::image_protocols::select(provider) {
+        return super::image_protocols::image(protocol, client, provider, model, input).await;
+    }
+    image_openai(client, provider, model, input).await
+}
+
+async fn image_openai(client: &reqwest::Client, provider: &Provider, model: &Model, input: &Value) -> Result<Value, Error> {
+    if !matches!(provider.package.as_str(), "" | "@ai-sdk/openai" | "@ai-sdk/openai-compatible" | "@opencode/ai/providers/openai/images" | "@opencode/ai/providers/openai-compatible/images") {
+        return Err(Error::Unsupported("This provider's image protocol is not implemented".into()));
+    }
+    let prompt = image_prompt(input)?;
+    let count = image_count(input)?;
+    let mut fields = serde_json::Map::new();
+    if let Some(count) = count { fields.insert("n".into(), json!(count)); }
+    if let Some(size) = image_size(&model.id, input)? { fields.insert("size".into(), json!(size)); }
+    fields = crate::config::merge_records(&fields, &model.body);
+    if let Some(variant) = &model.variant {
+        fields = crate::config::merge_records(&fields, &variant.body);
+    }
+    if fields.contains_key("mask") {
+        return Err(invalid("model.variant", "Image masks in variant bodies are not supported"));
+    }
+    fields.insert("model".into(), json!(model.id));
+    fields.insert("prompt".into(), json!(prompt));
+    let images = image_sources(input)?.into_iter().map(|source| (source.mime, source.bytes)).collect::<Vec<_>>();
     let mut request = client.post(endpoint(&provider.base_url, if images.is_empty() { "/images/generations" } else { "/images/edits" })?).timeout(std::time::Duration::from_secs(180));
     if let Some(key) = &provider.api_key { request = request.bearer_auth(key); }
+    for (name, value) in &model.headers { request = request.header(name, value); }
     if let Some(variant) = &model.variant {
         for (name, value) in &variant.headers { request = request.header(name, value); }
     }

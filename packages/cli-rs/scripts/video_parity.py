@@ -41,6 +41,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             "body": body,
             "authorization": self.headers.get("authorization"),
             "goog": self.headers.get("x-goog-api-key"),
+            "x-base": self.headers.get("x-base"),
+            "x-shared": self.headers.get("x-shared"),
         }
         with LOCK:
             REQUESTS.append(request)
@@ -58,7 +60,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         body = json.loads(raw) if raw else {}
         self.record(body)
         path = self.path
-        if path == "/videos/generations":
+        if path in ("/videos/generations", "/xai/v1/videos/generations"):
             return self.reply(200, {"request_id": "xai_1"})
         if path == "/videos":
             return self.reply(200, {"id": "or_1", "status": "pending"})
@@ -75,7 +77,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.record(None)
         path = self.path
-        if path == "/videos/xai_1":
+        if path in ("/videos/xai_1", "/xai/v1/videos/xai_1"):
             first = self.poll("xai_1") == 0
             if first:
                 return self.reply(200, {"status": "pending"})
@@ -143,7 +145,7 @@ def request(base, password, path, body=None):
 
 def ready(base, password, process, config_dir):
     deadline = time.monotonic() + 90
-    expected = {(provider_id, model) for _label, provider_id, model, _package, _input in CASES}
+    expected = {(provider_id, model) for _label, provider_id, model, _package, _input in CASES} | {("xai-overlay", "overlay-video")}
     query = urllib.parse.urlencode({"types": "video", "location[directory]": str(config_dir)})
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -215,6 +217,16 @@ def main():
                 "models": {},
             })
             entry["models"][_model] = {"type": "video", "name": _model, "package": package}
+        providers["xai-overlay"] = {
+            "package": "@opencode/ai/providers/xai/videos",
+            "settings": {"baseURL": base_url + "/xai/v1", "apiKey": "fixture-key"},
+            "headers": {"x-base": "provider", "x-shared": "provider"},
+            "body": {"seed": 7, "nested": {"provider": True}},
+            "models": {"overlay-video": {
+                "type": "video", "name": "overlay-video", "package": "@opencode/ai/providers/xai/videos",
+                "headers": {"x-shared": "model"}, "body": {"nested": {"model": True}},
+            }},
+        }
         (config_dir / "opencode.json").write_text(json.dumps({"providers": providers}))
         ports = {name: free_port() for name in ["rust", "ts"]}
         bases = {name: f"http://127.0.0.1:{port}" for name, port in ports.items()}
@@ -245,6 +257,30 @@ def main():
                 processes.append(process)
                 ready(bases[name], passwords[name], process, config_dir)
 
+            overlay = {}
+            for name in ["rust", "ts"]:
+                with LOCK:
+                    POLLS.clear()
+                    offset = len(REQUESTS)
+                overlay[name] = request(bases[name], passwords[name], "/api/experimental/generate/video", {"model": {"providerID": "xai-overlay", "id": "overlay-video"}, "prompt": "a fox"})
+                with LOCK:
+                    overlay[name] = {"status": overlay[name][0], "body": overlay[name][1], "wire": REQUESTS[offset:].copy()}
+            for name in ["rust", "ts"]:
+                job = overlay[name]["body"].get("data", {}).get("id") if overlay[name]["status"] == 200 else None
+                deadline = time.monotonic() + 25
+                while job and time.monotonic() < deadline:
+                    status, body = request(bases[name], passwords[name], f"/api/experimental/generate/video/{job}")
+                    if status != 200 or body.get("data", {}).get("status") != "running":
+                        break
+                    time.sleep(0.5)
+            rust_submit = [item for item in overlay["rust"]["wire"] if item["method"] == "POST"]
+            ts_submit = [item for item in overlay["ts"]["wire"] if item["method"] == "POST"]
+            same = bool(rust_submit) and bool(ts_submit) and freeze(rust_submit[0]) == freeze(ts_submit[0])
+            ok = overlay["rust"]["status"] == overlay["ts"]["status"] == 200 and same
+            print(f"{'overlays':16} rust={overlay['rust']['status']} ts={overlay['ts']['status']} submit={'same' if same else 'DIFF'} {'PASS' if ok else 'FAIL'}")
+            if not ok:
+                failures += 1
+                print(json.dumps(overlay, sort_keys=True, default=str)[:3000])
             for label, provider_id, model, _package, extra in CASES:
                 values = {}
                 wire = {}

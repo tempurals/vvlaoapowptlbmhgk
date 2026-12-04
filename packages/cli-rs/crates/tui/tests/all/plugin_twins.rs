@@ -52,6 +52,21 @@ impl RecordedHarness {
         Self { harness, requests: log, steps: Vec::new() }
     }
 
+    fn wait_reads(&mut self, paths: &[&str]) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = {
+                let recorded = self.requests.lock().unwrap();
+                paths.iter().all(|path| recorded.iter().any(|(method, item, _)| method == "GET" && item == path))
+            };
+            if seen {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "startup metadata fetches did not reach the server: {paths:?}");
+            self.harness.app.advance(Duration::from_millis(16));
+            self.harness.app.render();
+        }
+    }
     fn settle(&self) {
         for _ in 0..3 {
             self.harness.app.advance(Duration::from_millis(16));
@@ -137,6 +152,7 @@ fn counter_twins_match_in_the_tui() {
         30,
         Route::Session { id: "ses_a".into() },
     );
+    h.wait_reads(&["/api/mcp/resource", "/api/reference", "/api/shell", "/api/skill"]);
     h.wait_for("Fix the parser");
     for _ in 0..3 {
         _ = h.harness.tui.keymap.dispatch("counter.count", None);

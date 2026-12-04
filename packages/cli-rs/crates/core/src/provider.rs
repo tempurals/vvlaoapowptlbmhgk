@@ -39,7 +39,16 @@ pub enum Kind {
 
 /// Routes by package, name, or endpoint, in that order of confidence.
 pub fn kind(provider: &Provider) -> Kind {
-    let haystack = format!("{} {} {}", provider.package, provider.name, provider.base_url).to_lowercase();
+    kind_of(&provider.package, provider)
+}
+
+/// Routes a model whose own package may override the provider's.
+pub fn kind_for(provider: &Provider, model: &Model) -> Kind {
+    kind_of(&model.package, provider)
+}
+
+fn kind_of(package: &str, provider: &Provider) -> Kind {
+    let haystack = format!("{package} {} {}", provider.name, provider.base_url).to_lowercase();
     if haystack.contains("anthropic") || haystack.contains("claude") {
         Kind::Anthropic
     } else if haystack.contains("google") || haystack.contains("gemini") || haystack.contains("generativelanguage") {
@@ -599,11 +608,11 @@ pub async fn stream(
     mut on_delta: impl FnMut(&Chunk),
 ) -> Result<Streamed, Error> {
     let key = provider.api_key.as_deref().ok_or(Error::MissingKey)?;
-    let style = kind(provider);
+    let style = kind_for(provider, model);
 
     let (url, mut body, parse): (String, Value, fn(&str, &mut Vec<Chunk>)) = match style {
         Kind::OpenAi => {
-            let mut body = json!({ "model": model.id, "messages": messages, "stream": true });
+            let mut body = json!({ "model": model.id, "messages": messages, "stream": true, "stream_options": { "include_usage": true } });
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
                 body["tool_choice"] = json!("auto");
@@ -638,8 +647,12 @@ pub async fn stream(
         }
     };
 
+    apply_body(&mut body, &model.body);
     apply_variant(model, style, &mut body);
     let mut request = http.post(url).json(&body);
+    for (header, value) in &model.headers {
+        request = request.header(header, value);
+    }
     if let Some(variant) = &model.variant {
         for (header, value) in &variant.headers {
             request = request.header(header, value);
@@ -676,14 +689,28 @@ pub async fn stream(
 fn apply_variant(model: &Model, style: Kind, body: &mut Value) {
     let Some(variant) = &model.variant else { return };
     let Some(body) = body.as_object_mut() else { return };
-    for (key, value) in &variant.body {
-        body.insert(key.clone(), value.clone());
-    }
+    merge_object(body, &variant.body);
     if style != Kind::OpenAi {
         return;
     }
     if let Some(effort) = variant.settings.as_ref().and_then(|settings| settings.get("reasoningEffort")).and_then(Value::as_str) {
         body.insert("reasoning_effort".to_string(), json!(effort));
+    }
+}
+
+/// Deep-merges an overlay into a JSON object, as the client merges provider, model and variant bodies.
+fn apply_body(target: &mut Value, overlay: &serde_json::Map<String, Value>) {
+    let Some(target) = target.as_object_mut() else { return };
+    merge_object(target, overlay);
+}
+
+fn merge_object(target: &mut serde_json::Map<String, Value>, overlay: &serde_json::Map<String, Value>) {
+    for (key, value) in overlay {
+        if let (Some(Value::Object(left)), Value::Object(right)) = (target.get_mut(key), value) {
+            merge_object(left, right);
+        } else {
+            target.insert(key.clone(), value.clone());
+        }
     }
 }
 
@@ -772,6 +799,10 @@ mod tests {
         let mut model = Model {
             id: "m".to_string(),
             name: "M".to_string(),
+            package: String::new(),
+            headers: Vec::new(),
+            body: Default::default(),
+            settings: None,
             model_type: "chat".to_string(),
             input_limit: None,
             context: 1,
@@ -971,6 +1002,8 @@ mod tests {
             id: "p".into(),
             name: "Provider".into(),
             package: String::new(),
+            headers: Vec::new(),
+            body: Default::default(),
             base_url: "https://api.example.com/v1".into(),
             api_key: None,
             models: Vec::new(),

@@ -4,13 +4,20 @@
 //! Comments are stripped before parsing; a `providers` entry missing a `settings.baseURL` is skipped rather than
 //! failing the whole file, so one broken provider does not take the client down.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// One configured model, in the fields the wire `ModelInfo` needs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub id: String,
     pub name: String,
+    /// The model's package: its own override, else the provider's.
+    pub package: String,
+    /// Provider headers overlaid with the model's own, keyed case-insensitively.
+    pub headers: Vec<(String, String)>,
+    /// Provider body fields deep-merged with the model's own.
+    pub body: Map<String, Value>,
+    pub settings: Option<Value>,
     pub model_type: String,
     pub context: i64,
     /// The input-token limit, when the model declares one separately from its context window.
@@ -42,6 +49,8 @@ pub struct Provider {
     pub id: String,
     pub name: String,
     pub package: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Map<String, Value>,
     pub base_url: String,
     pub api_key: Option<String>,
     pub models: Vec<Model>,
@@ -93,15 +102,25 @@ impl Config {
         for (id, entry) in map {
             let settings = entry.get("settings").cloned().unwrap_or(Value::Null);
             let Some(base_url) = settings.get("baseURL").and_then(Value::as_str) else { continue };
+            let package = entry.get("package").and_then(Value::as_str).unwrap_or_default().to_string();
+            let headers = headers_from(entry.get("headers"));
+            let body = body_from(entry.get("body"));
             let models = entry
                 .get("models")
                 .and_then(Value::as_object)
-                .map(|models| models.iter().filter_map(|(id, model)| Model::from_value(id, model)).collect())
+                .map(|models| {
+                    models
+                        .iter()
+                        .filter_map(|(id, model)| Model::from_value(id, model, &package, &headers, &body))
+                        .collect()
+                })
                 .unwrap_or_default();
             providers.push(Provider {
                 id: id.clone(),
                 name: entry.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
-                package: entry.get("package").and_then(Value::as_str).unwrap_or_default().to_string(),
+                package,
+                headers,
+                body,
                 base_url: base_url.trim_end_matches('/').to_string(),
                 api_key: settings.get("apiKey").and_then(Value::as_str).map(str::to_string),
                 models,
@@ -120,7 +139,7 @@ impl Config {
 }
 
 impl Model {
-    fn from_value(id: &str, value: &Value) -> Option<Self> {
+    fn from_value(id: &str, value: &Value, provider_package: &str, provider_headers: &[(String, String)], provider_body: &Map<String, Value>) -> Option<Self> {
         let capabilities = value.get("capabilities");
         let limit = value.get("limit");
         let model_type = value.get("type").and_then(Value::as_str).unwrap_or("chat");
@@ -131,9 +150,15 @@ impl Model {
                 .map(|list| list.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_else(|| vec![if key == "output" && matches!(model_type, "image" | "video") { model_type.to_string() } else { "text".to_string() }])
         };
+        let headers = merge_headers(provider_headers, &headers_from(value.get("headers")));
+        let body = merge_records(provider_body, &body_from(value.get("body")));
         Some(Self {
             id: id.to_string(),
             name: value.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
+            package: value.get("package").and_then(Value::as_str).unwrap_or(provider_package).to_string(),
+            headers,
+            body,
+            settings: value.get("settings").cloned().filter(|settings| settings.is_object()),
             model_type: model_type.to_string(),
             context: limit.and_then(|limit| limit.get("context")).and_then(Value::as_i64).unwrap_or(128_000),
             input_limit: limit.and_then(|limit| limit.get("input")).and_then(Value::as_i64),
@@ -150,6 +175,42 @@ impl Model {
             variant: None,
         })
     }
+}
+
+fn headers_from(value: Option<&Value>) -> Vec<(String, String)> {
+    value
+        .and_then(Value::as_object)
+        .map(|headers| headers.iter().filter_map(|(name, value)| value.as_str().map(|value| (name.clone(), value.to_string()))).collect())
+        .unwrap_or_default()
+}
+
+fn body_from(value: Option<&Value>) -> Map<String, Value> {
+    value.and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
+/// Later headers win case-insensitively, as the client merges provider and model headers.
+fn merge_headers(base: &[(String, String)], overlay: &[(String, String)]) -> Vec<(String, String)> {
+    let mut merged = std::collections::BTreeMap::new();
+    for (name, value) in base.iter().chain(overlay) {
+        merged.insert(name.to_lowercase(), (name.clone(), value.clone()));
+    }
+    merged.into_values().collect()
+}
+
+/// Deep JSON merge, as the client merges provider and model body overlays.
+pub(crate) fn merge_records(base: &Map<String, Value>, overlay: &Map<String, Value>) -> Map<String, Value> {
+    let mut merged = base.clone();
+    for (key, value) in overlay {
+        match (merged.get(key), value) {
+            (Some(Value::Object(left)), Value::Object(right)) => {
+                merged.insert(key.clone(), Value::Object(merge_records(left, right)));
+            }
+            _ => {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    merged
 }
 
 /// The `variants` array of a model entry: each names extra body fields, headers and settings.
@@ -288,4 +349,31 @@ mod tests {
         let stripped = strip_comments(r#"{"a": "http://x//y", "b": 1 /* c */}"#);
         assert_eq!(stripped, r#"{"a": "http://x//y", "b": 1 }"#);
     }
+    #[test]
+    fn merges_provider_and_model_overlays_case_insensitively_and_deeply() {
+        let config = Config::parse(
+            r#"{ "providers": { "p": {
+                 "package": "root", "headers": { "X-Mode": "base", "x-keep": "1" },
+                 "body": { "temperature": 1, "nested": { "left": true } },
+                 "settings": { "baseURL": "https://x" },
+                 "models": { "m": {
+                    "package": "override", "headers": { "x-mode": "model" },
+                    "body": { "nested": { "right": true } },
+                    "settings": { "reasoningEffort": "low" } } } } } }"#,
+        );
+        let (provider, model) = config.default_model().expect("a model");
+        assert_eq!(provider.package, "root");
+        assert_eq!(provider.headers.len(), 2);
+        assert_eq!(model.package, "override");
+        assert_eq!(
+            model.headers,
+            vec![("x-keep".to_string(), "1".to_string()), ("x-mode".to_string(), "model".to_string())]
+        );
+        assert_eq!(model.body["temperature"], serde_json::json!(1));
+        assert_eq!(model.body["nested"]["left"], serde_json::json!(true));
+        assert_eq!(model.body["nested"]["right"], serde_json::json!(true));
+        assert_eq!(model.settings.as_ref().and_then(|value| value.get("reasoningEffort")), Some(&serde_json::json!("low")));
+        assert_eq!(provider.base_url, "https://x");
+    }
+
 }

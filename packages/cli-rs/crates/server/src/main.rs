@@ -1812,7 +1812,14 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
     if let Some(input) = model.input_limit {
         limit["input"] = json!(input);
     }
-    json!({
+    let mut settings = json!({ "baseURL": provider.base_url, "provider": provider.id });
+    if let Some(extra) = model.settings.as_ref().and_then(Value::as_object) {
+        for (key, value) in extra {
+            settings[key] = value.clone();
+        }
+    }
+    let headers: serde_json::Map<String, Value> = model.headers.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+    let mut info = json!({
         // The model's own id: the client resolves a ModelRef by (providerID, id).
         "id": model.id,
         "modelID": model.id,
@@ -1826,8 +1833,8 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
         },
         "type": model.model_type,
         "variants": model.variants.iter().map(variant_info).collect::<Vec<_>>(),
-        "package": provider.package,
-        "settings": { "baseURL": provider.base_url, "provider": provider.id },
+        "package": model.package,
+        "settings": settings,
         "compatibility": if model.reasoning {
             json!({ "reasoningField": "reasoning_content" })
         } else {
@@ -1838,7 +1845,14 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
         "status": "active",
         "enabled": true,
         "limit": limit,
-    })
+    });
+    if !model.body.is_empty() {
+        info["body"] = Value::Object(model.body.clone());
+    }
+    if !model.headers.is_empty() {
+        info["headers"] = Value::Object(headers);
+    }
+    info
 }
 
 /// `ModelVariant`: the id, headers, body and settings of one selectable request shape.
@@ -7315,10 +7329,7 @@ async fn generate_text(State(app): State<Shared>, body: Option<Json<Value>>) -> 
     let Some((provider, model)) = generate_model(&app, &input) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "no model configured" }))).into_response();
     };
-    let messages = vec![
-        json!({ "role": "system", "content": "You are a text generation service. Reply with the text only." }),
-        json!({ "role": "user", "content": prompt }),
-    ];
+    let messages = vec![json!({ "role": "user", "content": prompt })];
     match stream_text(&app, &provider, &model, messages).await {
         Ok(streamed) => Json(json!({ "data": { "text": streamed.text } })).into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
@@ -7360,7 +7371,10 @@ async fn generate_image(State(app): State<Shared>, body: Option<Json<Value>>) ->
     if let Some(key) = active_key { provider.api_key = Some(key); }
     match opencode_core::media::image(&app.http, &provider, &model, &input).await {
         Ok(data) => Json(json!({ "data": data })).into_response(),
-        Err(opencode_core::media::Error::Invalid { message, field }) => invalid(field, &message),
+        Err(opencode_core::media::Error::Invalid { message, field }) => match field {
+            Some(field) => invalid(field, &message),
+            None => (StatusCode::BAD_REQUEST, Json(json!({ "_tag": "InvalidRequestError", "message": message }))).into_response(),
+        },
         Err(opencode_core::media::Error::Unsupported(message)) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "_tag": "UnsupportedModelError", "providerID": provider.id, "modelID": model.id, "capability": "image", "message": message })),
@@ -7470,6 +7484,9 @@ async fn generate_video(State(app): State<Shared>, body: Option<Json<Value>>) ->
     if let Some(key) = &provider.api_key {
         request = authorize(request, protocol, key);
     }
+    for (name, value) in &model.headers {
+        request = request.header(name, value);
+    }
     if let Some(variant) = &model.variant {
         for (name, value) in &variant.headers {
             request = request.header(name, value);
@@ -7503,7 +7520,7 @@ async fn generate_video(State(app): State<Shared>, body: Option<Json<Value>>) ->
         "providerID": provider.id,
         "baseURL": provider.base_url,
         "apiKey": provider.api_key,
-        "headers": model.variant.as_ref().map(|variant| json!(variant.headers)).unwrap_or(json!([])),
+        "headers": model.headers.iter().chain(model.variant.iter().flat_map(|variant| variant.headers.iter())).map(|(name, value)| json!([name, value])).collect::<Vec<_>>(),
         "token": token,
         "created": now(),
     });

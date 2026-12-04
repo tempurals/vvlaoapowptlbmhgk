@@ -64,6 +64,17 @@ fn stream(harness: &Harness, count: u64) {
     let started = json!({ "sessionID": "ses_a", "assistantMessageID": id, "ordinal": 0 });
     harness.tui.data.apply(vec![event("session.text.started", 2, started)]);
     settle(harness);
+    // A loaded workspace can deliver the built-ins' initial mounts after the first settle; drain them so the
+    // stream baseline does not count startup trees as delta work.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut last = surface::adopted();
+    let mut stable = 0;
+    while stable < 10 && std::time::Instant::now() < deadline {
+        settle(harness);
+        let now = surface::adopted();
+        stable = if now == last { stable + 1 } else { 0 };
+        last = now;
+    }
     let (before, adopted) = (reconcile::work(), surface::adopted());
     for index in 0..count {
         let delta =

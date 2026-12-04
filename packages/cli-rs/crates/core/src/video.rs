@@ -362,6 +362,9 @@ pub fn body(protocol: Protocol, model: &Model, input: &Value) -> Result<Value, S
             body
         }
     };
+    if let Some(object) = body.as_object_mut() {
+        *object = crate::config::merge_records(object, &model.body);
+    }
     if let Some(variant) = &model.variant {
         if let Some(object) = body.as_object_mut() {
             object.extend(variant.body.clone());
@@ -543,6 +546,10 @@ mod tests {
         Model {
             id: id.to_string(),
             name: id.to_string(),
+            package: String::new(),
+            headers: Vec::new(),
+            body: Default::default(),
+            settings: None,
             model_type: "video".to_string(),
             context: 0,
             input_limit: None,
@@ -562,6 +569,8 @@ mod tests {
             id: package.to_string(),
             name: package.to_string(),
             package: package.to_string(),
+            headers: Vec::new(),
+            body: Default::default(),
             base_url: base_url.to_string(),
             api_key: None,
             models: Vec::new(),
