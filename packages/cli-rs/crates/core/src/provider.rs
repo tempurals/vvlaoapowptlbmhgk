@@ -776,8 +776,16 @@ async fn send(
     body: &[u8],
     headers: &[(String, String)],
     auth: Auth<'_>,
+    settings: &Value,
 ) -> Result<reqwest::Response, Error> {
-    let mut request = http.post(url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body.to_vec());
+    // A provider with a client certificate gets its own client; everyone else shares the pooled one.
+    let client = match crate::encoding::identity_pem(settings) {
+        Some((cert, key)) => opencode_api::transport::client_builder_with_identity(&cert, &key)
+            .build()
+            .map_err(|error| Error::Transport(error.to_string()))?,
+        None => http.clone(),
+    };
+    let mut request = client.post(url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body.to_vec());
     for (name, value) in headers {
         request = request.header(name, value);
     }
@@ -933,6 +941,7 @@ pub async fn stream(
         headers.extend(variant.headers.iter().cloned());
     }
     let payload = serde_json::to_vec(&body).map_err(|error| Error::Transport(error.to_string()))?;
+    let payload = crate::encoding::encode(&settings, payload);
     let bedrock = crate::transport::is_bedrock(provider)
         && !matches!(style, Kind::Azure | Kind::AzureResponses | Kind::AzureAnthropic);
     let credentials = if bedrock {
@@ -953,13 +962,17 @@ pub async fn stream(
         _ => Auth::Key(std::borrow::Cow::Borrowed(key), style),
     };
     let timeouts = crate::transport::Timeouts::resolve(&settings, model.family.as_deref());
+    if let Some(encoding) = payload.encoding {
+        headers.push(("content-encoding".to_string(), encoding.to_string()));
+    }
     let response = match timeouts.headers {
-        Some(millis) => {
-            tokio::time::timeout(std::time::Duration::from_millis(millis), send(http, &url, &payload, &headers, auth))
-                .await
-                .map_err(|_| Error::Transport("request headers timed out".into()))??
-        }
-        None => send(http, &url, &payload, &headers, auth).await?,
+        Some(millis) => tokio::time::timeout(
+            std::time::Duration::from_millis(millis),
+            send(http, &url, &payload.body, &headers, auth, &settings),
+        )
+        .await
+        .map_err(|_| Error::Transport("request headers timed out".into()))??,
+        None => send(http, &url, &payload.body, &headers, auth, &settings).await?,
     };
     let mut reader = Reader {
         stream: Box::pin(response.bytes_stream()),
@@ -1128,6 +1141,61 @@ mod tests {
         assert_eq!(key, "secret");
         assert_eq!(bearer, "");
         assert_eq!(query, "api-version=2024-10-21");
+        task.abort();
+    }
+
+    /// `encoding: gzip` sends the compressed bytes with the header, and the server can inflate them back to the JSON.
+    #[tokio::test]
+    async fn a_gzip_encoding_setting_compresses_the_wire_body() {
+        use axum::routing::post;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, Vec<u8>)>));
+        let record = seen.clone();
+        let (base, task) = serve(axum::Router::new().route(
+            "/chat/completions",
+            post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let record = record.clone();
+                async move {
+                    let encoding = headers
+                        .get("content-encoding")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    *record.lock().unwrap() = Some((encoding, body.to_vec()));
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from("data: [DONE]\n\n"))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+        let provider = provider_with(
+            json!({ "baseURL": format!("{base}/v1"), "apiKey": "secret", "encoding": "gzip" }),
+            "@opencode/ai/providers/openai-compatible",
+            &base,
+        );
+        let model = provider.models[0].clone();
+        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+        stream(
+            &crate::provider::client(),
+            &provider,
+            &model,
+            &[json!({ "role": "user", "content": "hello" })],
+            None,
+            &mut cancel,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let (encoding, body) = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(encoding, "gzip");
+        assert_eq!(&body[..2], &[0x1f, 0x8b], "gzip's magic number");
+        let mut decoder = flate2::read::GzDecoder::new(&body[..]);
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut decoded).unwrap();
+        let json: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(json["messages"][0]["content"], "hello");
+        assert_eq!(json["model"], "m");
         task.abort();
     }
 

@@ -243,32 +243,49 @@ zmij_ecma build
 # Third-party crates only the rest of the workspace reaches, over normal, build and dev edges with default features:
 # tests, examples, and members opencode-cli does not ship. The same rules apply: a new line needs a maintainer's
 # approval. Empty: tests use only crates that ship.
+adler2
 axum
 axum-core
+crc32fast build
+deranged
 fallible-iterator
 fallible-streaming-iterator
+flate2
 generic-array build
 hashlink
 httpdate
 inotify
 inotify-sys build
+jobserver
 libsqlite3-sys build cc
 matchit
 mime
+miniz_oxide
 notify
 notify-types
+num-conv
+pem
 pkg-config
+powerfmt
 ppv-lite86
 rand_chacha
+rcgen
 rusqlite
 ryu
 same-file
 serde_path_to_error
 serde_urlencoded
+simd-adler32
+time
+time-core
 vcpkg
 version_check
 walkdir
+yasna
 zerocopy build
+zstd
+zstd-safe build
+zstd-sys build cc
 
 [optional]
 # Third-party crates only non-default features bring in, over normal, build and dev edges of the whole workspace

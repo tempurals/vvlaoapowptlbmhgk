@@ -1,6 +1,7 @@
 //! The Rust port of `packages/core`: configuration, sessions, transcripts, providers, tools, and the event model.
 pub mod catalog;
 pub mod config;
+pub mod encoding;
 pub mod event;
 pub mod image_protocols;
 pub mod lsp;

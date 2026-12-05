@@ -468,6 +468,26 @@ when neither `project` nor `location` is configured), then Application Default C
 minute before it expires. The JWT signature is pinned against `node:crypto`'s RS256 over the same claims, and the
 refresh path is pinned by a mock token endpoint that must be called once across two requests.
 
+## Body encoding and mutual TLS
+
+Two more settings decide how the bytes travel:
+
+```
+"settings": { "encoding": "gzip", "tls": { "cert": "{file:~/.config/gateway/client.pem}",
+                                           "key": "{file:~/.config/gateway/client.key}" } }
+```
+
+`encoding` compresses the JSON body before it is sent and adds `content-encoding: gzip` (or `zstd`), at the default
+level, dropping to gzip level 1 above 2 MiB as the client does; `none`, an unknown value, or a compression failure
+sends plain JSON. The test asserts the server receives gzip's `1f 8b` magic and can inflate the body back to the exact
+request JSON.
+
+`tls` builds a client that presents the certificate for mutual TLS: the certificate and key parse into a rustls
+identity, the rest of the configuration stays the shared one (ring, HTTP/1.1, the platform roots), and the resulting
+client is cached by the PEM text. A test generates a CA, a server certificate and a client certificate, runs a TLS
+server that requires a client certificate, and completes a request through it — proving the identity is actually
+presented, not just parsed.
+
 ## Bundled model catalog
 
 `crates/core/assets/models.json` is the models.dev v2 snapshot the TypeScript client ships. `catalog::Catalog::load`

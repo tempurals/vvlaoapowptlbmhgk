@@ -194,6 +194,80 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
+/// A client builder that presents a client certificate: `cert` is the PEM certificate chain, `key` its PEM private
+/// key. The rest of the configuration is [`tls_config`]'s — ring, HTTP/1.1, the platform's roots — so mutual TLS only
+/// adds the identity. An unparsable pair falls back to the shared configuration rather than failing the client.
+#[allow(clippy::disallowed_methods)]
+pub fn client_builder_with_identity(cert: &str, key: &str) -> reqwest::ClientBuilder {
+    builder_with_identity(cert, key, &[])
+}
+
+/// [`client_builder_with_identity`] with additional DER roots instead of the platform store, for a gateway whose
+/// certificate chain does not reach a public root.
+#[allow(clippy::disallowed_methods)]
+pub fn client_builder_with_identity_and_roots(cert: &str, key: &str, roots: &[Vec<u8>]) -> reqwest::ClientBuilder {
+    builder_with_identity(cert, key, roots)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn builder_with_identity(cert: &str, key: &str, roots: &[Vec<u8>]) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    match identity_config(cert, key, roots) {
+        Some(config) => {
+            // `reqwest` downcasts a bare `rustls::ClientConfig`; an `Arc` is an unknown backend.
+            let builder = builder.tls_backend_preconfigured(rustls::ClientConfig::clone(&config));
+            match reqwest::Identity::from_pem(format!("{cert}\n{key}\n").as_bytes()) {
+                Ok(identity) => builder.identity(identity),
+                Err(_) => builder,
+            }
+        }
+        None => builder.tls_backend_preconfigured(rustls::ClientConfig::clone(&tls_config())),
+    }
+}
+
+/// One built identity configuration, keyed by the PEM text and roots that produced it.
+type CachedConfig = (String, Arc<rustls::ClientConfig>);
+
+/// The TLS configuration with `cert`/`key` as the client identity, cached by their PEM text and roots. `None` when
+/// either does not parse, so the caller sends with the shared configuration.
+fn identity_config(cert: &str, key: &str, roots: &[Vec<u8>]) -> Option<Arc<rustls::ClientConfig>> {
+    use rustls::pki_types::pem::PemObject;
+    static CACHE: LazyLock<std::sync::Mutex<Vec<CachedConfig>>> = LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+    let fingerprint = format!("{cert}\n{key}\n{roots:?}");
+    if let Some((_, config)) =
+        CACHE.lock().unwrap_or_else(|poison| poison.into_inner()).iter().find(|(existing, _)| *existing == fingerprint)
+    {
+        return Some(config.clone());
+    }
+    let certificates =
+        rustls::pki_types::CertificateDer::pem_slice_iter(cert.as_bytes()).filter_map(Result::ok).collect::<Vec<_>>();
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes()).ok()?;
+    if certificates.is_empty() {
+        return None;
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let versions = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions");
+    let mut config = if roots.is_empty() {
+        versions
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PlatformVerifier { provider, verifier: OnceLock::new() }))
+            .with_client_auth_cert(certificates, key)
+            .ok()?
+    } else {
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots {
+            store.add(rustls::pki_types::CertificateDer::from(root.clone())).ok()?;
+        }
+        versions.with_root_certificates(store).with_client_auth_cert(certificates, key).ok()?
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = Arc::new(config);
+    CACHE.lock().unwrap_or_else(|poison| poison.into_inner()).push((fingerprint, config.clone()));
+    Some(config)
+}
+
 /// The redirects Bun's `fetch` follows before it fails with `TooManyRedirects` (the spec says 20).
 const MAX_REDIRECTS: usize = 126;
 
