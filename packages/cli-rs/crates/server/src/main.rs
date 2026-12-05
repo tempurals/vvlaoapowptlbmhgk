@@ -11,24 +11,24 @@ use std::sync::Arc;
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 
-mod pty;
 mod builtins;
+mod pty;
 mod rpc_bridge;
 mod vault;
 mod voice;
 mod workspace;
 
-use base64::Engine;
-use notify::Watcher;
-use sha1::Digest;
-use tokio::io::AsyncReadExt;
 use axum::Router;
-use axum::extract::{Path, Query, State};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use serde_json::{json, Value};
+use base64::Engine;
+use notify::Watcher;
+use serde_json::{Value, json};
+use sha1::Digest;
+use tokio::io::AsyncReadExt;
 
 use opencode_core::Store;
 use opencode_core::session::{Session, now};
@@ -105,6 +105,9 @@ pub(crate) struct CommandAttempt {
     pub cancel: tokio::sync::watch::Sender<bool>,
 }
 
+/// A permission request waiting for its reply: the channel it answers on, and what it asks for.
+type PendingPermission = (tokio::sync::oneshot::Sender<String>, String, Vec<String>);
+
 pub(crate) struct App {
     pub(crate) store: Store,
     /// Reloadable: `POST /api/location/reload` replaces it from disk.
@@ -121,7 +124,7 @@ pub(crate) struct App {
     /// The running turn of each session, so `interrupt` can stop it between chunks.
     pub(crate) turns: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     /// Permission requests waiting for a reply, by request id, with the action and resources they ask for.
-    pub(crate) permissions: std::sync::Mutex<HashMap<String, (tokio::sync::oneshot::Sender<String>, String, Vec<String>)>>,
+    pub(crate) permissions: std::sync::Mutex<HashMap<String, PendingPermission>>,
     /// The permission rules the user chose to keep: `PermissionSavedInfo` documents.
     pub(crate) saved: std::sync::Mutex<Vec<Value>>,
     /// Tool names the user allowed for the rest of the session.
@@ -253,19 +256,12 @@ impl PtyRecord {
             let _ = self.events.send(payload.to_string());
         }
         let (close, receiver) = tokio::sync::watch::channel(false);
-        attachments.push(PtyAttachment {
-            id: id.to_string(),
-            role: role.to_string(),
-            close,
-        });
+        attachments.push(PtyAttachment { id: id.to_string(), role: role.to_string(), close });
         (self.generation, receiver)
     }
 
     fn detach(&mut self, id: &str) {
-        self.attachments
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .retain(|attachment| attachment.id != id);
+        self.attachments.lock().unwrap_or_else(|poison| poison.into_inner()).retain(|attachment| attachment.id != id);
     }
 }
 
@@ -364,7 +360,7 @@ async fn main() -> std::io::Result<()> {
 
     let paths = opencode_local::paths::Paths::from_env()?;
     let store = Store::open(paths.data.join("rust").join("sessions.db"))?;
-    let config = read_config(&paths.config);
+    let config = read_config(&paths.config, &paths.data);
     let mcp = start_mcp(&config).await;
     println!("mcp: {} tools from {} servers", mcp.entries.len(), mcp.clients.len());
 
@@ -444,13 +440,8 @@ async fn main() -> std::io::Result<()> {
         Err(error) => eprintln!("opencode-server: the plugin RPC bridge did not start: {error}"),
     }
 
-    let automation_ids: Vec<String> = app
-        .automations
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .keys()
-        .cloned()
-        .collect();
+    let automation_ids: Vec<String> =
+        app.automations.lock().unwrap_or_else(|poison| poison.into_inner()).keys().cloned().collect();
     for id in automation_ids {
         tokio::spawn(run_automation(app.clone(), id));
     }
@@ -606,18 +597,9 @@ fn router(app: Shared) -> Router {
         .route("/api/model/default", get(model_default))
         .route("/api/integration", get(integration_list))
         .route("/api/integration/{integration}", get(integration_get))
-        .route(
-            "/api/integration/{integration}/connect/key",
-            axum::routing::post(integration_connect_key),
-        )
-        .route(
-            "/api/integration/{integration}/connect/external",
-            axum::routing::post(integration_connect_external),
-        )
-        .route(
-            "/api/integration/{integration}/connect/oauth",
-            axum::routing::post(integration_oauth_connect),
-        )
+        .route("/api/integration/{integration}/connect/key", axum::routing::post(integration_connect_key))
+        .route("/api/integration/{integration}/connect/external", axum::routing::post(integration_connect_external))
+        .route("/api/integration/{integration}/connect/oauth", axum::routing::post(integration_oauth_connect))
         .route(
             "/api/integration/{integration}/connect/oauth/{attempt}",
             get(integration_oauth_status).delete(integration_oauth_cancel),
@@ -626,10 +608,7 @@ fn router(app: Shared) -> Router {
             "/api/integration/{integration}/connect/oauth/{attempt}/complete",
             axum::routing::post(integration_oauth_complete),
         )
-        .route(
-            "/api/integration/{integration}/connect/command",
-            axum::routing::post(integration_command_connect),
-        )
+        .route("/api/integration/{integration}/connect/command", axum::routing::post(integration_command_connect))
         .route(
             "/api/integration/{integration}/connect/command/{attempt}",
             get(integration_command_status).delete(integration_command_cancel),
@@ -639,40 +618,25 @@ fn router(app: Shared) -> Router {
         .route("/api/plugin/check", axum::routing::post(plugin_check))
         .route("/api/plugin/update", axum::routing::post(plugin_update))
         .route("/api/credential", get(credential_list).post(credential_create))
-        .route(
-            "/api/credential/{credential}",
-            axum::routing::patch(credential_update).delete(credential_remove),
-        )
+        .route("/api/credential/{credential}", axum::routing::patch(credential_update).delete(credential_remove))
         .route("/api/credential/{credential}/activate", axum::routing::post(credential_activate))
-        .route(
-            "/api/worktree",
-            get(worktree_list).post(worktree_create).delete(worktree_remove),
-        )
+        .route("/api/worktree", get(worktree_list).post(worktree_create).delete(worktree_remove))
         .route("/api/worktree/refresh", axum::routing::post(worktree_refresh))
         .route("/api/command", get(command_list))
         .route("/api/form", get(located_list))
         .route("/api/mcp", get(mcp_list))
         .route("/api/mcp/resource", get(mcp_resources))
-        .route(
-            "/api/experimental/mcp/{server}",
-            axum::routing::put(mcp_add).delete(mcp_remove),
-        )
+        .route("/api/experimental/mcp/{server}", axum::routing::put(mcp_add).delete(mcp_remove))
         .route("/api/experimental/mcp/{server}/connect", axum::routing::post(mcp_connect))
         .route("/api/experimental/mcp/{server}/disconnect", axum::routing::post(mcp_disconnect))
         .route("/api/skill", get(skill_list))
         .route("/api/experimental/skill/{skill}/file/{*path}", get(skill_file))
         .route("/api/experimental/blob", get(blob_list).post(blob_create))
-        .route(
-            "/api/experimental/blob/{blob}",
-            get(blob_get).patch(blob_update).delete(blob_remove),
-        )
+        .route("/api/experimental/blob/{blob}", get(blob_get).patch(blob_update).delete(blob_remove))
         .route("/api/experimental/blob/{blob}/content", get(blob_content))
         .route("/api/experimental/media/{hash}", get(media_get))
         .route("/api/experimental/fs/write", axum::routing::post(fs_write))
-        .route(
-            "/api/experimental/fs/watch",
-            axum::routing::post(fs_watch).delete(fs_unwatch),
-        )
+        .route("/api/experimental/fs/watch", axum::routing::post(fs_watch).delete(fs_unwatch))
         .route("/api/pair", axum::routing::post(server_pair))
         .route("/auth/connect/{code}", get(server_connect))
         .route("/api/experimental/generate/text", axum::routing::post(generate_text))
@@ -683,16 +647,11 @@ fn router(app: Shared) -> Router {
         .route("/api/experimental/voice/models", get(voice_models))
         .route("/api/experimental/voice/session", axum::routing::post(voice_session))
         .route("/api/experimental/machine", get(machine_list).post(machine_add))
-        .route(
-            "/api/experimental/machine/{name}",
-            axum::routing::delete(machine_remove),
-        )
+        .route("/api/experimental/machine/{name}", axum::routing::delete(machine_remove))
         .route("/api/experimental/push", get(push_get))
         .route(
             "/api/experimental/push/device/{device}",
-            axum::routing::put(push_device_register)
-                .delete(push_device_remove)
-                .patch(push_device_update),
+            axum::routing::put(push_device_register).delete(push_device_remove).patch(push_device_update),
         )
         .route(
             "/api/experimental/push/device/{device}/session/{session}",
@@ -708,14 +667,8 @@ fn router(app: Shared) -> Router {
         .route("/api/experimental/space/subscribe", axum::routing::post(space_subscribe))
         .route("/api/experimental/space/unsubscribe", axum::routing::post(space_unsubscribe))
         .route("/api/experimental/space/reset", axum::routing::post(space_reset))
-        .route(
-            "/api/experimental/integration/wellknown",
-            axum::routing::post(integration_wellknown_add),
-        )
-        .route(
-            "/api/experimental/client-mcp/token",
-            axum::routing::post(mcp_client_token),
-        )
+        .route("/api/experimental/integration/wellknown", axum::routing::post(integration_wellknown_add))
+        .route("/api/experimental/client-mcp/token", axum::routing::post(mcp_client_token))
         .route("/api/experimental/client-mcp", get(mcp_client_connect))
         .route("/api/experimental/browser/tunnel", get(browser_tunnel))
         .route("/api/experimental/browser/attachment", get(browser_attachment))
@@ -737,10 +690,7 @@ fn router(app: Shared) -> Router {
         .route("/api/experimental/session/{id}/export", get(session_export))
         .route("/api/experimental/session/{id}/skill", axum::routing::post(session_skill))
         .route("/api/experimental/session/{id}/wait", axum::routing::post(session_wait))
-        .route(
-            "/api/experimental/session/{id}/instructions/entries",
-            get(instructions_list),
-        )
+        .route("/api/experimental/session/{id}/instructions/entries", get(instructions_list))
         .route(
             "/api/experimental/session/{id}/instructions/entries/{key}",
             axum::routing::put(instructions_put).delete(instructions_remove),
@@ -748,27 +698,15 @@ fn router(app: Shared) -> Router {
         .route("/api/experimental/session/{id}/log", get(session_log))
         .route("/api/experimental/session/{id}/terminal", get(pty_list).post(pty_create))
         .route("/api/experimental/session/{id}/terminal/read", get(pty_read))
-        .route(
-            "/api/experimental/persistent-pty/{pty}",
-            get(pty_get).put(pty_update).delete(pty_remove),
-        )
+        .route("/api/experimental/persistent-pty/{pty}", get(pty_get).put(pty_update).delete(pty_remove))
         .route("/api/experimental/persistent-pty/{pty}/snapshot", get(pty_snapshot))
-        .route(
-            "/api/experimental/persistent-pty/{pty}/connect-token",
-            axum::routing::post(pty_connect_token),
-        )
+        .route("/api/experimental/persistent-pty/{pty}/connect-token", axum::routing::post(pty_connect_token))
         .route("/api/experimental/persistent-pty/shutdown", axum::routing::post(pty_shutdown))
         .route("/api/pty", get(api_pty_list).post(api_pty_create))
-        .route(
-            "/api/pty/{pty}",
-            get(api_pty_get).put(api_pty_update).delete(api_pty_remove),
-        )
+        .route("/api/pty/{pty}", get(api_pty_get).put(api_pty_update).delete(api_pty_remove))
         .route("/api/pty/{pty}/connect-token", axum::routing::post(api_pty_token))
         .route("/api/pty/{pty}/connect", get(api_pty_connect))
-        .route(
-            "/api/experimental/persistent-pty/{pty}/connect",
-            get(persistent_pty_connect),
-        )
+        .route("/api/experimental/persistent-pty/{pty}/connect", get(persistent_pty_connect))
         .route("/api/experimental/persistent-pty/handoff", axum::routing::post(pty_handoff))
         .route("/api/reference", get(reference_list))
         .route("/api/websearch/provider", get(websearch_providers))
@@ -811,24 +749,15 @@ fn router(app: Shared) -> Router {
         .route("/api/session/{id}/context", get(session_context))
         .route("/api/session/{id}/snapshot", get(session_snapshots))
         .route("/api/session/{id}/snapshot/{snapshot}", get(session_snapshot_get))
-        .route(
-            "/api/session/{id}/snapshot/{snapshot}/restore",
-            axum::routing::post(session_snapshot_restore),
-        )
+        .route("/api/session/{id}/snapshot/{snapshot}/restore", axum::routing::post(session_snapshot_restore))
         .route("/api/session/{id}/permission", get(permission_list).post(permission_create))
         .route("/api/session/{id}/permission/{request}", get(permission_get))
         .route("/api/session/{id}/form", get(session_forms).post(session_form_create))
-        .route(
-            "/api/session/{id}/form/{form}",
-            get(session_form_get).delete(session_form_cancel),
-        )
+        .route("/api/session/{id}/form/{form}", get(session_form_get).delete(session_form_cancel))
         .route("/api/session/{id}/form/{form}/reply", axum::routing::post(session_form_reply))
         .route("/api/session/{id}/view", axum::routing::post(session_view))
         .route("/api/session/{id}/inbox", get(session_inbox))
-        .route(
-            "/api/session/{id}/inbox/{inbox}",
-            axum::routing::delete(inbox_cancel).patch(inbox_update),
-        )
+        .route("/api/session/{id}/inbox/{inbox}", axum::routing::delete(inbox_cancel).patch(inbox_update))
         .route("/api/session/{id}/background", axum::routing::post(session_background))
         .route("/api/permission/request", get(permission_request_list))
         .route("/api/config/shell", get(config_shells))
@@ -842,18 +771,9 @@ fn router(app: Shared) -> Router {
         .route("/api/experimental/job", get(job_list))
         .route("/api/experimental/job/{id}/cancel", axum::routing::post(job_cancel))
         .route("/api/experimental/automation", get(automation_list).post(automation_create))
-        .route(
-            "/api/experimental/automation/{automation}",
-            get(automation_get).delete(automation_delete),
-        )
-        .route(
-            "/api/experimental/automation/{automation}/pause",
-            axum::routing::post(automation_pause),
-        )
-        .route(
-            "/api/experimental/automation/{automation}/resume",
-            axum::routing::post(automation_resume),
-        )
+        .route("/api/experimental/automation/{automation}", get(automation_get).delete(automation_delete))
+        .route("/api/experimental/automation/{automation}/pause", axum::routing::post(automation_pause))
+        .route("/api/experimental/automation/{automation}/resume", axum::routing::post(automation_resume))
         .route("/api/rpc/{rpc}/{method}", axum::routing::post(rpc_call))
         .route("/api/event", get(event_stream))
         .layer(axum::middleware::from_fn(log_requests))
@@ -923,10 +843,7 @@ async fn permission_saved_update(
 
 /// `DELETE /api/permission/saved/{id}`: forgets a rule.
 async fn permission_saved_remove(State(app): State<Shared>, Path(id): Path<String>) -> StatusCode {
-    app.saved
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .retain(|entry| entry["id"] != json!(id));
+    app.saved.lock().unwrap_or_else(|poison| poison.into_inner()).retain(|entry| entry["id"] != json!(id));
     StatusCode::NO_CONTENT
 }
 
@@ -951,18 +868,18 @@ fn sanitize_config(value: &mut Value) {
 async fn config_get(State(app): State<Shared>) -> Json<Value> {
     for name in ["opencode.jsonc", "opencode.json"] {
         let path = app.config_directory.join(name);
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(mut info) = serde_json::from_str::<Value>(&opencode_core::config::strip_comments(&text)) {
-                sanitize_config(&mut info);
-                if let Some(model) = info.get("model").and_then(Value::as_str).and_then(|s| s.split_once('/')) {
-                    info["model"] = json!({ "providerID": model.0, "model": model.1 });
-                }
-                return Json(json!([{
-                    "type": "document",
-                    "path": path.to_string_lossy(),
-                    "info": info,
-                }]));
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(mut info) = serde_json::from_str::<Value>(&opencode_core::config::strip_comments(&text))
+        {
+            sanitize_config(&mut info);
+            if let Some(model) = info.get("model").and_then(Value::as_str).and_then(|s| s.split_once('/')) {
+                info["model"] = json!({ "providerID": model.0, "model": model.1 });
             }
+            return Json(json!([{
+                "type": "document",
+                "path": path.to_string_lossy(),
+                "info": info,
+            }]));
         }
     }
     Json(json!([]))
@@ -1027,29 +944,29 @@ fn flag_enabled(app: &App, key: &str) -> bool {
 /// The personal workspace reference the home-memory plugin adds, when its flag is on.
 async fn reference_list(State(app): State<Shared>) -> Json<Value> {
     let mut data = Vec::new();
-    if flag_enabled(&app, "home_memory") {
-        if let Some(root) = app.blob_dir.parent() {
-            let directory = root.join("files");
-            let skills = app.config_directory.join("skills");
-            let memory = directory.join("memory");
-            let docs = directory.join("docs");
-            let scripts = directory.join("scripts");
-            let description = format!(
-                "Your personal workspace for helping this user across all projects and sessions. It persists between conversations and nothing in it is loaded automatically, so look here before asking the user something they may have told you before, and before redoing work.\n- {}: what you know about the user and want to remember: preferences, people, accounts, decisions, corrections they gave you. Notes that only apply to one project go in a folder per project, {}, named after the project. Rules every contributor should follow belong in the project's own AGENTS.md instead.\n- {}: documents you write or manage for the user.\n- {}: reusable scripts you build for recurring tasks.\n- {}: skills you write for the user's recurring workflows, one per {} in the standard SKILL.md format. They load automatically as available skills across sessions.\nRead, write, reorganize and delete anything in it whenever it helps. Keep files small and well named so grep finds them. Don't use it for throwaway scratch work.",
-                memory.display(),
-                memory.join("projects").join("<name>").display(),
-                docs.display(),
-                scripts.display(),
-                skills.display(),
-                skills.join("<name>").join("SKILL.md").display(),
-            );
-            data.push(json!({
-                "name": "files",
-                "path": directory.to_string_lossy(),
-                "description": description,
-                "source": { "type": "local", "path": directory.to_string_lossy() },
-            }));
-        }
+    if flag_enabled(&app, "home_memory")
+        && let Some(root) = app.blob_dir.parent()
+    {
+        let directory = root.join("files");
+        let skills = app.config_directory.join("skills");
+        let memory = directory.join("memory");
+        let docs = directory.join("docs");
+        let scripts = directory.join("scripts");
+        let description = format!(
+            "Your personal workspace for helping this user across all projects and sessions. It persists between conversations and nothing in it is loaded automatically, so look here before asking the user something they may have told you before, and before redoing work.\n- {}: what you know about the user and want to remember: preferences, people, accounts, decisions, corrections they gave you. Notes that only apply to one project go in a folder per project, {}, named after the project. Rules every contributor should follow belong in the project's own AGENTS.md instead.\n- {}: documents you write or manage for the user.\n- {}: reusable scripts you build for recurring tasks.\n- {}: skills you write for the user's recurring workflows, one per {} in the standard SKILL.md format. They load automatically as available skills across sessions.\nRead, write, reorganize and delete anything in it whenever it helps. Keep files small and well named so grep finds them. Don't use it for throwaway scratch work.",
+            memory.display(),
+            memory.join("projects").join("<name>").display(),
+            docs.display(),
+            scripts.display(),
+            skills.display(),
+            skills.join("<name>").join("SKILL.md").display(),
+        );
+        data.push(json!({
+            "name": "files",
+            "path": directory.to_string_lossy(),
+            "description": description,
+            "source": { "type": "local", "path": directory.to_string_lossy() },
+        }));
     }
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
@@ -1118,7 +1035,9 @@ async fn rpc_call(
                 attachments
                     .iter()
                     .filter(|(candidate, _)| candidate.starts_with(&format!("{session}\0{connection}\0")))
-                    .max_by_key(|(candidate, _)| candidate.rsplit('\0').next().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0))
+                    .max_by_key(|(candidate, _)| {
+                        candidate.rsplit('\0').next().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0)
+                    })
                     .map(|(candidate, _)| candidate.clone())
             };
             let Some(key) = matching else {
@@ -1128,11 +1047,8 @@ async fn rpc_call(
                 )
                     .into_response();
             };
-            let Some(attachment) = app
-                .browser_attachments
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&key)
+            let Some(attachment) =
+                app.browser_attachments.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&key)
             else {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -1141,21 +1057,18 @@ async fn rpc_call(
                     .into_response();
             };
             let ticket = opencode_core::session::id("btkt");
-            app.browser_tunnels
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .insert(
-                    ticket.clone(),
-                    BrowserTunnelTicket {
-                        session_id: session.to_string(),
-                        connection_id: connection.to_string(),
-                        protocol: 1,
-                        directory: app.directory.clone(),
-                        expires: now() + 30_000.0,
-                        to_attachment: attachment.to_attachment,
-                        from_attachment: attachment.from_attachment,
-                    },
-                );
+            app.browser_tunnels.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+                ticket.clone(),
+                BrowserTunnelTicket {
+                    session_id: session.to_string(),
+                    connection_id: connection.to_string(),
+                    protocol: 1,
+                    directory: app.directory.clone(),
+                    expires: now() + 30_000.0,
+                    to_attachment: attachment.to_attachment,
+                    from_attachment: attachment.from_attachment,
+                },
+            );
             json!({
                 "ticket": ticket,
                 "expiresIn": 30,
@@ -1195,11 +1108,7 @@ async fn dispatch_plugin_rpc(app: &App, rpc: &str, method: &str, input: Value) -
 }
 
 fn rpc_error(kind: &str, message: String) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "_tag": "RpcError", "type": kind, "message": message })),
-    )
-        .into_response()
+    (StatusCode::BAD_REQUEST, Json(json!({ "_tag": "RpcError", "type": kind, "message": message }))).into_response()
 }
 
 /// `McpResourceCatalogOutput`: what the connected MCP servers advertise, with the server each entry came from.
@@ -1298,17 +1207,23 @@ async fn mcp_add(State(app): State<Shared>, Path(server): Path<String>, body: Op
     let config = input.get("config").cloned().unwrap_or(Value::Null);
     let server = match config["type"].as_str().unwrap_or("local") {
         "local" => {
-            let Some(command) = config["command"].as_array().map(|parts| {
-                parts.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()
-            }) else {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.command is required" }))).into_response();
+            let Some(command) = config["command"]
+                .as_array()
+                .map(|parts| parts.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+            else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.command is required" })))
+                    .into_response();
             };
             if command.is_empty() {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": "config.command is empty" }))).into_response();
             }
             let environment = config["environment"]
                 .as_object()
-                .map(|env| env.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string()))).collect())
+                .map(|env| {
+                    env.iter()
+                        .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
+                        .collect()
+                })
                 .unwrap_or_default();
             opencode_core::mcp::Server::local(server, command, environment)
         }
@@ -1319,7 +1234,10 @@ async fn mcp_add(State(app): State<Shared>, Path(server): Path<String>, body: Op
             let headers = config["headers"]
                 .as_object()
                 .map(|headers| {
-                    headers.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string()))).collect()
+                    headers
+                        .iter()
+                        .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
+                        .collect()
                 })
                 .unwrap_or_default();
             let mut remote = opencode_core::mcp::Server::remote(server, url, headers);
@@ -1331,7 +1249,7 @@ async fn mcp_add(State(app): State<Shared>, Path(server): Path<String>, body: Op
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("unsupported MCP server type: {other}") })),
             )
-                .into_response()
+                .into_response();
         }
     };
     {
@@ -1421,9 +1339,8 @@ async fn connect_mcp(app: &Shared, server: &opencode_core::mcp::Server) -> Resul
                 }
             }
             drop(mcp);
-            let _ = app
-                .bus
-                .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
+            let _ =
+                app.bus.send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
             Ok(())
         }
         Err(opencode_core::mcp::StartError::NeedsAuth { message, www_authenticate }) => {
@@ -1434,9 +1351,8 @@ async fn connect_mcp(app: &Shared, server: &opencode_core::mcp::Server) -> Resul
             mcp.errors.remove(&server.name);
             mcp.needs_auth.insert(server.name.clone(), (message, www_authenticate));
             drop(mcp);
-            let _ = app
-                .bus
-                .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
+            let _ =
+                app.bus.send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
             Ok(())
         }
         Err(opencode_core::mcp::StartError::Other(error)) => {
@@ -1447,9 +1363,8 @@ async fn connect_mcp(app: &Shared, server: &opencode_core::mcp::Server) -> Resul
             mcp.needs_auth.remove(&server.name);
             mcp.errors.insert(server.name.clone(), error.clone());
             drop(mcp);
-            let _ = app
-                .bus
-                .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
+            let _ =
+                app.bus.send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &server.name));
             Err(error)
         }
     }
@@ -1474,11 +1389,8 @@ async fn mcp_list(State(app): State<Shared>) -> Json<Value> {
                 json!({ "status": "disabled" })
             };
             let mut entry = json!({ "name": name, "status": status });
-            let has_oauth = mcp
-                .configured
-                .get(&name)
-                .map(|server| server.url.is_some() && server.oauth.enabled)
-                .unwrap_or(false);
+            let has_oauth =
+                mcp.configured.get(&name).map(|server| server.url.is_some() && server.oauth.enabled).unwrap_or(false);
             if has_oauth || mcp.needs_auth.contains_key(&name) {
                 entry["integrationID"] = json!(format!("mcp_{name}"));
             }
@@ -1491,9 +1403,8 @@ async fn mcp_list(State(app): State<Shared>) -> Json<Value> {
 /// `AgentListOutput`: the agents this client offers. `build` writes; `plan` is read-only, which the permission rules
 /// the turn asks already express, so both list the same empty ruleset here.
 fn agent_entries(app: &App) -> Vec<Value> {
-    let model = app.config().default_model().map(|(provider, model)| {
-        json!({ "id": model.id, "providerID": provider.id })
-    });
+    let model =
+        app.config().default_model().map(|(provider, model)| json!({ "id": model.id, "providerID": provider.id }));
     let agent = |id: &str, description: &str| {
         let mut entry = json!({
             "id": id,
@@ -1553,11 +1464,7 @@ async fn projects(State(app): State<Shared>) -> Json<Value> {
 }
 
 /// `PATCH /api/project/{id}`: renames the project or gives it an icon or commands. The overrides live in memory.
-async fn project_update(
-    State(app): State<Shared>,
-    Path(project): Path<String>,
-    body: Option<Json<Value>>,
-) -> Response {
+async fn project_update(State(app): State<Shared>, Path(project): Path<String>, body: Option<Json<Value>>) -> Response {
     if project != opencode_core::session::project_id(&app.directory) {
         return not_found("project");
     }
@@ -1576,7 +1483,7 @@ async fn project_update(
 
 /// `POST /api/location/reload`: re-reads the config so new providers and models are served from the next request.
 async fn location_reload(State(app): State<Shared>) -> StatusCode {
-    let config = read_config(&app.config_directory);
+    let config = read_config(&app.config_directory, app.blob_dir.parent().unwrap_or(&app.blob_dir));
     *app.config.write().unwrap_or_else(|poison| poison.into_inner()) = config;
     StatusCode::NO_CONTENT
 }
@@ -1607,7 +1514,6 @@ async fn git_lines(directory: &str, args: &[&str]) -> Vec<String> {
         _ => Vec::new(),
     }
 }
-
 
 /// The repository's default branch: `origin/HEAD` when set, else the first of `main` and `master` that exists.
 async fn default_branch(directory: &str) -> String {
@@ -1707,9 +1613,7 @@ async fn untracked_files(directory: &str, folders: bool) -> Vec<Value> {
         }
         return tops
             .into_iter()
-            .map(|top| {
-                json!({ "file": top, "patch": "", "additions": 0, "deletions": 0, "status": "added" })
-            })
+            .map(|top| json!({ "file": top, "patch": "", "additions": 0, "deletions": 0, "status": "added" }))
             .collect();
     }
     let mut out = Vec::new();
@@ -1762,7 +1666,7 @@ async fn vcs(State(app): State<Shared>) -> Json<Value> {
 }
 
 /// Reads `opencode.jsonc` from the client's config directory; a missing file is an empty config.
-fn read_config(directory: &std::path::Path) -> opencode_core::Config {
+fn read_config(directory: &std::path::Path, data: &std::path::Path) -> opencode_core::Config {
     let mut config = opencode_core::Config::default();
     for name in ["opencode.jsonc", "opencode.json"] {
         if let Ok(text) = std::fs::read_to_string(directory.join(name)) {
@@ -1770,7 +1674,7 @@ fn read_config(directory: &std::path::Path) -> opencode_core::Config {
             break;
         }
     }
-    config.merge_catalog(&opencode_core::catalog::Catalog::bundled(), |name| {
+    config.merge_catalog(&opencode_core::catalog::Catalog::load(data), |name| {
         std::env::var(name).ok().filter(|value| !value.is_empty())
     });
     config
@@ -1788,7 +1692,7 @@ fn provider_json(config: &opencode_core::Config, directory: &str) -> Value {
                 "name": provider.name,
                 "package": provider.package,
                 "activation": "enabled",
-                "settings": { "baseURL": provider.base_url, "provider": provider.id },
+                "settings": { "baseURL": provider.base_url },
             });
             if !provider.headers.is_empty() {
                 let headers: serde_json::Map<String, Value> =
@@ -1805,19 +1709,14 @@ fn provider_json(config: &opencode_core::Config, directory: &str) -> Value {
 }
 
 fn model_json(config: &opencode_core::Config, directory: &str) -> Value {
-    let mut data = Vec::new();
-    // The configured default comes first: a client that takes the first model of the list then picks it.
-    if let Some((provider, model)) = config.default_model() {
-        data.push(model_info(provider, model));
-    }
-    for provider in &config.providers {
-        for model in &provider.models {
-            if Some((&provider.id, &model.id)) == config.default_model().map(|(p, m)| (&p.id, &m.id)) {
-                continue;
-            }
-            data.push(model_info(provider, model));
-        }
-    }
+    // Newest release first, as the client orders its available models; the configured default is not special.
+    let mut entries = config
+        .providers
+        .iter()
+        .flat_map(|provider| provider.models.iter().map(move |model| (model.released, model_info(provider, model))))
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let data = entries.into_iter().map(|(_, info)| info).collect::<Vec<_>>();
     json!({ "location": { "directory": directory }, "data": data })
 }
 
@@ -1832,7 +1731,8 @@ fn model_info(provider: &opencode_core::Provider, model: &opencode_core::config:
             settings[key] = value.clone();
         }
     }
-    let headers: serde_json::Map<String, Value> = model.headers.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+    let headers: serde_json::Map<String, Value> =
+        model.headers.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
     let mut info = json!({
         // The model's own id: the client resolves a ModelRef by (providerID, id).
         "id": model.id,
@@ -1901,18 +1801,32 @@ async fn provider_get(State(app): State<Shared>, Path(id): Path<String>) -> Resp
 }
 
 async fn model_list(State(app): State<Shared>, axum::extract::RawQuery(query): axum::extract::RawQuery) -> Response {
-    let url = reqwest::Url::parse(&format!("http://localhost/?{}", query.unwrap_or_default())).expect("constant base URL");
+    let url = opencode_api_types::js::parse_url(&format!("http://localhost/?{}", query.unwrap_or_default()))
+        .expect("constant base URL");
     let mut types = Vec::new();
     for (_, value) in url.query_pairs().filter(|(key, _)| key == "types") {
         if !matches!(value.as_ref(), "chat" | "image" | "video" | "decision") {
-            return (StatusCode::BAD_REQUEST, Json(json!({"_tag":"InvalidRequestError","field":"types","message":"Unknown model type"}))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"_tag":"InvalidRequestError","field":"types","message":"Unknown model type"})),
+            )
+                .into_response();
         }
-        if !types.contains(&value.to_string()) { types.push(value.to_string()); }
+        if !types.contains(&value.to_string()) {
+            types.push(value.to_string());
+        }
     }
-    if types.is_empty() { types.push("chat".to_string()); }
+    if types.is_empty() {
+        types.push("chat".to_string());
+    }
     let mut document = model_json(&app.config(), &app.directory);
     let entries = document["data"].as_array().cloned().unwrap_or_default();
-    document["data"] = json!(types.iter().flat_map(|kind| entries.iter().filter(move |entry| entry["type"] == json!(kind)).cloned()).collect::<Vec<_>>());
+    document["data"] = json!(
+        types
+            .iter()
+            .flat_map(|kind| entries.iter().filter(move |entry| entry["type"] == json!(kind)).cloned())
+            .collect::<Vec<_>>()
+    );
     Json(document).into_response()
 }
 
@@ -1986,9 +1900,8 @@ async fn session_create(State(app): State<Shared>, body: Option<Json<Value>>) ->
         session.agent = Some("build".to_string());
     }
     if session.model.is_none() {
-        session.model = app.config().default_model().map(|(provider, model)| {
-            json!({ "id": model.id, "providerID": provider.id })
-        });
+        session.model =
+            app.config().default_model().map(|(provider, model)| json!({ "id": model.id, "providerID": provider.id }));
     }
 
     match app.store.create(session).await {
@@ -2064,7 +1977,13 @@ async fn message_list(
     let limit = query.get("limit").and_then(|value| value.parse::<i64>().ok());
     let (data, next) = app
         .store
-        .message_page(&id, limit, query.get("order").map(String::as_str), query.get("cursor").map(String::as_str), query.get("type").map(String::as_str))
+        .message_page(
+            &id,
+            limit,
+            query.get("order").map(String::as_str),
+            query.get("cursor").map(String::as_str),
+            query.get("type").map(String::as_str),
+        )
         .await;
     let mut cursor = json!({});
     if let Some(next) = next {
@@ -2110,10 +2029,10 @@ async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<
     // A running turn wins: the prompt waits in the inbox (steer interrupts and goes to the front).
     if app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).contains_key(&id) {
         let item = json!({ "type": "user", "payload": inbox_row["payload"], "delivery": delivery });
-        if delivery == "steer" {
-            if let Some(cancel) = app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).get(&id) {
-                let _ = cancel.send(true);
-            }
+        if delivery == "steer"
+            && let Some(cancel) = app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).get(&id)
+        {
+            let _ = cancel.send(true);
         }
         {
             let mut inbox = app.inbox.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -2140,7 +2059,13 @@ async fn prompt(State(app): State<Shared>, Path(id): Path<String>, body: Option<
 
     let (cancel, receiver) = tokio::sync::watch::channel(false);
     app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), cancel);
-    if app.store.get(&id).await.and_then(|session| session.get("title").and_then(Value::as_str).map(str::to_string)).is_none() {
+    if app
+        .store
+        .get(&id)
+        .await
+        .and_then(|session| session.get("title").and_then(Value::as_str).map(str::to_string))
+        .is_none()
+    {
         tokio::spawn(generate_title(app.clone(), id.clone(), provider.clone(), model.clone(), text.clone()));
     }
     tokio::spawn(turn::run(app.clone(), id.clone(), provider, model, receiver, assistant_id));
@@ -2167,16 +2092,8 @@ async fn generate_title(
         }),
     ];
     let (_cancel, mut receiver) = tokio::sync::watch::channel(false);
-    let Ok(streamed) = opencode_core::provider::stream(
-        &app.http,
-        &provider,
-        &model,
-        &messages,
-        None,
-        &mut receiver,
-        |_| {},
-    )
-    .await
+    let Ok(streamed) =
+        opencode_core::provider::stream(&app.http, &provider, &model, &messages, None, &mut receiver, |_| {}).await
     else {
         return;
     };
@@ -2220,8 +2137,7 @@ async fn session_generate(State(app): State<Shared>, Path(id): Path<String>, bod
         json!({ "role": "user", "content": prompt }),
     ];
     let (_cancel, mut receiver) = tokio::sync::watch::channel(false);
-    match opencode_core::provider::stream(&app.http, &provider, &model, &messages, None, &mut receiver, |_| {}).await
-    {
+    match opencode_core::provider::stream(&app.http, &provider, &model, &messages, None, &mut receiver, |_| {}).await {
         Ok(streamed) => Json(json!({
             "data": {
                 "text": streamed.text,
@@ -2262,15 +2178,15 @@ fn pick_model(
     session_model: Option<&Value>,
 ) -> Option<(opencode_core::Provider, opencode_core::config::Model)> {
     let config = app.config();
-    if let Some(reference) = input.get("model").filter(|model| model.is_object()) {
-        if let Some(resolved) = resolve_model_ref(&config, reference) {
-            return Some(resolved);
-        }
+    if let Some(reference) = input.get("model").filter(|model| model.is_object())
+        && let Some(resolved) = resolve_model_ref(&config, reference)
+    {
+        return Some(resolved);
     }
-    if let Some(reference) = session_model.filter(|model| model.is_object()) {
-        if let Some(resolved) = resolve_model_ref(&config, reference) {
-            return Some(resolved);
-        }
+    if let Some(reference) = session_model.filter(|model| model.is_object())
+        && let Some(resolved) = resolve_model_ref(&config, reference)
+    {
+        return Some(resolved);
     }
     config.default_model().map(|(provider, model)| (provider.clone(), model.clone()))
 }
@@ -2360,13 +2276,7 @@ async fn session_view() -> StatusCode {
 
 /// `SessionInboxListOutput`: prompts waiting for the session. This port runs a prompt immediately, so nothing queues.
 async fn session_inbox(State(app): State<Shared>, Path(id): Path<String>) -> Json<Value> {
-    let data = app
-        .inbox
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&id)
-        .cloned()
-        .unwrap_or_default();
+    let data = app.inbox.lock().unwrap_or_else(|poison| poison.into_inner()).get(&id).cloned().unwrap_or_default();
     Json(json!({ "data": data }))
 }
 
@@ -2419,12 +2329,8 @@ async fn permission_reply(
     body: Option<Json<Value>>,
 ) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
-    let decision = input
-        .get("decision")
-        .or_else(|| input.get("reply"))
-        .and_then(Value::as_str)
-        .unwrap_or("reject")
-        .to_string();
+    let decision =
+        input.get("decision").or_else(|| input.get("reply")).and_then(Value::as_str).unwrap_or("reject").to_string();
     let pending = app.permissions.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&request);
     let Some((sender, action, resources)) = pending else {
         // A request recorded by `POST /api/session/{id}/permission` has no waiting tool; the answer sets its effect.
@@ -2484,7 +2390,11 @@ fn list_directory(directory: &str, relative: &str) -> Result<Vec<Value>, String>
             Ok(_) => "file",
             Err(_) => continue,
         };
-        let path = if relative.is_empty() || relative == "." { name } else { format!("{}/{name}", relative.trim_end_matches('/')) };
+        let path = if relative.is_empty() || relative == "." {
+            name
+        } else {
+            format!("{}/{name}", relative.trim_end_matches('/'))
+        };
         out.push(json!({ "path": path, "type": kind }));
     }
     out.sort_by(|a, b| {
@@ -2548,7 +2458,8 @@ async fn fs_read(State(app): State<Shared>, Path(path): Path<String>) -> Respons
     let path = path.trim_start_matches('/').to_string();
     let directory = app.directory.clone();
     let read = tokio::task::spawn_blocking(move || {
-        let resolved = opencode_core::tool::resolve(std::path::Path::new(&directory), &path).map_err(|error| error.to_string())?;
+        let resolved =
+            opencode_core::tool::resolve(std::path::Path::new(&directory), &path).map_err(|error| error.to_string())?;
         std::fs::read(&resolved).map_err(|error| error.to_string())
     })
     .await;
@@ -2562,8 +2473,8 @@ async fn fs_read(State(app): State<Shared>, Path(path): Path<String>) -> Respons
 /// Server-sent events: `server.connected` first, then everything published on the bus.
 async fn event_stream(State(app): State<Shared>) -> impl IntoResponse {
     use axum::response::sse::{Event, KeepAlive, Sse};
-    use futures_util::stream;
     use futures_util::StreamExt;
+    use futures_util::stream;
 
     let bus = app.bus.subscribe();
     let connected = json!({
@@ -2584,14 +2495,18 @@ async fn event_stream(State(app): State<Shared>) -> impl IntoResponse {
                 Ok(value) => {
                     // SSE `id:` carries the event id, as the TypeScript server sends it.
                     let id = value.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                    return Some((Ok::<_, std::convert::Infallible>(Event::default().id(id).data(value.to_string())), receiver));
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(Event::default().id(id).data(value.to_string())),
+                        receiver,
+                    ));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
         }
     });
-    Sse::new(first.chain(rest)).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(2)).text("heartbeat"))
+    Sse::new(first.chain(rest))
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(2)).text("heartbeat"))
 }
 
 async fn log_requests(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -2720,8 +2635,7 @@ async fn wait_shell(app: Shared, id: String, timeout: Option<i64>) -> Option<She
                 record.info["exit"] = code.map_or(Value::Null, |code| json!(code));
                 record.info["time"]["completed"] = json!(now());
                 record.child = None;
-                let event =
-                    opencode_core::event::shell_exited(&app.sequencer, &app.directory, &id, code, status);
+                let event = opencode_core::event::shell_exited(&app.sequencer, &app.directory, &id, code, status);
                 drop(shells);
                 persist_shells(&app);
                 let _ = app.bus.send(event);
@@ -2743,12 +2657,7 @@ async fn wait_shell(app: Shared, id: String, timeout: Option<i64>) -> Option<She
 
 /// The shell's output file and size, capped at its last 1 MiB.
 pub(crate) async fn shell_text(app: &Shared, id: &str) -> (String, i64) {
-    let file = app
-        .shells
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(id)
-        .map(|record| record.file.clone());
+    let file = app.shells.lock().unwrap_or_else(|poison| poison.into_inner()).get(id).map(|record| record.file.clone());
     let Some(file) = file else { return (String::new(), 0) };
     let bytes = tokio::fs::read(&file).await.unwrap_or_default();
     let size = bytes.len() as i64;
@@ -2758,11 +2667,7 @@ pub(crate) async fn shell_text(app: &Shared, id: &str) -> (String, i64) {
 
 /// A shell record's current `ShellInfo`, or `None` once it was forgotten.
 pub(crate) fn shell_record(app: &Shared, id: &str) -> Option<Value> {
-    app.shells
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(id)
-        .map(|record| record.info.clone())
+    app.shells.lock().unwrap_or_else(|poison| poison.into_inner()).get(id).map(|record| record.info.clone())
 }
 
 /// `SessionMessageShellOutput`: the last 64 KiB of `text`, and where it ends in the file.
@@ -2786,12 +2691,8 @@ pub(crate) fn shell_output_value(text: &str, size: i64) -> Value {
 
 /// `GET /api/shell/{id}`: the shell's current record, including after it exited.
 async fn shell_get(State(app): State<Shared>, Path(id): Path<String>) -> Response {
-    let info = app
-        .shells
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&id)
-        .map(|record| record.info.clone());
+    let info =
+        app.shells.lock().unwrap_or_else(|poison| poison.into_inner()).get(&id).map(|record| record.info.clone());
     match info {
         Some(info) => Json(json!({ "location": { "directory": app.directory }, "data": info })).into_response(),
         None => not_found("shell"),
@@ -2804,22 +2705,15 @@ async fn shell_output(
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let file = app
-        .shells
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&id)
-        .map(|record| record.file.clone());
+    let file =
+        app.shells.lock().unwrap_or_else(|poison| poison.into_inner()).get(&id).map(|record| record.file.clone());
     let Some(file) = file else { return not_found("shell") };
     let bytes = tokio::fs::read(&file).await.unwrap_or_default();
     let size = bytes.len() as i64;
     let cursor = query.get("cursor").and_then(|value| value.parse::<i64>().ok()).unwrap_or(0).max(0);
     let start = (cursor as usize).min(bytes.len());
-    let limit = query
-        .get("limit")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(64 * 1024)
-        .clamp(1, 4 * 1024 * 1024);
+    let limit =
+        query.get("limit").and_then(|value| value.parse::<usize>().ok()).unwrap_or(64 * 1024).clamp(1, 4 * 1024 * 1024);
     let end = (start + limit).min(bytes.len());
     let output = String::from_utf8_lossy(&bytes[start..end]).into_owned();
     Json(json!({
@@ -2854,9 +2748,7 @@ async fn vcs_base(State(app): State<Shared>) -> Json<Value> {
     if reference.is_none() {
         reference = git_lines(&app.directory, &["rev-parse", "HEAD"]).await.into_iter().next();
     }
-    let data = reference.map(|reference| {
-        json!({ "name": default, "ref": reference, "source": "default" })
-    });
+    let data = reference.map(|reference| json!({ "name": default, "ref": reference, "source": "default" }));
     Json(json!({ "location": { "directory": app.directory }, "data": data }))
 }
 
@@ -2931,11 +2823,7 @@ fn load_credentials(path: &std::path::Path) -> Vec<Value> {
     value
         .as_array()
         .map(|entries| {
-            entries
-                .iter()
-                .filter(|entry| entry.get("id").and_then(Value::as_str).is_some())
-                .cloned()
-                .collect()
+            entries.iter().filter(|entry| entry.get("id").and_then(Value::as_str).is_some()).cloned().collect()
         })
         .unwrap_or_default()
 }
@@ -2997,13 +2885,8 @@ fn load_json(path: &std::path::Path) -> Option<Value> {
 
 /// Persists the automation map as a JSON array.
 fn persist_automations(app: &App) {
-    let values: Vec<Value> = app
-        .automations
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .values()
-        .cloned()
-        .collect();
+    let values: Vec<Value> =
+        app.automations.lock().unwrap_or_else(|poison| poison.into_inner()).values().cloned().collect();
     let _ = save_json(&app.automations_file, &json!(values));
 }
 
@@ -3013,10 +2896,7 @@ fn load_automations(path: &std::path::Path) -> HashMap<String, Value> {
     value
         .as_array()
         .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry["id"].as_str().map(|id| (id.to_string(), entry.clone())))
-                .collect()
+            entries.iter().filter_map(|entry| entry["id"].as_str().map(|id| (id.to_string(), entry.clone()))).collect()
         })
         .unwrap_or_default()
 }
@@ -3043,10 +2923,10 @@ fn load_shells(path: &std::path::Path) -> HashMap<String, ShellRecord> {
         let Some(id) = entry["id"].as_str().map(str::to_string) else { continue };
         let mut info = entry.clone();
         if info["status"] == json!("running") {
-            let alive = info["pid"]
-                .as_i64()
-                .filter(|pid| *pid > 0)
-                .is_some_and(|pid| rustix::process::Pid::from_raw(pid as i32).is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok()));
+            let alive = info["pid"].as_i64().filter(|pid| *pid > 0).is_some_and(|pid| {
+                rustix::process::Pid::from_raw(pid as i32)
+                    .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+            });
             if !alive {
                 info["status"] = json!("killed");
                 info["time"]["completed"] = json!(now());
@@ -3064,10 +2944,10 @@ fn stop_shell(record: &mut ShellRecord) {
         let _ = child.start_kill();
         return;
     }
-    if let Some(pid) = record.info["pid"].as_i64().filter(|pid| *pid > 0) {
-        if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-        }
+    if let Some(pid) = record.info["pid"].as_i64().filter(|pid| *pid > 0)
+        && let Some(pid) = rustix::process::Pid::from_raw(pid as i32)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
     }
 }
 
@@ -3075,8 +2955,7 @@ fn stop_shell(record: &mut ShellRecord) {
 async fn watch_shell_pid(app: Shared, id: String, pid: i64) {
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        if rustix::process::Pid::from_raw(pid as i32)
-            .is_none_or(|pid| rustix::process::test_kill_process(pid).is_err())
+        if rustix::process::Pid::from_raw(pid as i32).is_none_or(|pid| rustix::process::test_kill_process(pid).is_err())
         {
             break;
         }
@@ -3116,16 +2995,7 @@ fn load_goals(path: &std::path::Path) -> HashMap<String, Value> {
 /// Loads persisted OAuth attempts by id.
 fn load_oauth_attempts(path: &std::path::Path) -> HashMap<String, OAuthAttempt> {
     let Some(value) = load_json(path) else { return HashMap::new() };
-    value
-        .as_array()
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(oauth_attempt_from_value)
-                .map(|(id, attempt)| (id, attempt))
-                .collect()
-        })
-        .unwrap_or_default()
+    value.as_array().map(|entries| entries.iter().filter_map(oauth_attempt_from_value).collect()).unwrap_or_default()
 }
 
 /// One attempt as JSON; tokens are exchanged only after the code arrives, so only PKCE state is stored.
@@ -3262,10 +3132,10 @@ async fn restore_vault(app: &Shared) {
         if let Some(document) = persisted_pty(app, &id) {
             screen_text = document["screen"].as_str().unwrap_or_default().to_string();
             replay.base = document["replayBase"].as_u64().unwrap_or(0);
-            if let Some(encoded) = document["replay"].as_str() {
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-                    replay.data = bytes;
-                }
+            if let Some(encoded) = document["replay"].as_str()
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded)
+            {
+                replay.data = bytes;
             }
         }
         let screen = std::sync::Arc::new(std::sync::Mutex::new(screen_text));
@@ -3287,15 +3157,7 @@ async fn restore_vault(app: &Shared) {
                 generation: 0,
             },
         );
-        tokio::spawn(read_pty(
-            app.clone(),
-            id,
-            tokio::fs::File::from_std(file),
-            screen,
-            replay,
-            output,
-            events,
-        ));
+        tokio::spawn(read_pty(app.clone(), id, tokio::fs::File::from_std(file), screen, replay, output, events));
     }
 }
 
@@ -3355,12 +3217,8 @@ async fn credential_update(
     Path(credential): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
-    let label = body
-        .map(|Json(value)| value)
-        .unwrap_or(Value::Null)
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let label =
+        body.map(|Json(value)| value).unwrap_or(Value::Null).get("label").and_then(Value::as_str).map(str::to_string);
     let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
     let Some(entry) = credentials.iter_mut().find(|entry| entry["id"] == json!(credential)) else {
         return not_found("credential");
@@ -3434,12 +3292,12 @@ async fn worktree_list(State(app): State<Shared>) -> Json<Value> {
         .output()
         .await;
     let mut data = Vec::new();
-    if let Ok(output) = output {
-        if output.status.success() {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                if let Some(directory) = line.strip_prefix("worktree ") {
-                    data.push(json!({ "directory": directory }));
-                }
+    if let Ok(output) = output
+        && output.status.success()
+    {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some(directory) = line.strip_prefix("worktree ") {
+                data.push(json!({ "directory": directory }));
             }
         }
     }
@@ -3452,9 +3310,8 @@ async fn worktree_create(State(app): State<Shared>, body: Option<Json<Value>>) -
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let name = input.get("name").and_then(Value::as_str);
     let requested_branch = input.get("branch").and_then(Value::as_str);
-    let branch = requested_branch
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("opencode/{}", name.unwrap_or("worktree")));
+    let branch =
+        requested_branch.map(str::to_string).unwrap_or_else(|| format!("opencode/{}", name.unwrap_or("worktree")));
     let directory = input.get("directory").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
         let main = std::path::Path::new(&app.directory);
         let parent = main.parent().unwrap_or(main);
@@ -3465,10 +3322,10 @@ async fn worktree_create(State(app): State<Shared>, body: Option<Json<Value>>) -
             .collect();
         parent.join(".opencode").join("worktrees").join(slug).to_string_lossy().into_owned()
     });
-    if let Some(parent) = std::path::Path::new(&directory).parent() {
-        if let Err(error) = tokio::fs::create_dir_all(parent).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
-        }
+    if let Some(parent) = std::path::Path::new(&directory).parent()
+        && let Err(error) = tokio::fs::create_dir_all(parent).await
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
     }
 
     let exists = tokio::process::Command::new("git")
@@ -3492,11 +3349,10 @@ async fn worktree_create(State(app): State<Shared>, body: Option<Json<Value>>) -
     }
     match command.output().await {
         Ok(output) if output.status.success() => Json(json!({ "directory": directory })).into_response(),
-        Ok(output) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": String::from_utf8_lossy(&output.stderr).trim() })),
-        )
-            .into_response(),
+        Ok(output) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": String::from_utf8_lossy(&output.stderr).trim() })))
+                .into_response()
+        }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
 }
@@ -3515,23 +3371,18 @@ async fn worktree_remove(State(app): State<Shared>, Query(query): Query<HashMap<
     command.arg(directory);
     match command.output().await {
         Ok(output) if output.status.success() => StatusCode::NO_CONTENT.into_response(),
-        Ok(output) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": String::from_utf8_lossy(&output.stderr).trim() })),
-        )
-            .into_response(),
+        Ok(output) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": String::from_utf8_lossy(&output.stderr).trim() })))
+                .into_response()
+        }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
     }
 }
 
 /// `POST /api/worktree/refresh`: forgets worktrees whose directories are gone.
 async fn worktree_refresh(State(app): State<Shared>) -> StatusCode {
-    let _ = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(&app.directory)
-        .args(["worktree", "prune"])
-        .output()
-        .await;
+    let _ =
+        tokio::process::Command::new("git").arg("-C").arg(&app.directory).args(["worktree", "prune"]).output().await;
     StatusCode::NO_CONTENT
 }
 
@@ -3549,19 +3400,19 @@ async fn websearch_query(State(app): State<Shared>, body: Option<Json<Value>>) -
     let Some(query) = input.get("query").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "query is required" }))).into_response();
     };
-    if let Some(provider) = input.get("providerID").and_then(Value::as_str) {
-        if provider != "duckduckgo" {
-            return not_found("websearch provider");
-        }
+    if let Some(provider) = input.get("providerID").and_then(Value::as_str)
+        && provider != "duckduckgo"
+    {
+        return not_found("websearch provider");
     }
     let form = format!("q={}", encode_component(query));
-    let response = app
-        .http
-        .post("https://html.duckduckgo.com/html/")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(form)
-        .send()
-        .await;
+    let response = opencode_api::transport::fetch(
+        app.http
+            .post("https://html.duckduckgo.com/html/")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form),
+    )
+    .await;
     let response = match response {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => {
@@ -3569,25 +3420,18 @@ async fn websearch_query(State(app): State<Shared>, body: Option<Json<Value>>) -
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": format!("duckduckgo: HTTP {}", response.status()) })),
             )
-                .into_response()
+                .into_response();
         }
-        Err(error) => {
-            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error.to_string() }))).into_response()
-        }
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error.to_string() }))).into_response(),
     };
     let body = match response.text().await {
         Ok(body) => body,
-        Err(error) => {
-            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error.to_string() }))).into_response()
-        }
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error.to_string() }))).into_response(),
     };
     let results = parse_duckduckgo(&body);
     // DuckDuckGo answers a search it thinks is automated with an anomaly page instead of results.
     if results.is_empty() && (body.contains("anomaly-modal") || body.contains("bots use DuckDuckGo")) {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": "duckduckgo blocked the search request" })),
-        )
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "duckduckgo blocked the search request" })))
             .into_response();
     }
     Json(json!({
@@ -3699,17 +3543,14 @@ fn parse_duckduckgo(html: &str) -> Vec<Value> {
         } else {
             href.to_string()
         };
-        let title = block
-            .find('>')
-            .map(|start| element_text(&block[start + 1..]))
-            .unwrap_or_default();
+        let title = block.find('>').map(|start| element_text(&block[start + 1..])).unwrap_or_default();
 
         // The snippet follows the anchor.
         let after = &anchor[ends..];
         let content = after.find("result__snippet").and_then(|start| {
             after[start..]
                 .find('>')
-                .map(|open| element_text(&after[start + open + 1..].split("</a>").next().unwrap_or_default()))
+                .map(|open| element_text(after[start + open + 1..].split("</a>").next().unwrap_or_default()))
         });
 
         if !url.is_empty() {
@@ -3823,12 +3664,8 @@ fn split_frontmatter(text: &str) -> (HashMap<String, String>, String) {
 fn discover_skills(app: &App) -> Vec<Value> {
     let channel = opencode_local::channel::Channels::from_env().channel;
     let log_directory = app.blob_dir.parent().map(|data| data.join("log")).unwrap_or_default();
-    let mut data = builtins::skills(
-        flag_enabled(app, "opencode_api"),
-        VERSION,
-        &channel,
-        &log_directory.to_string_lossy(),
-    );
+    let mut data =
+        builtins::skills(flag_enabled(app, "opencode_api"), VERSION, &channel, &log_directory.to_string_lossy());
     let mut discovered = Vec::new();
     for root in skill_roots(app) {
         let Ok(entries) = std::fs::read_dir(&root) else { continue };
@@ -3867,10 +3704,7 @@ fn discover_skills(app: &App) -> Vec<Value> {
 async fn skill_file(State(app): State<Shared>, Path((skill, path)): Path<(String, String)>) -> Response {
     let path = path.trim_start_matches('/').to_string();
     if let Some(text) = builtins::skill_file(&skill, &path) {
-        return (
-            [(axum::http::header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-            text.as_bytes().to_vec(),
-        )
+        return ([(axum::http::header::CONTENT_TYPE, "text/markdown; charset=utf-8")], text.as_bytes().to_vec())
             .into_response();
     }
     let Some(root) = skill_roots(&app).into_iter().find(|root| root.join(&skill).is_dir()) else {
@@ -3944,43 +3778,26 @@ async fn pty_create(State(app): State<Shared>, Path(session): Path<String>, body
         return not_found("session");
     }
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
-    let command = input
-        .get("command")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| default_shell(&app));
+    let command =
+        input.get("command").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| default_shell(&app));
     let args: Vec<String> = input
         .get("args")
         .and_then(Value::as_array)
         .map(|args| args.iter().filter_map(|value| value.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    let cwd = input
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| app.directory.clone());
+    let cwd = input.get("cwd").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.directory.clone());
     let title = input.get("title").and_then(Value::as_str).unwrap_or("Terminal").to_string();
     let env: HashMap<String, String> = input
         .get("env")
         .and_then(Value::as_object)
         .map(|env| {
-            env.iter()
-                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
-                .collect()
+            env.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string()))).collect()
         })
         .unwrap_or_default();
-    let cols = input
-        .get("size")
-        .and_then(|size| size.get("cols"))
-        .and_then(Value::as_i64)
-        .unwrap_or(80)
-        .clamp(1, 500) as u16;
-    let rows = input
-        .get("size")
-        .and_then(|size| size.get("rows"))
-        .and_then(Value::as_i64)
-        .unwrap_or(24)
-        .clamp(1, 300) as u16;
+    let cols =
+        input.get("size").and_then(|size| size.get("cols")).and_then(Value::as_i64).unwrap_or(80).clamp(1, 500) as u16;
+    let rows =
+        input.get("size").and_then(|size| size.get("rows")).and_then(Value::as_i64).unwrap_or(24).clamp(1, 300) as u16;
 
     match start_pty(&app, &command, &args, &cwd, &title, &env, cols, rows, &session).await {
         Ok((_, info)) => Json(json!({ "data": info })).into_response(),
@@ -3989,6 +3806,7 @@ async fn pty_create(State(app): State<Shared>, Path(session): Path<String>, body
 }
 
 /// Starts a terminal and records it; the handle the caller gets is its id and `PersistentPtyInfo`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_pty(
     app: &Shared,
     command: &str,
@@ -4017,9 +3835,8 @@ pub(crate) async fn start_pty(
         "size": { "cols": cols, "rows": rows },
         "output": { "head": 0, "tail": 0 },
     });
-    let master = std::sync::Arc::new(std::sync::Mutex::new(
-        spawned.master.try_clone().map_err(|error| error.to_string())?,
-    ));
+    let master =
+        std::sync::Arc::new(std::sync::Mutex::new(spawned.master.try_clone().map_err(|error| error.to_string())?));
     let (output, _) = tokio::sync::broadcast::channel(256);
     let (events, _) = tokio::sync::broadcast::channel(64);
     let replay = std::sync::Arc::new(std::sync::Mutex::new(PtyReplay::default()));
@@ -4038,17 +3855,15 @@ pub(crate) async fn start_pty(
             generation: 0,
         },
     );
-    persist_pty(&app, &id);
-    if let Some(vault) = vault_client(&app).await {
-        if let Ok(file) = master.lock().unwrap_or_else(|poison| poison.into_inner()).try_clone() {
-            let _ = vault.handoff(&id, &info, session, std::os::fd::AsFd::as_fd(&file));
-        }
+    persist_pty(app, &id);
+    if let Some(vault) = vault_client(app).await
+        && let Ok(file) = master.lock().unwrap_or_else(|poison| poison.into_inner()).try_clone()
+    {
+        let _ = vault.handoff(&id, &info, session, std::os::fd::AsFd::as_fd(&file));
     }
     let _ = app.bus.send(opencode_core::event::pty_created(&app.sequencer, &app.directory, &pty_view(&info)));
     if !session.is_empty() {
-        let _ = app
-            .bus
-            .send(opencode_core::event::persistent_pty_added(&app.sequencer, session, &info));
+        let _ = app.bus.send(opencode_core::event::persistent_pty_added(&app.sequencer, session, &info));
     }
     let app2 = app.clone();
     let reader = id.clone();
@@ -4114,14 +3929,11 @@ async fn read_pty(
     };
     let _ = app.bus.send(opencode_core::event::pty_exited(&app.sequencer, &app.directory, &id, code as i64));
     if !session.is_empty() {
-        let _ = app
-            .bus
-            .send(opencode_core::event::persistent_pty_updated(&app.sequencer, &session, &info));
+        let _ = app.bus.send(opencode_core::event::persistent_pty_updated(&app.sequencer, &session, &info));
     }
     let end = replay.lock().map(|replay| replay.end()).unwrap_or(0);
-    let _ = events.send(
-        json!({ "type": "exited", "exitCode": code, "finalOffset": end, "exitedAt": now() as i64 }).to_string(),
-    );
+    let _ = events
+        .send(json!({ "type": "exited", "exitCode": code, "finalOffset": end, "exitedAt": now() as i64 }).to_string());
 }
 
 /// Drops CSI and OSC escapes, and the carriage returns of a PTY's line discipline.
@@ -4211,12 +4023,7 @@ fn screen_text(text: &str, cols: usize, rows: usize) -> String {
 /// `GET /api/experimental/persistent-pty/{id}`.
 async fn pty_get(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
     restore_vault(&app).await;
-    let info = app
-        .ptys
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&pty)
-        .map(|record| record.info.clone());
+    let info = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).get(&pty).map(|record| record.info.clone());
     match info {
         Some(info) => Json(json!({ "data": info })).into_response(),
         None => match persisted_pty(&app, &pty) {
@@ -4231,30 +4038,26 @@ async fn pty_update(State(app): State<Shared>, Path(pty): Path<String>, body: Op
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
     let Some(record) = ptys.get_mut(&pty) else { return not_found("terminal") };
-    if let Some(size) = input.get("size") {
-        if let (Some(cols), Some(rows)) = (size.get("cols").and_then(Value::as_i64), size.get("rows").and_then(Value::as_i64)) {
-            record.info["size"] = json!({ "cols": cols, "rows": rows });
-        }
+    if let Some(size) = input.get("size")
+        && let (Some(cols), Some(rows)) =
+            (size.get("cols").and_then(Value::as_i64), size.get("rows").and_then(Value::as_i64))
+    {
+        record.info["size"] = json!({ "cols": cols, "rows": rows });
     }
     if let Some(title) = input.get("title") {
         record.info["userTitle"] = if title.is_null() { Value::Null } else { title.clone() };
     }
-    if let (Some(cols), Some(rows)) = (
-        record.info["size"]["cols"].as_u64(),
-        record.info["size"]["rows"].as_u64(),
-    ) {
-        if let Ok(master) = record.master.lock() {
-            set_winsize(&master, cols as u16, rows as u16);
-        }
+    if let (Some(cols), Some(rows)) = (record.info["size"]["cols"].as_u64(), record.info["size"]["rows"].as_u64())
+        && let Ok(master) = record.master.lock()
+    {
+        set_winsize(&master, cols as u16, rows as u16);
     }
     let info = record.info.clone();
     let session = record.session.clone();
     drop(ptys);
     let _ = app.bus.send(opencode_core::event::pty_updated(&app.sequencer, &app.directory, &pty_view(&info)));
     if !session.is_empty() {
-        let _ = app
-            .bus
-            .send(opencode_core::event::persistent_pty_updated(&app.sequencer, &session, &info));
+        let _ = app.bus.send(opencode_core::event::persistent_pty_updated(&app.sequencer, &session, &info));
     }
     Json(json!({ "data": info })).into_response()
 }
@@ -4282,9 +4085,7 @@ async fn pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> Statu
     }
     let _ = app.bus.send(opencode_core::event::pty_deleted(&app.sequencer, &app.directory, &pty));
     if !record.session.is_empty() {
-        let _ = app
-            .bus
-            .send(opencode_core::event::persistent_pty_removed(&app.sequencer, &record.session, &pty));
+        let _ = app.bus.send(opencode_core::event::persistent_pty_removed(&app.sequencer, &record.session, &pty));
     }
     StatusCode::NO_CONTENT
 }
@@ -4309,10 +4110,10 @@ async fn fs_write(
     };
     let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
     let file = resolve_path(&directory, path);
-    if let Some(parent) = file.parent() {
-        if let Err(error) = tokio::fs::create_dir_all(parent).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
-        }
+    if let Some(parent) = file.parent()
+        && let Err(error) = tokio::fs::create_dir_all(parent).await
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
     }
     if let Err(error) = tokio::fs::write(&file, &body).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
@@ -4327,15 +4128,15 @@ async fn fs_write(
 /// `path` relative to `directory`, or absolute when it already is.
 fn resolve_path(directory: &str, path: &str) -> std::path::PathBuf {
     let candidate = std::path::Path::new(path);
-    if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        std::path::Path::new(directory).join(candidate)
-    }
+    if candidate.is_absolute() { candidate.to_path_buf() } else { std::path::Path::new(directory).join(candidate) }
 }
 
 /// `POST /api/experimental/fs/watch`: starts an inotify watch that publishes `filesystem.changed` for what it sees.
-async fn fs_watch(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>, body: Option<Json<Value>>) -> Response {
+async fn fs_watch(
+    State(app): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(path) = input.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path is required" }))).into_response();
@@ -4362,15 +4163,16 @@ async fn fs_watch(State(app): State<Shared>, Query(query): Query<HashMap<String,
         };
         let Some(app) = weak.upgrade() else { return };
         for path in event.paths {
-            let file = path.strip_prefix(std::path::Path::new(&location)).map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            let file = path
+                .strip_prefix(std::path::Path::new(&location))
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
             let _ = app.bus.send(opencode_core::event::filesystem_changed(&app.sequencer, &location, &file, kind));
         }
     });
     let mut watcher = match watcher {
         Ok(watcher) => watcher,
-        Err(error) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": error.to_string() }))).into_response()
-        }
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error.to_string() }))).into_response(),
     };
     let mode = if target.is_dir() { notify::RecursiveMode::Recursive } else { notify::RecursiveMode::NonRecursive };
     if let Err(error) = watcher.watch(&target, mode) {
@@ -4381,7 +4183,11 @@ async fn fs_watch(State(app): State<Shared>, Query(query): Query<HashMap<String,
 }
 
 /// `DELETE /api/experimental/fs/watch`: stops the watch for `path`.
-async fn fs_unwatch(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>, body: Option<Json<Value>>) -> Response {
+async fn fs_unwatch(
+    State(app): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(path) = input.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path is required" }))).into_response();
@@ -4482,21 +4288,19 @@ async fn blob_create(
     }
     let id = blob_id(&body);
     let content = app.blob_dir.join(&id);
-    if !content.exists() {
-        if let Err(error) = tokio::fs::write(&content, &body).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
-        }
+    if !content.exists()
+        && let Err(error) = tokio::fs::write(&content, &body).await
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response();
     }
     let meta_path = app.blob_dir.join(format!("{id}.json"));
-    let existing = tokio::fs::read(&meta_path)
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let created = existing
-        .as_ref()
-        .and_then(|meta| meta["created"].as_f64())
-        .unwrap_or_else(now);
-    let name = query.get("name").cloned().or_else(|| existing.as_ref().and_then(|meta| meta["name"].as_str().map(str::to_string)));
+    let existing =
+        tokio::fs::read(&meta_path).await.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let created = existing.as_ref().and_then(|meta| meta["created"].as_f64()).unwrap_or_else(now);
+    let name = query
+        .get("name")
+        .cloned()
+        .or_else(|| existing.as_ref().and_then(|meta| meta["name"].as_str().map(str::to_string)));
     let mime = existing
         .as_ref()
         .and_then(|meta| meta["mime"].as_str().map(str::to_string))
@@ -4526,10 +4330,10 @@ async fn blob_list(State(app): State<Shared>, Query(query): Query<HashMap<String
             if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(bytes) = tokio::fs::read(&path).await {
-                if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
-                    metas.push(meta);
-                }
+            if let Ok(bytes) = tokio::fs::read(&path).await
+                && let Ok(meta) = serde_json::from_slice::<Value>(&bytes)
+            {
+                metas.push(meta);
             }
         }
     }
@@ -4544,15 +4348,15 @@ async fn blob_list(State(app): State<Shared>, Query(query): Query<HashMap<String
     let end = (start + limit).min(metas.len());
     let data: Vec<Value> = metas[start..end].iter().map(blob_info).collect();
     let mut cursor = json!({});
-    if start > 0 {
-        if let Some(first) = metas.get(start) {
-            cursor["previous"] = first["id"].clone();
-        }
+    if start > 0
+        && let Some(first) = metas.get(start)
+    {
+        cursor["previous"] = first["id"].clone();
     }
-    if end < metas.len() {
-        if let Some(last) = metas.get(end - 1) {
-            cursor["next"] = last["id"].clone();
-        }
+    if end < metas.len()
+        && let Some(last) = metas.get(end - 1)
+    {
+        cursor["next"] = last["id"].clone();
     }
     Json(json!({ "data": data, "cursor": cursor }))
 }
@@ -4677,11 +4481,8 @@ async fn compact(
 ) {
     let _ = app.bus.send(opencode_core::event::compaction_started(&app.sequencer, &session, "manual"));
     let conversation = app.store.conversation(&session).await;
-    let transcript: String = conversation
-        .iter()
-        .map(|(role, text)| format!("{role}: {text}"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let transcript: String =
+        conversation.iter().map(|(role, text)| format!("{role}: {text}")).collect::<Vec<_>>().join("\n\n");
     let messages = vec![
         json!({
             "role": "system",
@@ -4714,7 +4515,12 @@ async fn compact(
         }
         Err(error) => {
             let message_text = error.to_string();
-            let _ = app.bus.send(opencode_core::event::compaction_failed(&app.sequencer, &session, "manual", &message_text));
+            let _ = app.bus.send(opencode_core::event::compaction_failed(
+                &app.sequencer,
+                &session,
+                "manual",
+                &message_text,
+            ));
             app.store.finish_compaction(&session, &message, "", Some(&message_text)).await;
         }
     }
@@ -4825,7 +4631,7 @@ async fn automation_create(State(app): State<Shared>, body: Option<Json<Value>>)
         Some("every") => match trigger["every"].as_str().and_then(parse_duration) {
             Some(every) => Some(every),
             None => {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "every must be a duration" }))).into_response()
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "every must be a duration" }))).into_response();
             }
         },
         Some("at") => match trigger["at"].as_str().and_then(parse_delay) {
@@ -4835,15 +4641,12 @@ async fn automation_create(State(app): State<Shared>, body: Option<Json<Value>>)
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "at must be a delay such as \"in 30 seconds\"" })),
                 )
-                    .into_response()
+                    .into_response();
             }
         },
         Some(kind) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("{kind} triggers are not supported") })),
-            )
-                .into_response()
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{kind} triggers are not supported") })))
+                .into_response();
         }
         None => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "trigger.type is required" }))).into_response(),
     };
@@ -4870,14 +4673,15 @@ async fn automation_create(State(app): State<Shared>, body: Option<Json<Value>>)
                 json!({ "type": "prompt", "prompt": action["prompt"], "to": to })
             }
             Some("code") => {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "code actions are not supported" }))).into_response()
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "code actions are not supported" })))
+                    .into_response();
             }
             _ => {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "action must be a shell command or a prompt" })),
                 )
-                    .into_response()
+                    .into_response();
             }
         },
         None => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "action is required" }))).into_response(),
@@ -4904,10 +4708,7 @@ async fn automation_create(State(app): State<Shared>, body: Option<Json<Value>>)
         "lastOutput": Value::Null,
         "time": { "created": now, "updated": now },
     });
-    app.automations
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(id.clone(), info.clone());
+    app.automations.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), info.clone());
     persist_automations(&app);
     let app2 = app.clone();
     tokio::spawn(async move {
@@ -4934,12 +4735,7 @@ async fn automation_list(State(app): State<Shared>, Query(query): Query<HashMap<
 
 /// `GET /api/experimental/automation/{id}`.
 async fn automation_get(State(app): State<Shared>, Path(automation): Path<String>) -> Response {
-    let info = app
-        .automations
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&automation)
-        .cloned();
+    let info = app.automations.lock().unwrap_or_else(|poison| poison.into_inner()).get(&automation).cloned();
     match info {
         Some(info) => Json(json!({ "data": info })).into_response(),
         None => not_found("automation"),
@@ -5019,20 +4815,13 @@ async fn fire_automation(app: &Shared, info: &Value) -> (String, Option<String>)
             let prompt = info["action"]["prompt"].as_str().unwrap_or_default().to_string();
             let user = opencode_core::message::Message::user(prompt);
             let _ = app.store.append(session, user).await;
-            let assistant = opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
+            let assistant =
+                opencode_core::message::Message::assistant(json!({ "id": model.id, "providerID": provider.id }));
             let assistant_id = assistant.id().to_string();
             let _ = app.store.append(session, assistant).await;
             let (cancel, receiver) = tokio::sync::watch::channel(false);
             app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).insert(session.to_string(), cancel);
-            crate::turn::run(
-                app.clone(),
-                session.to_string(),
-                provider,
-                model,
-                receiver,
-                assistant_id,
-            )
-            .await;
+            crate::turn::run(app.clone(), session.to_string(), provider, model, receiver, assistant_id).await;
             let conversation = app.store.conversation(session).await;
             let text = conversation.last().map(|(_, text)| text.clone()).unwrap_or_default();
             if text.contains("[provider error]") {
@@ -5107,7 +4896,9 @@ async fn session_synthetic(State(app): State<Shared>, Path(id): Path<String>, bo
         .map(str::to_string)
         .unwrap_or_else(|| opencode_core::session::id("msg"));
 
-    if let Err(error) = spawn_synthetic(&app, &id, &message_id, text.clone(), description.clone(), metadata.clone()).await {
+    if let Err(error) =
+        spawn_synthetic(&app, &id, &message_id, text.clone(), description.clone(), metadata.clone()).await
+    {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
     }
 
@@ -5202,7 +4993,8 @@ async fn session_goal_command(app: &Shared, session: &str, text: &str) -> Respon
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No goal is set." }))).into_response();
             };
             if goal["status"] != json!("paused") {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No paused goal to resume." }))).into_response();
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No paused goal to resume." })))
+                    .into_response();
             }
             goal["status"] = json!("active");
             goal["reason"] = Value::Null;
@@ -5216,7 +5008,9 @@ async fn session_goal_command(app: &Shared, session: &str, text: &str) -> Respon
         );
         let id = opencode_core::session::id("msg");
         let metadata = json!({ "source": "goal" });
-        if let Err(error) = spawn_synthetic(app, session, &id, text, Some("Goal resumed".to_string()), Some(metadata)).await {
+        if let Err(error) =
+            spawn_synthetic(app, session, &id, text, Some("Goal resumed".to_string()), Some(metadata)).await
+        {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
         }
         spawn_goal_loop(app, session);
@@ -5237,7 +5031,9 @@ async fn session_goal_command(app: &Shared, session: &str, text: &str) -> Respon
             .unwrap_or_else(|| "No goal is set.".to_string());
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("{state} Usage: /goal <objective>, /goal pause, /goal resume, /goal clear") })),
+            Json(
+                json!({ "error": format!("{state} Usage: /goal <objective>, /goal pause, /goal resume, /goal clear") }),
+            ),
         )
             .into_response();
     }
@@ -5251,17 +5047,15 @@ async fn session_goal_command(app: &Shared, session: &str, text: &str) -> Respon
         "createdAt": now(),
         "updatedAt": now(),
     });
-    app.goals
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(session.to_string(), goal);
+    app.goals.lock().unwrap_or_else(|poison| poison.into_inner()).insert(session.to_string(), goal);
     persist_goals(app);
     let text = format!(
         "Objective: {argument}\n\nWork until the objective is met. Inspect the current state, take the next concrete step, and verify the result before continuing."
     );
     let id = opencode_core::session::id("msg");
     let metadata = json!({ "source": "goal" });
-    if let Err(error) = spawn_synthetic(app, session, &id, text, Some("Goal started".to_string()), Some(metadata)).await {
+    if let Err(error) = spawn_synthetic(app, session, &id, text, Some("Goal started".to_string()), Some(metadata)).await
+    {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
     }
     spawn_goal_loop(app, session);
@@ -5379,15 +5173,10 @@ async fn session_command(State(app): State<Shared>, Path(id): Path<String>, body
         drop(mcp);
         let prompt = match expanded {
             Ok(result) => mcp_prompt_text(&result),
-            Err(error) => {
-                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response()
-            }
+            Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
         };
         if prompt.trim().is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "the MCP prompt returned no text" })),
-            )
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "the MCP prompt returned no text" })))
                 .into_response();
         }
         return start_command_turn(&app, &id, prompt).await;
@@ -5401,9 +5190,7 @@ async fn session_command(State(app): State<Shared>, Path(id): Path<String>, body
             None => return not_found("command"),
         },
     };
-    let prompt = template
-        .replace("${path}", &directory)
-        .replace("$ARGUMENTS", arguments);
+    let prompt = template.replace("${path}", &directory).replace("$ARGUMENTS", arguments);
     if prompt.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "the command is empty" }))).into_response();
     }
@@ -5413,7 +5200,8 @@ async fn session_command(State(app): State<Shared>, Path(id): Path<String>, body
 /// `POST /api/session/{id}/move`: moves the session to another directory.
 async fn session_move(State(app): State<Shared>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
-    let Some(directory) = input.get("directory").and_then(Value::as_str).filter(|directory| !directory.is_empty()) else {
+    let Some(directory) = input.get("directory").and_then(Value::as_str).filter(|directory| !directory.is_empty())
+    else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "directory is required" }))).into_response();
     };
     if !std::path::Path::new(directory).is_dir() {
@@ -5441,20 +5229,17 @@ async fn session_shell(State(app): State<Shared>, Path(id): Path<String>, body: 
         return not_found("session");
     }
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
-    let Some(command) = input.get("command").and_then(Value::as_str).filter(|command| !command.trim().is_empty()) else {
+    let Some(command) = input.get("command").and_then(Value::as_str).filter(|command| !command.trim().is_empty())
+    else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "command is required" }))).into_response();
     };
     let directory = session_directory(&app, &id).await.unwrap_or_else(|| app.directory.clone());
     let started = crate::start_shell(&app, command, &directory, None, json!({ "sessionID": id })).await;
     let (shell_id, info, done) = match started {
         Ok(started) => started,
-        Err(error) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response()
-        }
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
     };
-    let _ = app.store
-        .append(&id, opencode_core::message::Message::shell(shell_id.clone(), &info))
-        .await;
+    let _ = app.store.append(&id, opencode_core::message::Message::shell(shell_id.clone(), &info)).await;
     let _ = app.bus.send(opencode_core::event::session_shell_started(&app.sequencer, &id, &info));
 
     let _exit = done.await.ok().flatten();
@@ -5488,10 +5273,7 @@ fn mcp_prompt_arguments(definition: Option<&Value>, text: &str) -> Value {
     let name = definition
         .and_then(|definition| definition["arguments"].as_array())
         .and_then(|arguments| {
-            arguments
-                .iter()
-                .find(|argument| argument["required"] == json!(true))
-                .or_else(|| arguments.first())
+            arguments.iter().find(|argument| argument["required"] == json!(true)).or_else(|| arguments.first())
         })
         .and_then(|argument| argument["name"].as_str());
     match name {
@@ -5510,11 +5292,7 @@ fn mcp_prompt_text(result: &Value) -> String {
     result["messages"]
         .as_array()
         .map(|messages| {
-            messages
-                .iter()
-                .filter_map(|message| message["content"]["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n")
+            messages.iter().filter_map(|message| message["content"]["text"].as_str()).collect::<Vec<_>>().join("\n\n")
         })
         .unwrap_or_default()
 }
@@ -5570,10 +5348,10 @@ async fn pty_connect_token(State(app): State<Shared>, Path(pty): Path<String>) -
     }
     let ticket = opencode_core::session::id("tkt");
     let expires_in = 300i64;
-    app.pty_tickets.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
-        ticket.clone(),
-        (pty.clone(), now() + (expires_in as f64) * 1000.0),
-    );
+    app.pty_tickets
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(ticket.clone(), (pty.clone(), now() + (expires_in as f64) * 1000.0));
     Json(json!({ "data": { "ticket": ticket, "expires_in": expires_in } })).into_response()
 }
 
@@ -5633,11 +5411,8 @@ async fn api_pty_list(State(app): State<Shared>) -> Json<Value> {
 /// `POST /api/pty`: starts a terminal that no session owns.
 async fn api_pty_create(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
-    let command = input
-        .get("command")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| default_shell(&app));
+    let command =
+        input.get("command").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| default_shell(&app));
     let args: Vec<String> = input
         .get("args")
         .and_then(Value::as_array)
@@ -5649,13 +5424,13 @@ async fn api_pty_create(State(app): State<Shared>, body: Option<Json<Value>>) ->
         .get("env")
         .and_then(Value::as_object)
         .map(|env| {
-            env.iter()
-                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
-                .collect()
+            env.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string()))).collect()
         })
         .unwrap_or_default();
     match start_pty(&app, &command, &args, &cwd, &title, &env, 80, 24, "").await {
-        Ok((_, info)) => Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&info) })).into_response(),
+        Ok((_, info)) => {
+            Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&info) })).into_response()
+        }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
     }
 }
@@ -5663,16 +5438,16 @@ async fn api_pty_create(State(app): State<Shared>, body: Option<Json<Value>>) ->
 /// `PtyGetOutput`.
 async fn api_pty_get(State(app): State<Shared>, Path(pty): Path<String>) -> Response {
     restore_vault(&app).await;
-    let info = app
-        .ptys
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&pty)
-        .map(|record| record.info.clone());
+    let info = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).get(&pty).map(|record| record.info.clone());
     match info {
-        Some(info) => Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&info) })).into_response(),
+        Some(info) => {
+            Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&info) })).into_response()
+        }
         None => match persisted_pty(&app, &pty) {
-            Some(document) => Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&document["info"]) })).into_response(),
+            Some(document) => {
+                Json(json!({ "location": { "directory": app.directory }, "data": pty_view(&document["info"]) }))
+                    .into_response()
+            }
             None => not_found("terminal"),
         },
     }
@@ -5712,9 +5487,7 @@ async fn api_pty_remove(State(app): State<Shared>, Path(pty): Path<String>) -> S
     }
     let _ = app.bus.send(opencode_core::event::pty_deleted(&app.sequencer, &app.directory, &pty));
     if !record.session.is_empty() {
-        let _ = app
-            .bus
-            .send(opencode_core::event::persistent_pty_removed(&app.sequencer, &record.session, &pty));
+        let _ = app.bus.send(opencode_core::event::persistent_pty_removed(&app.sequencer, &record.session, &pty));
     }
     StatusCode::NO_CONTENT
 }
@@ -5726,10 +5499,10 @@ async fn api_pty_token(State(app): State<Shared>, Path(pty): Path<String>) -> Re
     }
     let ticket = opencode_core::session::id("tkt");
     let expires_in = 300i64;
-    app.pty_tickets.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
-        ticket.clone(),
-        (pty.clone(), now() + (expires_in as f64) * 1000.0),
-    );
+    app.pty_tickets
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(ticket.clone(), (pty.clone(), now() + (expires_in as f64) * 1000.0));
     Json(json!({
         "location": { "directory": app.directory },
         "data": { "ticket": ticket, "expires_in": expires_in },
@@ -5768,10 +5541,7 @@ async fn session_snapshots(State(app): State<Shared>, Path(id): Path<String>) ->
 }
 
 /// `GET /api/session/{id}/snapshot/{snapshot}`: one snapshot, transcript included.
-async fn session_snapshot_get(
-    State(app): State<Shared>,
-    Path((id, snapshot)): Path<(String, String)>,
-) -> Response {
+async fn session_snapshot_get(State(app): State<Shared>, Path((id, snapshot)): Path<(String, String)>) -> Response {
     match app.store.snapshot_get(&id, &snapshot).await {
         Some(mut value) => {
             if let Some(files) = workspace::files(&app.snapshot_dir, &snapshot) {
@@ -5784,10 +5554,7 @@ async fn session_snapshot_get(
 }
 
 /// `POST /api/session/{id}/snapshot/{snapshot}/restore`: replaces the transcript with the snapshot's copy.
-async fn session_snapshot_restore(
-    State(app): State<Shared>,
-    Path((id, snapshot)): Path<(String, String)>,
-) -> Response {
+async fn session_snapshot_restore(State(app): State<Shared>, Path((id, snapshot)): Path<(String, String)>) -> Response {
     match app.store.snapshot_restore(&id, &snapshot).await {
         Ok(Some(_)) => {
             let root = std::path::PathBuf::from(&app.directory);
@@ -5835,7 +5602,11 @@ async fn session_forms(State(app): State<Shared>, Path(session): Path<String>) -
 }
 
 /// `POST /api/session/{id}/form`: creates a pending form and publishes `form.created`.
-async fn session_form_create(State(app): State<Shared>, Path(session): Path<String>, body: Option<Json<Value>>) -> Response {
+async fn session_form_create(
+    State(app): State<Shared>,
+    Path(session): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(title) = input.get("title").and_then(Value::as_str).filter(|title| !title.trim().is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "title is required" }))).into_response();
@@ -5857,10 +5628,7 @@ async fn session_form_create(State(app): State<Shared>, Path(session): Path<Stri
     });
     let mut doc = info.clone();
     doc["state"] = json!({ "status": "pending" });
-    app.forms
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(id, doc);
+    app.forms.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id, doc);
     let _ = app.bus.send(opencode_core::event::form_created(&app.sequencer, &session, &info));
     Json(json!({ "data": info })).into_response()
 }
@@ -5915,7 +5683,11 @@ fn permission_request(doc: &Value) -> Value {
 }
 
 /// `POST /api/session/{id}/permission`: records a permission request and returns its effect.
-async fn permission_create(State(app): State<Shared>, Path(session): Path<String>, body: Option<Json<Value>>) -> Response {
+async fn permission_create(
+    State(app): State<Shared>,
+    Path(session): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(action) = input.get("action").and_then(Value::as_str).filter(|action| !action.is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "action is required" }))).into_response();
@@ -5943,29 +5715,15 @@ async fn permission_create(State(app): State<Shared>, Path(session): Path<String
     }
     let mut doc = request.clone();
     doc["effect"] = json!("ask");
-    app.permission_requests
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(id.clone(), doc);
-    let _ = app.bus.send(opencode_core::event::permission_asked(
-        &app.sequencer,
-        &session,
-        &id,
-        action,
-        &resources,
-        None,
-    ));
+    app.permission_requests.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), doc);
+    let _ =
+        app.bus.send(opencode_core::event::permission_asked(&app.sequencer, &session, &id, action, &resources, None));
     Json(json!({ "data": { "id": id, "effect": "ask" } })).into_response()
 }
 
 /// `PermissionGetOutput`: one recorded permission request.
 async fn permission_get(State(app): State<Shared>, Path((_session, request)): Path<(String, String)>) -> Response {
-    let doc = app
-        .permission_requests
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&request)
-        .cloned();
+    let doc = app.permission_requests.lock().unwrap_or_else(|poison| poison.into_inner()).get(&request).cloned();
     match doc {
         Some(doc) => Json(json!({ "data": permission_request(&doc) })).into_response(),
         None => not_found("permission request"),
@@ -6076,11 +5834,8 @@ async fn integration_connect_key(
     let Some(key) = input.get("key").and_then(Value::as_str).filter(|key| !key.is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "key is required" }))).into_response();
     };
-    let label = input
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{integration} key"));
+    let label =
+        input.get("label").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("{integration} key"));
     let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
     for entry in credentials.iter_mut() {
         if entry["integrationID"] == json!(integration) {
@@ -6104,10 +5859,7 @@ async fn integration_connect_external(State(app): State<Shared>, Path(integratio
     if integration_provider(&app, &integration).is_none() {
         return not_found("integration");
     }
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": "this integration has no external connection method" })),
-    )
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": "this integration has no external connection method" })))
         .into_response()
 }
 
@@ -6132,17 +5884,11 @@ async fn integration_oauth_connect(
 
     let (server_url, oauth_cfg, www_auth, server_name) = if let Some((name, server, www)) = mcp_server {
         let Some(url) = server.url.clone() else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "local MCP server has no OAuth URL" })),
-            )
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "local MCP server has no OAuth URL" })))
                 .into_response();
         };
         if !server.oauth.enabled {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "oauth is disabled for this MCP server" })),
-            )
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "oauth is disabled for this MCP server" })))
                 .into_response();
         }
         (url, server.oauth, www, Some(name))
@@ -6185,25 +5931,21 @@ async fn integration_oauth_connect(
     // Ephemeral loopback listener so browser redirects finish automatically in `auto` mode.
     let loopback = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.ok();
     let redirect_uri = oauth_cfg.redirect_uri.clone().unwrap_or_else(|| {
-        if let Some(listener) = &loopback {
-            if let Ok(addr) = listener.local_addr() {
-                return format!("http://127.0.0.1:{}/callback", addr.port());
-            }
+        if let Some(listener) = &loopback
+            && let Ok(addr) = listener.local_addr()
+        {
+            return format!("http://127.0.0.1:{}/callback", addr.port());
         }
         "http://127.0.0.1/callback".to_string()
     });
 
-    let discovery = match opencode_core::mcp::oauth::discover_oauth(
-        Some(&app.http),
-        &server_url,
-        &oauth_cfg,
-        www_auth.as_deref(),
-    )
-    .await
-    {
-        Ok(discovery) => discovery,
-        Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
-    };
+    let discovery =
+        match opencode_core::mcp::oauth::discover_oauth(Some(&app.http), &server_url, &oauth_cfg, www_auth.as_deref())
+            .await
+        {
+            Ok(discovery) => discovery,
+            Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+        };
 
     let (client_id, client_secret) = match opencode_core::mcp::oauth::register_client(
         Some(&app.http),
@@ -6245,10 +5987,7 @@ async fn integration_oauth_connect(
         expires,
         label,
     };
-    app.oauth_attempts
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(attempt_id.clone(), attempt);
+    app.oauth_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).insert(attempt_id.clone(), attempt);
     persist_oauth_attempts(&app);
 
     if let Some(listener) = loopback {
@@ -6275,14 +6014,9 @@ async fn integration_oauth_connect(
                     Err(error) => (StatusCode::BAD_GATEWAY, error).into_response(),
                 }
             }
-            let cb_router = Router::new()
-                .route("/callback", get(callback))
-                .with_state((app_bg, attempt_bg, expected_state));
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(600),
-                axum::serve(listener, cb_router),
-            )
-            .await;
+            let cb_router =
+                Router::new().route("/callback", get(callback)).with_state((app_bg, attempt_bg, expected_state));
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(600), axum::serve(listener, cb_router)).await;
         });
     }
 
@@ -6310,11 +6044,7 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
         .cloned()
         .ok_or_else(|| "oauth attempt not found".to_string())?;
     if now() > attempt.expires {
-        if let Some(entry) = app
-            .oauth_attempts
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get_mut(attempt_id)
+        if let Some(entry) = app.oauth_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(attempt_id)
         {
             entry.status = "expired".to_string();
         }
@@ -6335,11 +6065,8 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
     {
         Ok(tokens) => tokens,
         Err(error) => {
-            if let Some(entry) = app
-                .oauth_attempts
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .get_mut(attempt_id)
+            if let Some(entry) =
+                app.oauth_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(attempt_id)
             {
                 entry.status = "failed".to_string();
                 entry.error = Some(error.clone());
@@ -6349,10 +6076,7 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
         }
     };
 
-    let label = attempt
-        .label
-        .clone()
-        .unwrap_or_else(|| format!("{} oauth", attempt.integration));
+    let label = attempt.label.clone().unwrap_or_else(|| format!("{} oauth", attempt.integration));
     {
         let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
         for entry in credentials.iter_mut() {
@@ -6396,12 +6120,7 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
         }
     }
 
-    if let Some(entry) = app
-        .oauth_attempts
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get_mut(attempt_id)
-    {
+    if let Some(entry) = app.oauth_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(attempt_id) {
         entry.status = "complete".to_string();
         entry.error = None;
     }
@@ -6494,14 +6213,21 @@ async fn integration_command_connect(
 ) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(method_id) = input.get("methodID").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "_tag": "InvalidRequestError", "field": "methodID", "message": "methodID is required" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "_tag": "InvalidRequestError", "field": "methodID", "message": "methodID is required" })),
+        )
+            .into_response();
     };
-    let Some(entry) = integration_entries(&app).await.into_iter().find(|entry| entry["id"] == json!(integration)) else {
+    let Some(entry) = integration_entries(&app).await.into_iter().find(|entry| entry["id"] == json!(integration))
+    else {
         return (StatusCode::NOT_FOUND, Json(json!({ "_tag": "IntegrationNotFoundError", "integrationID": integration, "message": format!("Integration not found: {integration}") }))).into_response();
     };
     let command = entry["methods"]
         .as_array()
-        .and_then(|methods| methods.iter().find(|method| method["type"] == json!("command") && method["id"] == json!(method_id)))
+        .and_then(|methods| {
+            methods.iter().find(|method| method["type"] == json!("command") && method["id"] == json!(method_id))
+        })
         .and_then(|method| method["command"].as_array())
         .map(|parts| parts.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
         .filter(|parts| !parts.is_empty());
@@ -6518,20 +6244,17 @@ async fn integration_command_connect(
     let expires = created + 600_000.0;
     let label = input.get("label").and_then(Value::as_str).map(str::to_string);
     let (cancel, mut cancel_rx) = tokio::sync::watch::channel(false);
-    app.command_attempts
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(
-            attempt_id.clone(),
-            CommandAttempt {
-                integration: integration.clone(),
-                status: "pending".to_string(),
-                message: None,
-                created,
-                expires,
-                cancel,
-            },
-        );
+    app.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+        attempt_id.clone(),
+        CommandAttempt {
+            integration: integration.clone(),
+            status: "pending".to_string(),
+            message: None,
+            created,
+            expires,
+            cancel,
+        },
+    );
 
     let app_bg = app.clone();
     let attempt_bg = attempt_id.clone();
@@ -6548,11 +6271,12 @@ async fn integration_command_connect(
         let mut child = match child_cmd.spawn() {
             Ok(child) => child,
             Err(error) => {
-                if let Some(entry) = app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg) {
-                    if entry.status == "pending" {
-                        entry.status = "failed".to_string();
-                        entry.message = Some(error.to_string());
-                    }
+                if let Some(entry) =
+                    app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg)
+                    && entry.status == "pending"
+                {
+                    entry.status = "failed".to_string();
+                    entry.message = Some(error.to_string());
                 }
                 return;
             }
@@ -6583,11 +6307,10 @@ async fn integration_command_connect(
             _ = tokio::time::sleep(std::time::Duration::from_secs(600)) => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
-                if let Some(entry) = app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg) {
-                    if entry.status == "pending" {
+                if let Some(entry) = app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg)
+                    && entry.status == "pending" {
                         entry.status = "expired".to_string();
                     }
-                }
                 None
             }
         };
@@ -6602,11 +6325,12 @@ async fn integration_command_connect(
             Ok(exit) if exit.success() => {
                 let token = stdout.trim();
                 if token.is_empty() {
-                    if let Some(entry) = app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg) {
-                        if entry.status == "pending" {
-                            entry.status = "failed".to_string();
-                            entry.message = Some("Authentication command returned no credential".to_string());
-                        }
+                    if let Some(entry) =
+                        app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg)
+                        && entry.status == "pending"
+                    {
+                        entry.status = "failed".to_string();
+                        entry.message = Some("Authentication command returned no credential".to_string());
                     }
                     return;
                 }
@@ -6636,11 +6360,12 @@ async fn integration_command_connect(
                     }));
                 }
                 persist_credentials(&app_bg);
-                if let Some(entry) = app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg) {
-                    if entry.status == "pending" {
-                        entry.status = "complete".to_string();
-                        entry.message = None;
-                    }
+                if let Some(entry) =
+                    app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg)
+                    && entry.status == "pending"
+                {
+                    entry.status = "complete".to_string();
+                    entry.message = None;
                 }
             }
             Ok(exit) => {
@@ -6650,19 +6375,21 @@ async fn integration_command_connect(
                 } else {
                     stderr.trim().to_string()
                 };
-                if let Some(entry) = app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg) {
-                    if entry.status == "pending" {
-                        entry.status = "failed".to_string();
-                        entry.message = Some(message);
-                    }
+                if let Some(entry) =
+                    app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg)
+                    && entry.status == "pending"
+                {
+                    entry.status = "failed".to_string();
+                    entry.message = Some(message);
                 }
             }
             Err(error) => {
-                if let Some(entry) = app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg) {
-                    if entry.status == "pending" {
-                        entry.status = "failed".to_string();
-                        entry.message = Some(error.to_string());
-                    }
+                if let Some(entry) =
+                    app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg)
+                    && entry.status == "pending"
+                {
+                    entry.status = "failed".to_string();
+                    entry.message = Some(error.to_string());
                 }
             }
         }
@@ -6728,11 +6455,12 @@ async fn integration_command_cancel(
     Path((integration, attempt_id)): Path<(String, String)>,
 ) -> StatusCode {
     let mut attempts = app.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(attempt) = attempts.get(&attempt_id) {
-        if attempt.integration == integration && attempt.status == "pending" {
-            let _ = attempt.cancel.send(true);
-            attempts.remove(&attempt_id);
-        }
+    if let Some(attempt) = attempts.get(&attempt_id)
+        && attempt.integration == integration
+        && attempt.status == "pending"
+    {
+        let _ = attempt.cancel.send(true);
+        attempts.remove(&attempt_id);
     }
     StatusCode::NO_CONTENT
 }
@@ -6814,10 +6542,7 @@ async fn session_stats(State(app): State<Shared>, Query(query): Query<HashMap<St
         streak = streak.max(run);
         previous = Some(date.clone());
     }
-    let activity: Vec<Value> = activity
-        .iter()
-        .map(|(date, steps)| json!({ "date": date, "steps": steps }))
-        .collect();
+    let activity: Vec<Value> = activity.iter().map(|(date, steps)| json!({ "date": date, "steps": steps })).collect();
     let models: Vec<Value> = models.into_values().collect();
 
     Json(json!({
@@ -6939,12 +6664,7 @@ async fn instructions_put(
 ) -> StatusCode {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let value = input.get("value").cloned().unwrap_or(Value::Null);
-    app.instructions
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .entry(session)
-        .or_default()
-        .insert(key, value);
+    app.instructions.lock().unwrap_or_else(|poison| poison.into_inner()).entry(session).or_default().insert(key, value);
     StatusCode::NO_CONTENT
 }
 
@@ -6970,13 +6690,7 @@ async fn session_skill(State(app): State<Shared>, Path(session): Path<String>, b
     };
     let name = skill["name"].as_str().unwrap_or(id).to_string();
     let text = skill["content"].as_str().unwrap_or_default().to_string();
-    let _ = app.bus.send(opencode_core::event::session_skill_activated(
-        &app.sequencer,
-        &session,
-        id,
-        &name,
-        &text,
-    ));
+    let _ = app.bus.send(opencode_core::event::session_skill_activated(&app.sequencer, &session, id, &name, &text));
     let message = opencode_core::message::Message::synthetic(
         opencode_core::session::id("msg"),
         format!("Skill {name}:\n{text}"),
@@ -6995,8 +6709,8 @@ async fn session_log(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
-    use futures_util::stream;
     use futures_util::StreamExt;
+    use futures_util::stream;
 
     let follow = query.get("follow").map(String::as_str) == Some("true");
     let synced = json!({ "type": "log.synced", "aggregateID": session, "seq": 0 }).to_string();
@@ -7298,10 +7012,7 @@ async fn artifacts_delete(State(app): State<Shared>, Path(artifact): Path<String
 }
 
 /// `GET /api/experimental/artifacts/{id}/view/{path}`: one file of the artifact, raw.
-async fn artifacts_view(
-    State(app): State<Shared>,
-    Path((artifact, path)): Path<(String, String)>,
-) -> Response {
+async fn artifacts_view(State(app): State<Shared>, Path((artifact, path)): Path<(String, String)>) -> Response {
     let doc = app.artifacts.lock().unwrap_or_else(|poison| poison.into_inner()).get(&artifact).cloned();
     let Some(doc) = doc else { return not_found("artifact") };
     let key = path.trim_start_matches('/');
@@ -7360,7 +7071,8 @@ async fn generate_text(State(app): State<Shared>, body: Option<Json<Value>>) -> 
 async fn generate_image(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let invalid = |field: &str, message: &str| {
-        (StatusCode::BAD_REQUEST, Json(json!({ "_tag": "InvalidRequestError", "field": field, "message": message }))).into_response()
+        (StatusCode::BAD_REQUEST, Json(json!({ "_tag": "InvalidRequestError", "field": field, "message": message })))
+            .into_response()
     };
     if !input.get("prompt").is_some_and(Value::is_string) {
         return invalid("prompt", "prompt must be a string");
@@ -7375,21 +7087,31 @@ async fn generate_image(State(app): State<Shared>, body: Option<Json<Value>>) ->
         return invalid("model.id", "model id is required");
     };
     let Some((mut provider, model)) = generate_model(&app, &input) else {
-        return (StatusCode::NOT_FOUND, Json(json!({
-            "_tag": "ModelNotFoundError", "providerID": provider_id, "modelID": model_id,
-            "message": format!("Model not found: {provider_id}/{model_id}")
-        }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "ModelNotFoundError", "providerID": provider_id, "modelID": model_id,
+                "message": format!("Model not found: {provider_id}/{model_id}")
+            })),
+        )
+            .into_response();
     };
-    if let Some(variant) = reference.get("variant") {
-        if !variant.is_string() || (variant.as_str() != Some("default") && model.variant.is_none()) {
-            return invalid("model.variant", "The selected model variant is unavailable");
-        }
+    if let Some(variant) = reference.get("variant")
+        && (!variant.is_string() || (variant.as_str() != Some("default") && model.variant.is_none()))
+    {
+        return invalid("model.variant", "The selected model variant is unavailable");
     }
     let active_key = {
         let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
-        credentials.iter().find(|entry| entry["integrationID"] == json!(provider.id) && entry["active"] == json!(true)).and_then(|entry| entry["value"]["key"].as_str()).map(str::to_string)
+        credentials
+            .iter()
+            .find(|entry| entry["integrationID"] == json!(provider.id) && entry["active"] == json!(true))
+            .and_then(|entry| entry["value"]["key"].as_str())
+            .map(str::to_string)
     };
-    if let Some(key) = active_key { provider.api_key = Some(key); }
+    if let Some(key) = active_key {
+        provider.api_key = Some(key);
+    }
     match opencode_core::media::image(&app.http, &provider, &model, &input).await {
         Ok(data) => Json(json!({ "data": data })).into_response(),
         Err(opencode_core::media::Error::Invalid { message, field }) => match field {
@@ -7424,10 +7146,8 @@ async fn write_blob_bytes(
         tokio::fs::write(&content, body).await.map_err(|error| error.to_string())?;
     }
     let meta_path = app.blob_dir.join(format!("{id}.json"));
-    let existing = tokio::fs::read(&meta_path)
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let existing =
+        tokio::fs::read(&meta_path).await.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     let created = existing.as_ref().and_then(|meta| meta["created"].as_f64()).unwrap_or_else(now);
     let meta = json!({
         "id": id,
@@ -7463,36 +7183,47 @@ async fn generate_video(State(app): State<Shared>, body: Option<Json<Value>>) ->
         return invalid("model.id", "model id is required");
     };
     let Some((mut provider, model)) = generate_model(&app, &input) else {
-        return (StatusCode::NOT_FOUND, Json(json!({
-            "_tag": "ModelNotFoundError", "providerID": provider_id, "modelID": model_id,
-            "message": format!("Model not found: {provider_id}/{model_id}")
-        }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "ModelNotFoundError", "providerID": provider_id, "modelID": model_id,
+                "message": format!("Model not found: {provider_id}/{model_id}")
+            })),
+        )
+            .into_response();
     };
     if model.model_type != "video" {
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
-            "_tag": "UnsupportedModelError", "providerID": provider.id, "modelID": model.id, "capability": "video",
-            "message": format!("{}/{} is a {} model, not a video model", provider.id, model.id, model.model_type)
-        }))).into_response();
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "_tag": "UnsupportedModelError", "providerID": provider.id, "modelID": model.id, "capability": "video",
+                "message": format!("{}/{} is a {} model, not a video model", provider.id, model.id, model.model_type)
+            })),
+        )
+            .into_response();
     }
     let Some(protocol) = opencode_core::video::protocol(&provider, &model) else {
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
-            "_tag": "UnsupportedModelError", "providerID": provider.id, "modelID": model.id, "capability": "video",
-            "message": "This provider's video protocol is not implemented"
-        }))).into_response();
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "_tag": "UnsupportedModelError", "providerID": provider.id, "modelID": model.id, "capability": "video",
+                "message": "This provider's video protocol is not implemented"
+            })),
+        )
+            .into_response();
     };
     let active_key = {
         let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
-        credentials.iter().find(|entry| entry["integrationID"] == json!(provider.id) && entry["active"] == json!(true))
-            .and_then(|entry| entry["value"]["key"].as_str()).map(str::to_string)
+        credentials
+            .iter()
+            .find(|entry| entry["integrationID"] == json!(provider.id) && entry["active"] == json!(true))
+            .and_then(|entry| entry["value"]["key"].as_str())
+            .map(str::to_string)
     };
     if let Some(key) = active_key {
         provider.api_key = Some(key);
     }
-    if input
-        .get("duration")
-        .and_then(Value::as_f64)
-        .is_some_and(|duration| duration <= 0.0 || duration > 60.0)
-    {
+    if input.get("duration").and_then(Value::as_f64).is_some_and(|duration| duration <= 0.0 || duration > 60.0) {
         return invalid("duration", "duration must be between 1 and 60 seconds");
     }
     let request_body = match opencode_core::video::body(protocol, &model, &input) {
@@ -7513,27 +7244,36 @@ async fn generate_video(State(app): State<Shared>, body: Option<Json<Value>>) ->
             request = request.header(name, value);
         }
     }
-    let response = match request.send().await {
+    let response = match opencode_api::transport::fetch(request).await {
         Ok(response) => response,
         Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": "Video provider request failed" }))).into_response(),
     };
     if !response.status().is_success() {
         let status = response.status().as_u16();
-        return (StatusCode::BAD_GATEWAY, Json(json!({
-            "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider",
-            "message": format!("Video provider returned HTTP {status}"), "status": status
-        }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider",
+                "message": format!("Video provider returned HTTP {status}"), "status": status
+            })),
+        )
+            .into_response();
     }
     let started: Value = match response.json().await {
         Ok(value) => value,
         Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": "Video provider returned invalid JSON" }))).into_response(),
     };
-    let token = match opencode_core::video::token(protocol, &started) {
-        Ok(token) => token,
-        Err(message) => return (StatusCode::BAD_GATEWAY, Json(json!({
-            "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": message
-        }))).into_response(),
-    };
+    let token =
+        match opencode_core::video::token(protocol, &started) {
+            Ok(token) => token,
+            Err(message) => return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "_tag": "ProviderRequestError", "providerID": provider.id, "reason": "provider", "message": message
+                })),
+            )
+                .into_response(),
+        };
     let id = video_id();
     let job = json!({
         "id": id,
@@ -7545,10 +7285,7 @@ async fn generate_video(State(app): State<Shared>, body: Option<Json<Value>>) ->
         "token": token,
         "created": now(),
     });
-    app.video_jobs
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(id.clone(), job);
+    app.video_jobs.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id.clone(), job);
     Json(json!({ "data": { "id": id, "status": "running" } })).into_response()
 }
 
@@ -7562,16 +7299,14 @@ fn video_id() -> String {
 
 /// `GET /api/experimental/generate/video/{id}`: polls the provider and materializes a finished video as a blob.
 async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -> Response {
-    let Some(job) = app
-        .video_jobs
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&id)
-        .cloned()
-    else {
-        return (StatusCode::NOT_FOUND, Json(json!({
-            "_tag": "VideoNotFoundError", "videoID": id, "message": format!("Video not found: {id}")
-        }))).into_response();
+    let Some(job) = app.video_jobs.lock().unwrap_or_else(|poison| poison.into_inner()).get(&id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "VideoNotFoundError", "videoID": id, "message": format!("Video not found: {id}")
+            })),
+        )
+            .into_response();
     };
     if let Some(completed) = job.get("completed").filter(|value| !value.is_null()) {
         return Json(json!({ "data": { "id": id, "status": "completed", "blobs": completed } })).into_response();
@@ -7591,21 +7326,27 @@ async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -
     }
     if let Some(headers) = job["headers"].as_array() {
         for pair in headers {
-            if let (Some(name), Some(value)) = (pair.get(0).and_then(Value::as_str), pair.get(1).and_then(Value::as_str)) {
+            if let (Some(name), Some(value)) =
+                (pair.get(0).and_then(Value::as_str), pair.get(1).and_then(Value::as_str))
+            {
                 request = request.header(name, value);
             }
         }
     }
-    let response = match request.send().await {
+    let response = match opencode_api::transport::fetch(request).await {
         Ok(response) => response,
         Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video status request failed" }))).into_response(),
     };
     if !response.status().is_success() {
         let status = response.status().as_u16();
-        return (StatusCode::BAD_GATEWAY, Json(json!({
-            "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider",
-            "message": format!("Video provider returned HTTP {status}"), "status": status
-        }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider",
+                "message": format!("Video provider returned HTTP {status}"), "status": status
+            })),
+        )
+            .into_response();
     }
     let document: Value = match response.json().await {
         Ok(value) => value,
@@ -7621,7 +7362,7 @@ async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -
                 if let Some(key) = job["apiKey"].as_str() {
                     file_request = file_request.bearer_auth(key);
                 }
-                match file_request.send().await {
+                match opencode_api::transport::fetch(file_request).await {
                     Ok(response) => match response.json::<Value>().await {
                         Ok(file) => match opencode_core::video::hailuo_download(&file) {
                             Some(url) => opencode_core::video::Poll::Completed { url: Some(url), data: None },
@@ -7665,7 +7406,7 @@ async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -
                 }
                 (None, Some((mime, bytes))) => (mime, bytes),
                 (Some(address), _) => {
-                    let Some(address) = reqwest::Url::parse(&address).ok().filter(|url| {
+                    let Some(address) = opencode_api_types::js::parse_url(&address).ok().filter(|url| {
                         matches!(url.scheme(), "http" | "https")
                             && url.username().is_empty()
                             && url.password().is_none()
@@ -7675,13 +7416,12 @@ async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -
                     let mut download = app.http.get(address).timeout(std::time::Duration::from_secs(180));
                     let needs_key = matches!(
                         protocol,
-                        opencode_core::video::Protocol::OpenRouter
-                            | opencode_core::video::Protocol::GoogleInteractions
+                        opencode_core::video::Protocol::OpenRouter | opencode_core::video::Protocol::GoogleInteractions
                     );
                     if let Some(key) = job["apiKey"].as_str().filter(|_| needs_key) {
                         download = authorize(download, protocol, key);
                     }
-                    let response = match download.send().await {
+                    let response = match opencode_api::transport::fetch(download).await {
                         Ok(response) => response,
                         Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "_tag": "ProviderRequestError", "providerID": provider_id, "reason": "provider", "message": "Video download failed" }))).into_response(),
                     };
@@ -7701,7 +7441,9 @@ async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -
             };
             let blob = match write_blob_bytes(&app, "video.mp4", None, &mime, &bytes).await {
                 Ok(blob) => blob,
-                Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
+                Err(error) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response();
+                }
             };
             complete_video(&app, &id, blob).await
         }
@@ -7711,19 +7453,18 @@ async fn generate_video_get(State(app): State<Shared>, Path(id): Path<String>) -
 /// Records a materialized video on its job and answers the completed shape.
 async fn complete_video(app: &App, id: &str, blob: Value) -> Response {
     let blobs = json!([blob]);
-    if let Some(job) = app
-        .video_jobs
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get_mut(id)
-    {
+    if let Some(job) = app.video_jobs.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(id) {
         job["completed"] = blobs.clone();
     }
     Json(json!({ "data": { "id": id, "status": "completed", "blobs": blobs } })).into_response()
 }
 
 /// Authorizes a provider request the way its protocol expects.
-fn authorize(request: reqwest::RequestBuilder, protocol: opencode_core::video::Protocol, key: &str) -> reqwest::RequestBuilder {
+fn authorize(
+    request: reqwest::RequestBuilder,
+    protocol: opencode_core::video::Protocol,
+    key: &str,
+) -> reqwest::RequestBuilder {
     match protocol {
         opencode_core::video::Protocol::GoogleInteractions => request.header("x-goog-api-key", key),
         _ => request.bearer_auth(key),
@@ -7842,13 +7583,7 @@ async fn voice_session(State(app): State<Shared>, Json(input): Json<Value>) -> R
 
 /// `ExperimentalMachineListOutput`: the registered remote machines.
 async fn machine_list(State(app): State<Shared>) -> Json<Value> {
-    let data: Vec<Value> = app
-        .machines
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .values()
-        .cloned()
-        .collect();
+    let data: Vec<Value> = app.machines.lock().unwrap_or_else(|poison| poison.into_inner()).values().cloned().collect();
     Json(json!({ "data": data }))
 }
 
@@ -7906,11 +7641,7 @@ async fn push_device_register(
     let Some(name) = input.get("name").and_then(Value::as_str) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name is required" }))).into_response();
     };
-    let Some(public_key) = input
-        .get("publicKey")
-        .or_else(|| input.get("public_key"))
-        .and_then(Value::as_str)
-    else {
+    let Some(public_key) = input.get("publicKey").or_else(|| input.get("public_key")).and_then(Value::as_str) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "publicKey is required" }))).into_response();
     };
     let platform = input.get("platform").and_then(Value::as_str).unwrap_or("android");
@@ -7921,7 +7652,8 @@ async fn push_device_register(
         .unwrap_or_else(|| (now() as i64) + 86_400);
     let settings = input.get("settings").cloned().unwrap_or_else(|| json!({ "default": "all" }));
     let mut push = app.push.lock().unwrap_or_else(|poison| poison.into_inner());
-    let created = push.devices.get(&device).and_then(|doc| doc["time"]["created"].as_i64()).unwrap_or_else(|| now() as i64);
+    let created =
+        push.devices.get(&device).and_then(|doc| doc["time"]["created"].as_i64()).unwrap_or_else(|| now() as i64);
     push.devices.insert(
         device.clone(),
         json!({
@@ -8007,11 +7739,7 @@ async fn push_session_set(
         "level": input.get("level").and_then(Value::as_str).unwrap_or("all"),
         "until": input.get("until").cloned().unwrap_or(Value::Null),
     });
-    app.push
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .sessions
-        .insert(session, bell.clone());
+    app.push.lock().unwrap_or_else(|poison| poison.into_inner()).sessions.insert(session, bell.clone());
     Json(json!({ "data": bell })).into_response()
 }
 
@@ -8088,11 +7816,8 @@ async fn space_sync(State(app): State<Shared>, body: Option<Json<Value>>) -> Jso
             revision: 0,
             entries: std::collections::BTreeMap::new(),
         });
-        let entries: Vec<Value> = state
-            .entries
-            .iter()
-            .map(|(key, value)| json!({ "key": key, "value": value }))
-            .collect();
+        let entries: Vec<Value> =
+            state.entries.iter().map(|(key, value)| json!({ "key": key, "value": value })).collect();
         pages.push(json!({
             "type": "snapshot",
             "space": name,
@@ -8114,10 +7839,7 @@ async fn space_subscribe(State(app): State<Shared>, body: Option<Json<Value>>) -
         .and_then(Value::as_array)
         .map(|spaces| spaces.iter().filter_map(|space| space["space"].as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    app.space_subscriptions
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(stream.to_string(), spaces);
+    app.space_subscriptions.lock().unwrap_or_else(|poison| poison.into_inner()).insert(stream.to_string(), spaces);
     StatusCode::NO_CONTENT
 }
 
@@ -8125,10 +7847,7 @@ async fn space_subscribe(State(app): State<Shared>, body: Option<Json<Value>>) -
 async fn space_unsubscribe(State(app): State<Shared>, body: Option<Json<Value>>) -> StatusCode {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(stream) = input.get("stream").and_then(Value::as_str) else { return StatusCode::BAD_REQUEST };
-    app.space_subscriptions
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .remove(stream);
+    app.space_subscriptions.lock().unwrap_or_else(|poison| poison.into_inner()).remove(stream);
     StatusCode::NO_CONTENT
 }
 
@@ -8139,10 +7858,7 @@ async fn space_reset(State(app): State<Shared>) -> StatusCode {
 }
 
 /// `POST /api/experimental/integration/wellknown`: reads `{url}/.well-known/opencode` and registers the integration.
-async fn integration_wellknown_add(
-    State(app): State<Shared>,
-    body: Option<Json<Value>>,
-) -> Response {
+async fn integration_wellknown_add(State(app): State<Shared>, body: Option<Json<Value>>) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(raw) = input.get("url").and_then(Value::as_str).map(str::trim).filter(|url| !url.is_empty()) else {
         return wellknown_failure("url is required");
@@ -8152,13 +7868,10 @@ async fn integration_wellknown_add(
     }
     let origin = raw.trim_end_matches('/').to_string();
     let url = format!("{origin}/.well-known/opencode");
-    let response = match app
-        .http
-        .get(&url)
-        .header("accept", "application/json")
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
+    let response = match opencode_api::transport::fetch(
+        app.http.get(&url).header("accept", "application/json").timeout(std::time::Duration::from_secs(15)),
+    )
+    .await
     {
         Ok(response) => response,
         Err(error) => return wellknown_failure(&format!("{url}: {error}")),
@@ -8170,20 +7883,9 @@ async fn integration_wellknown_add(
         Ok(manifest) => manifest,
         Err(error) => return wellknown_failure(&format!("{url}: {error}")),
     };
-    let host = origin
-        .split("://")
-        .nth(1)
-        .unwrap_or(&origin)
-        .split('/')
-        .next()
-        .unwrap_or(&origin)
-        .to_string();
-    let name = manifest
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&host)
-        .to_string();
+    let host = origin.split("://").nth(1).unwrap_or(&origin).split('/').next().unwrap_or(&origin).to_string();
+    let name =
+        manifest.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).unwrap_or(&host).to_string();
     let auth_command = manifest
         .get("auth")
         .and_then(|auth| auth.get("command"))
@@ -8230,16 +7932,10 @@ async fn mcp_client_token(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let preflight = headers
-        .get("x-opencode-ticket")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .unwrap_or_default();
+    let preflight =
+        headers.get("x-opencode-ticket").and_then(|value| value.to_str().ok()).map(str::trim).unwrap_or_default();
     if preflight.is_empty() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "the x-opencode-ticket header is required" })),
-        )
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "the x-opencode-ticket header is required" })))
             .into_response();
     }
     let Some(name) = query.get("name").map(String::as_str).filter(|name| !name.is_empty()) else {
@@ -8248,10 +7944,10 @@ async fn mcp_client_token(
     let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
     let ticket = opencode_core::session::id("mcp");
     let expires_in = 60i64;
-    app.mcp_tickets.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
-        ticket.clone(),
-        (name.to_string(), directory.clone(), now() + (expires_in as f64) * 1000.0),
-    );
+    app.mcp_tickets
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(ticket.clone(), (name.to_string(), directory.clone(), now() + (expires_in as f64) * 1000.0));
     Json(json!({
         "location": { "directory": directory },
         "data": { "ticket": ticket, "expires_in": expires_in },
@@ -8354,18 +8050,14 @@ async fn run_client_mcp_socket(app: Shared, name: String, socket: WebSocket) {
     };
 
     if attached {
-        let _ = app
-            .bus
-            .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &name));
+        let _ = app.bus.send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &name));
         let _ = pump.await;
         let mut mcp = app.mcp.lock().await;
         mcp.clients.remove(&name);
         mcp.channel_closes.remove(&name);
         mcp.entries.retain(|entry| entry.server != name);
         drop(mcp);
-        let _ = app
-            .bus
-            .send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &name));
+        let _ = app.bus.send(opencode_core::event::mcp_status_changed(&app.sequencer, &app.directory, &name));
     } else {
         pump.abort();
     }
@@ -8388,10 +8080,7 @@ async fn browser_attachment(
         .map(str::trim)
         .unwrap_or_default();
     if preflight != "1" {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "the x-opencode-browser-attach header is required" })),
-        )
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "the x-opencode-browser-attach header is required" })))
             .into_response();
     }
     let session = query.get("sessionID").map(|value| value.trim()).filter(|value| !value.is_empty());
@@ -8423,10 +8112,7 @@ async fn browser_attachment(
     app.browser_attachments
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .insert(
-            key.clone(),
-            BrowserAttachment { id: id.clone(), to_attachment, from_attachment: from_receiver },
-        );
+        .insert(key.clone(), BrowserAttachment { id: id.clone(), to_attachment, from_attachment: from_receiver });
     ws.on_upgrade(move |socket| async move {
         let (mut sink, mut stream) = socket.split();
         loop {
@@ -8487,10 +8173,7 @@ async fn browser_tunnel(
         .map(|value| value.eq_ignore_ascii_case("websocket"))
         .unwrap_or(false);
     let Some(ws) = ws.ok().filter(|_| upgrade) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "the browser tunnel requires a websocket upgrade" })),
-        )
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "the browser tunnel requires a websocket upgrade" })))
             .into_response();
     };
     let header_or_query = |header: &str, qkey: &str| -> String {
@@ -8509,16 +8192,11 @@ async fn browser_tunnel(
         .unwrap_or_default();
     let session_id = header_or_query("x-opencode-browser-session", "sessionID");
     let connection_id = header_or_query("x-opencode-browser-connection", "connectionID");
-    let protocol = header_or_query("x-opencode-browser-protocol", "protocol")
-        .parse::<u32>()
-        .unwrap_or(0);
+    let protocol = header_or_query("x-opencode-browser-protocol", "protocol").parse::<u32>().unwrap_or(0);
     let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
 
     if ticket.is_empty() || session_id.is_empty() || connection_id.is_empty() || protocol != 1 {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "invalid browser tunnel ticket or binding headers" })),
-        )
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid browser tunnel ticket or binding headers" })))
             .into_response();
     }
 
@@ -8527,10 +8205,7 @@ async fn browser_tunnel(
         tunnels.remove(&ticket)
     };
     let Some(binding) = redeemed else {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "no browser attachment is available to tunnel" })),
-        )
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "no browser attachment is available to tunnel" })))
             .into_response();
     };
     if binding.expires <= now()
@@ -8539,17 +8214,14 @@ async fn browser_tunnel(
         || binding.protocol != protocol
         || binding.directory != directory
     {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "browser tunnel ticket mismatch or expired" })),
-        )
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "browser tunnel ticket mismatch or expired" })))
             .into_response();
     }
 
     ws.on_upgrade(move |socket| async move {
         let (mut sink, mut stream) = socket.split();
         let to_attachment = binding.to_attachment;
-        let Some(mut from_attachment) = Some(binding.from_attachment).take() else { return };
+        let Some(mut from_attachment) = Some(binding.from_attachment) else { return };
         loop {
             tokio::select! {
                 outbound = from_attachment.recv() => {
@@ -8602,21 +8274,17 @@ fn consume_pty_ticket(app: &App, ticket: &str, pty: &str) -> bool {
 
 /// Applies a window size to the terminal's master side.
 fn set_winsize(file: &std::fs::File, cols: u16, rows: u16) {
-    use std::os::fd::AsRawFd;
     use rustix::fd::BorrowedFd;
-    use rustix::termios::{tcsetwinsize, Winsize};
+    use rustix::termios::{Winsize, tcsetwinsize};
+    use std::os::fd::AsRawFd;
     let descriptor = unsafe { BorrowedFd::borrow_raw(file.as_raw_fd()) };
     let _ = tcsetwinsize(descriptor, Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 });
 }
 
 /// Writes input to a terminal. The write runs on the blocking pool, because a full PTY buffer blocks.
 async fn pty_write(app: &App, pty: &str, data: Vec<u8>) {
-    let master = app
-        .ptys
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(pty)
-        .map(|record| record.master.clone());
+    let master =
+        app.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).get(pty).map(|record| record.master.clone());
     let Some(master) = master else { return };
     let _ = tokio::task::spawn_blocking(move || {
         use std::io::Write;
@@ -8650,9 +8318,7 @@ fn resize_terminal(app: &App, pty: &str, cols: u16, rows: u16) {
     };
     let _ = app.bus.send(opencode_core::event::pty_updated(&app.sequencer, &app.directory, &pty_view(&info)));
     if !session.is_empty() {
-        let _ = app
-            .bus
-            .send(opencode_core::event::persistent_pty_updated(&app.sequencer, &session, &info));
+        let _ = app.bus.send(opencode_core::event::persistent_pty_updated(&app.sequencer, &session, &info));
     }
 }
 
@@ -8663,10 +8329,10 @@ async fn api_pty_connect(
     Query(query): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Some(ticket) = query.get("ticket") {
-        if !consume_pty_ticket(&app, ticket, &pty) {
-            return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid terminal ticket" }))).into_response();
-        }
+    if let Some(ticket) = query.get("ticket")
+        && !consume_pty_ticket(&app, ticket, &pty)
+    {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid terminal ticket" }))).into_response();
     }
     let cursor = query.get("cursor").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
     let options = PtyConnectOptions {
@@ -8687,10 +8353,10 @@ async fn persistent_pty_connect(
     Query(query): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Some(ticket) = query.get("ticket") {
-        if !consume_pty_ticket(&app, ticket, &pty) {
-            return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid terminal ticket" }))).into_response();
-        }
+    if let Some(ticket) = query.get("ticket")
+        && !consume_pty_ticket(&app, ticket, &pty)
+    {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid terminal ticket" }))).into_response();
     }
     let cursor = query.get("cursor").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
     let role = if query.get("role").map(String::as_str) == Some("observer") { "observer" } else { "controller" };
@@ -8698,10 +8364,7 @@ async fn persistent_pty_connect(
         cursor,
         role: role.to_string(),
         framed: query.get("input_protocol").map(String::as_str) == Some("1"),
-        attachment: query
-            .get("attachment_id")
-            .cloned()
-            .unwrap_or_else(|| opencode_core::session::id("att")),
+        attachment: query.get("attachment_id").cloned().unwrap_or_else(|| opencode_core::session::id("att")),
         takeover: query.get("takeover").map(String::as_str) == Some("true"),
         classic: false,
     };
@@ -8711,22 +8374,13 @@ async fn persistent_pty_connect(
 /// One attached socket: sends replay and live output, takes input and resize frames, and detaches on close.
 async fn run_pty_socket(app: Shared, pty: String, options: PtyConnectOptions, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
-    let close = |code: u16, reason: &'static str| {
-        Message::Close(Some(CloseFrame { code, reason: reason.into() }))
-    };
+    let close = |code: u16, reason: &'static str| Message::Close(Some(CloseFrame { code, reason: reason.into() }));
 
     let attached = {
         let mut ptys = app.ptys.lock().unwrap_or_else(|poison| poison.into_inner());
         let Some(record) = ptys.get_mut(&pty) else { return };
         let (generation, closed) = record.attach(&options.attachment, &options.role, options.takeover);
-        (
-            record.output.clone(),
-            record.events.clone(),
-            record.replay.clone(),
-            record.info.clone(),
-            generation,
-            closed,
-        )
+        (record.output.clone(), record.events.clone(), record.replay.clone(), record.info.clone(), generation, closed)
     };
     let (output, events, replay, info, generation, mut closed) = attached;
 
@@ -8767,8 +8421,7 @@ async fn run_pty_socket(app: Shared, pty: String, options: PtyConnectOptions, so
             if !data.is_empty() {
                 sink.send(Message::Binary(data.into())).await?;
             }
-            sink.send(Message::Text(json!({ "type": "replay_complete", "endOffset": end }).to_string().into()))
-                .await?;
+            sink.send(Message::Text(json!({ "type": "replay_complete", "endOffset": end }).to_string().into())).await?;
         }
         Ok(())
     }
@@ -8887,7 +8540,9 @@ async fn lsp_diagnostics(State(app): State<Shared>, Query(query): Query<HashMap<
             };
             let text = match tokio::fs::read_to_string(&resolved).await {
                 Ok(text) => text,
-                Err(error) => return (StatusCode::NOT_FOUND, Json(json!({ "error": error.to_string() }))).into_response(),
+                Err(error) => {
+                    return (StatusCode::NOT_FOUND, Json(json!({ "error": error.to_string() }))).into_response();
+                }
             };
             app.lsp.diagnose_file(root, &resolved, &text).await
         }
@@ -8925,7 +8580,7 @@ async fn lsp_query(
                 Some(file) => match tokio::fs::read_to_string(file).await {
                     Ok(text) => app.lsp.diagnose_file(root, file, &text).await,
                     Err(error) => {
-                        return (StatusCode::NOT_FOUND, Json(json!({ "error": error.to_string() }))).into_response()
+                        return (StatusCode::NOT_FOUND, Json(json!({ "error": error.to_string() }))).into_response();
                     }
                 },
                 None => app.lsp.project_diagnostics(root, 64).await,
@@ -8962,24 +8617,18 @@ async fn lsp_query(
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path is required" }))).into_response();
             };
             match app.lsp.document_symbols(root, file).await {
-                Ok(symbols) => {
-                    Json(json!({ "location": { "directory": directory }, "data": { "symbols": symbols } }))
-                        .into_response()
-                }
+                Ok(symbols) => Json(json!({ "location": { "directory": directory }, "data": { "symbols": symbols } }))
+                    .into_response(),
                 Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
             }
         }
         "workspaceSymbol" => match app.lsp.workspace_symbols(root, resolved.as_deref(), search).await {
             Ok(symbols) => {
-                Json(json!({ "location": { "directory": directory }, "data": { "symbols": symbols } }))
-                    .into_response()
+                Json(json!({ "location": { "directory": directory }, "data": { "symbols": symbols } })).into_response()
             }
             Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
         },
-        other => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("unsupported lsp operation: {other}") })),
-        )
+        other => (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("unsupported lsp operation: {other}") })))
             .into_response(),
     }
 }
@@ -9049,9 +8698,8 @@ mod wire {
     #[test]
     fn agents_match_the_generated_type() {
         let config = opencode_core::Config::parse(CONFIG);
-        let model = config.default_model().map(|(provider, model)| {
-            json!({ "id": model.id, "providerID": provider.id })
-        });
+        let model =
+            config.default_model().map(|(provider, model)| json!({ "id": model.id, "providerID": provider.id }));
         assert!(model.is_some());
         let entry = json!({
             "id": "build",
@@ -9546,8 +9194,7 @@ mod wire {
         assert_eq!(snapshot.text, "snap\n");
 
         let token: opencode_api_types::ExperimentalPersistentPtyConnectTokenOutput =
-            serde_json::from_value(json!({ "ticket": "tkt_1", "expires_in": 300 }))
-                .expect("the token decodes");
+            serde_json::from_value(json!({ "ticket": "tkt_1", "expires_in": 300 })).expect("the token decodes");
         assert_eq!(token.expires_in, 300);
 
         let handoff: opencode_api_types::ExperimentalPersistentPtyHandoffOutput =
@@ -9596,7 +9243,12 @@ mod wire {
             "state": { "status": "pending" },
         }))
         .expect("the form detail decodes");
-        assert_eq!(detail.state, opencode_api_types::FormState::Pending(opencode_api_types::FormStatePending { status: opencode_api_types::tag::Pending }));
+        assert_eq!(
+            detail.state,
+            opencode_api_types::FormState::Pending(opencode_api_types::FormStatePending {
+                status: opencode_api_types::tag::Pending
+            })
+        );
 
         let created: opencode_api_types::PermissionCreateOutput =
             serde_json::from_value(json!({ "id": "per_1", "effect": "ask" })).expect("the effect decodes");
@@ -9706,8 +9358,7 @@ mod wire {
         assert!(matches!(log, opencode_api_types::SessionLogItem::LogSynced(_)));
 
         let value = session_skill_activated(&Sequencer::default(), "ses_1", "demo", "Demo", "text");
-        let decoded: opencode_api_types::V2Event =
-            serde_json::from_value(value).expect("the skill event decodes");
+        let decoded: opencode_api_types::V2Event = serde_json::from_value(value).expect("the skill event decodes");
         assert_eq!(decoded.tag(), "session.skill.activated");
     }
 
@@ -9730,10 +9381,7 @@ mod wire {
             (inbox_enqueued(&sequencer, "ses_1", "msg_1", &item), "session.inbox.enqueued"),
             (inbox_delivered(&sequencer, "ses_1", "msg_1"), "session.inbox.delivered"),
             (inbox_cancelled(&sequencer, "ses_1", "msg_1"), "session.inbox.cancelled"),
-            (
-                inbox_delivery_changed(&sequencer, "ses_1", "msg_1", "steer"),
-                "session.inbox.delivery.changed",
-            ),
+            (inbox_delivery_changed(&sequencer, "ses_1", "msg_1", "steer"), "session.inbox.delivery.changed"),
         ] {
             let decoded: opencode_api_types::V2Event = serde_json::from_value(value.clone())
                 .unwrap_or_else(|error| panic!("{kind} does not decode: {error}\n{value}"));
@@ -9765,8 +9413,8 @@ mod wire {
             "url": "/api/experimental/artifacts/art_1/view/index.html",
             "time": { "created": 1.0, "updated": 2.0 },
         });
-        let decoded: opencode_api_types::ArtifactInfo = serde_json::from_value(info.clone())
-            .expect("the artifact decodes");
+        let decoded: opencode_api_types::ArtifactInfo =
+            serde_json::from_value(info.clone()).expect("the artifact decodes");
         assert_eq!(decoded.title, "Demo");
 
         let content: opencode_api_types::ArtifactContent =
@@ -9855,7 +9503,9 @@ mod wire {
             {"type":"tool","id":"call_1","name":"read","state":{"status":"completed","input":{"path":"a.rs"},"content":[{"type":"text","text":"fn main(){}"}]},"time":{"created":1.0,"completed":2.0}}
         ]}],"cursor":{}}"#;
         let decoded: opencode_api_types::MessageListOutput = serde_json::from_str(transcript).expect("decodes");
-        let opencode_api_types::SessionMessageInfo::Assistant(assistant) = &decoded.data[0] else { panic!("assistant") };
+        let opencode_api_types::SessionMessageInfo::Assistant(assistant) = &decoded.data[0] else {
+            panic!("assistant")
+        };
         assert!(matches!(assistant.content[0], opencode_api_types::SessionMessageAssistantContentItem::Tool(_)));
     }
 }
@@ -9975,8 +9625,8 @@ mod rpc_bridge_tests;
 #[cfg(test)]
 mod pty_socket {
     use super::*;
-    use futures_util::{SinkExt, StreamExt};
     use crate::fixtures::test_app;
+    use futures_util::{SinkExt, StreamExt};
     use serde_json::json;
     use tokio_tungstenite::tungstenite::Message as ClientMessage;
 
@@ -10035,10 +9685,10 @@ mod pty_socket {
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
             let removed = self.0.ptys.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&self.1);
-            if let Some(mut record) = removed {
-                if let Some(child) = record.child.as_mut() {
-                    let _ = child.start_kill();
-                }
+            if let Some(mut record) = removed
+                && let Some(child) = record.child.as_mut()
+            {
+                let _ = child.start_kill();
             }
         }
     }
@@ -10057,29 +9707,29 @@ mod pty_socket {
             let _ = axum::serve(listener, router).await;
         });
 
-        let http = reqwest::Client::builder()
+        let http = opencode_api::transport::client_builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .expect("http client");
         let base = format!("http://127.0.0.1:{port}");
-        let created: Value = http
-            .post(format!("{base}/api/pty"))
-            .json(&json!({ "command": "/bin/sh", "args": [], "title": "socket test" }))
-            .send()
-            .await
-            .expect("create")
-            .json()
-            .await
-            .expect("json");
+        let created: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/pty"))
+                .json(&json!({ "command": "/bin/sh", "args": [], "title": "socket test" })),
+        )
+        .await
+        .expect("create")
+        .json()
+        .await
+        .expect("json");
         let id = created["data"]["id"].as_str().expect("id").to_string();
         let _guard = KillOnDrop(app.clone(), id.clone());
 
         let created_event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                if let Ok(event) = events.recv().await {
-                    if event["type"] == json!("pty.created") {
-                        return event;
-                    }
+                if let Ok(event) = events.recv().await
+                    && event["type"] == json!("pty.created")
+                {
+                    return event;
                 }
             }
         })
@@ -10087,9 +9737,7 @@ mod pty_socket {
         .expect("pty.created");
         assert_eq!(created_event["data"]["info"]["id"], json!(id));
 
-        let token: Value = http
-            .post(format!("{base}/api/pty/{id}/connect-token"))
-            .send()
+        let token: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/pty/{id}/connect-token")))
             .await
             .expect("token")
             .json()
@@ -10124,28 +9772,28 @@ mod pty_socket {
         let resized = text_until(&mut socket, "\"resized\"").await;
         assert!(resized.contains("\"cols\":100") || resized.contains("\"cols\": 100"), "{resized}");
 
-        let info: Value = http
-            .get(format!("{base}/api/experimental/persistent-pty/{id}"))
-            .send()
-            .await
-            .expect("get")
-            .json()
-            .await
-            .expect("json");
+        let info: Value =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/persistent-pty/{id}")))
+                .await
+                .expect("get")
+                .json()
+                .await
+                .expect("json");
         assert_eq!(info["data"]["size"]["cols"], json!(100));
         assert_eq!(info["data"]["size"]["rows"], json!(30));
 
         // The ticket is single-use and bound to this terminal.
         assert!(tokio_tungstenite::connect_async(&url).await.is_err());
 
-        let status = http.delete(format!("{base}/api/pty/{id}")).send().await.expect("delete").status();
+        let status =
+            opencode_api::transport::fetch(http.delete(format!("{base}/api/pty/{id}"))).await.expect("delete").status();
         assert_eq!(status, reqwest::StatusCode::NO_CONTENT);
         let deleted = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                if let Ok(event) = events.recv().await {
-                    if event["type"] == json!("pty.deleted") {
-                        return event;
-                    }
+                if let Ok(event) = events.recv().await
+                    && event["type"] == json!("pty.deleted")
+                {
+                    return event;
                 }
             }
         })
@@ -10204,49 +9852,43 @@ mod session_snapshots {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        let http = reqwest::Client::builder()
+        let http = opencode_api::transport::client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("http client");
         let base = format!("http://127.0.0.1:{port}");
 
-        let created: Value = http
-            .post(format!("{base}/api/session"))
-            .json(&json!({
-                "model": { "id": "m", "providerID": "mock" },
-                "title": "snapshot test",
-            }))
-            .send()
-            .await
-            .expect("create")
-            .json()
-            .await
-            .expect("json");
+        let created: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/session")).json(&json!({
+            "model": { "id": "m", "providerID": "mock" },
+            "title": "snapshot test",
+        })))
+        .await
+        .expect("create")
+        .json()
+        .await
+        .expect("json");
         let id = created["data"]["id"].as_str().expect("id").to_string();
 
-        let prompted = http
-            .post(format!("{base}/api/session/{id}/prompt"))
-            .json(&json!({ "text": "Say hi." }))
-            .send()
-            .await
-            .expect("prompt");
+        let prompted = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/session/{id}/prompt")).json(&json!({ "text": "Say hi." })),
+        )
+        .await
+        .expect("prompt");
         assert_eq!(prompted.status(), reqwest::StatusCode::OK);
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Ok(event) = events.recv().await {
-                    if event["type"] == json!("session.idle") {
-                        break;
-                    }
+                if let Ok(event) = events.recv().await
+                    && event["type"] == json!("session.idle")
+                {
+                    break;
                 }
             }
         })
         .await
         .expect("session.idle");
 
-        let listed: Value = http
-            .get(format!("{base}/api/session/{id}/snapshot"))
-            .send()
+        let listed: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id}/snapshot")))
             .await
             .expect("snapshots")
             .json()
@@ -10259,36 +9901,29 @@ mod session_snapshots {
         assert!(last.get("messages").is_none(), "the list omits transcripts");
 
         let snapshot_id = last["id"].as_str().expect("snapshot id").to_string();
-        let detail: Value = http
-            .get(format!("{base}/api/session/{id}/snapshot/{snapshot_id}"))
-            .send()
-            .await
-            .expect("snapshot")
-            .json()
-            .await
-            .expect("json");
+        let detail: Value =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id}/snapshot/{snapshot_id}")))
+                .await
+                .expect("snapshot")
+                .json()
+                .await
+                .expect("json");
         let captured = detail["data"]["messages"].as_array().expect("captured messages").clone();
         assert!(captured.len() >= 2, "the snapshot holds the turn: {captured:?}");
-        assert!(captured.iter().any(|message| message["type"] == json!("assistant")
-            && message.to_string().contains("hi")));
+        assert!(
+            captured.iter().any(|message| message["type"] == json!("assistant") && message.to_string().contains("hi"))
+        );
 
         // A message added after the snapshot disappears when the snapshot is restored.
-        let current: Value = http
-            .get(format!("{base}/api/session/{id}/context"))
-            .send()
+        let current: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id}/context")))
             .await
             .expect("context")
             .json()
             .await
             .expect("json");
         let current_len = current["data"].as_array().map(Vec::len).expect("messages");
-        app.store
-            .append(&id, opencode_core::message::Message::user("later".to_string()))
-            .await
-            .expect("append");
-        let before: Value = http
-            .get(format!("{base}/api/session/{id}/context"))
-            .send()
+        app.store.append(&id, opencode_core::message::Message::user("later".to_string())).await.expect("append");
+        let before: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id}/context")))
             .await
             .expect("context")
             .json()
@@ -10296,15 +9931,13 @@ mod session_snapshots {
             .expect("json");
         assert_eq!(before["data"].as_array().map(Vec::len), Some(current_len + 1));
 
-        let restored = http
-            .post(format!("{base}/api/session/{id}/snapshot/{snapshot_id}/restore"))
-            .send()
-            .await
-            .expect("restore");
+        let restored = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/session/{id}/snapshot/{snapshot_id}/restore")),
+        )
+        .await
+        .expect("restore");
         assert_eq!(restored.status(), reqwest::StatusCode::NO_CONTENT);
-        let after: Value = http
-            .get(format!("{base}/api/session/{id}/context"))
-            .send()
+        let after: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id}/context")))
             .await
             .expect("context")
             .json()
@@ -10315,11 +9948,10 @@ mod session_snapshots {
         assert!(!after.iter().any(|message| message.to_string().contains("later")));
         assert!(after.iter().any(|message| message.to_string().contains("hi")));
 
-        let missing = http
-            .post(format!("{base}/api/session/{id}/snapshot/snp_missing/restore"))
-            .send()
-            .await
-            .expect("restore");
+        let missing =
+            opencode_api::transport::fetch(http.post(format!("{base}/api/session/{id}/snapshot/snp_missing/restore")))
+                .await
+                .expect("restore");
         assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&directory);
     }
@@ -10333,11 +9965,11 @@ mod mcp_remote {
 
     /// A streamable-HTTP MCP server: JSON replies, a session header, and the tool set the add endpoint caches.
     async fn mock_mcp() -> u16 {
+        use axum::Json;
+        use axum::Router;
         use axum::http::{HeaderMap, HeaderValue, StatusCode};
         use axum::response::{IntoResponse, Response};
         use axum::routing::post;
-        use axum::Json;
-        use axum::Router;
 
         async fn handler(headers: HeaderMap, Json(message): Json<Value>) -> Response {
             if headers.get("x-token").and_then(|value| value.to_str().ok()) != Some("t") {
@@ -10406,36 +10038,35 @@ mod mcp_remote {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        let http = reqwest::Client::builder()
+        let http = opencode_api::transport::client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("http client");
         let base = format!("http://127.0.0.1:{port_server}");
 
-        let added = http
-            .put(format!("{base}/api/experimental/mcp/remote"))
-            .json(&json!({
+        let added =
+            opencode_api::transport::fetch(http.put(format!("{base}/api/experimental/mcp/remote")).json(&json!({
                 "config": {
                     "type": "remote",
                     "url": format!("http://127.0.0.1:{port}/mcp"),
                     "headers": { "x-token": "t" },
                 }
-            }))
-            .send()
+            })))
             .await
             .expect("add");
         assert_eq!(added.status(), reqwest::StatusCode::NO_CONTENT);
 
-        let listed: Value = http
-            .get(format!("{base}/api/mcp"))
-            .send()
+        let listed: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/mcp")))
             .await
             .expect("list")
             .json()
             .await
             .expect("json");
         assert!(
-            listed["data"].as_array().map(|servers| servers.iter().any(|server| server["name"] == json!("remote"))).unwrap_or(false),
+            listed["data"]
+                .as_array()
+                .map(|servers| servers.iter().any(|server| server["name"] == json!("remote")))
+                .unwrap_or(false),
             "{listed}"
         );
 
@@ -10449,15 +10080,12 @@ mod mcp_remote {
             .expect("the call succeeds");
         assert_eq!(output, "echoed: hi");
 
-        let disconnected = http
-            .post(format!("{base}/api/experimental/mcp/remote/disconnect"))
-            .send()
-            .await
-            .expect("disconnect");
+        let disconnected =
+            opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/mcp/remote/disconnect")))
+                .await
+                .expect("disconnect");
         assert_eq!(disconnected.status(), reqwest::StatusCode::NO_CONTENT);
-        let while_off: Value = http
-            .get(format!("{base}/api/mcp"))
-            .send()
+        let while_off: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/mcp")))
             .await
             .expect("list")
             .json()
@@ -10465,15 +10093,12 @@ mod mcp_remote {
             .expect("json");
         assert_eq!(while_off["data"][0]["status"]["status"], json!("disabled"), "{while_off}");
 
-        let reconnected = http
-            .post(format!("{base}/api/experimental/mcp/remote/connect"))
-            .send()
-            .await
-            .expect("connect");
+        let reconnected =
+            opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/mcp/remote/connect")))
+                .await
+                .expect("connect");
         assert_eq!(reconnected.status(), reqwest::StatusCode::NO_CONTENT);
-        let while_on: Value = http
-            .get(format!("{base}/api/mcp"))
-            .send()
+        let while_on: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/mcp")))
             .await
             .expect("list")
             .json()
@@ -10481,15 +10106,11 @@ mod mcp_remote {
             .expect("json");
         assert_eq!(while_on["data"][0]["status"]["status"], json!("connected"), "{while_on}");
 
-        let removed = http
-            .delete(format!("{base}/api/experimental/mcp/remote"))
-            .send()
+        let removed = opencode_api::transport::fetch(http.delete(format!("{base}/api/experimental/mcp/remote")))
             .await
             .expect("remove");
         assert_eq!(removed.status(), reqwest::StatusCode::NO_CONTENT);
-        let after: Value = http
-            .get(format!("{base}/api/mcp"))
-            .send()
+        let after: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/mcp")))
             .await
             .expect("list")
             .json()
@@ -10562,16 +10183,18 @@ while True:
         std::fs::create_dir_all(&script_dir).expect("script dir");
         let script = script_dir.join("fake_lsp.py");
         std::fs::write(&script, FAKE_LSP).expect("script");
-        std::fs::write(dir.join("main.py"), "bad = 1
-").expect("main.py");
+        std::fs::write(
+            dir.join("main.py"),
+            "bad = 1
+",
+        )
+        .expect("main.py");
 
-        let lsp = Arc::new(opencode_core::lsp::LspManager::with_servers(vec![
-            opencode_core::lsp::Server {
-                language: "python".to_string(),
-                command: vec!["python3".to_string(), script.to_string_lossy().into_owned()],
-                extensions: vec!["py"],
-            },
-        ]));
+        let lsp = Arc::new(opencode_core::lsp::LspManager::with_servers(vec![opencode_core::lsp::Server {
+            language: "python".to_string(),
+            command: vec!["python3".to_string(), script.to_string_lossy().into_owned()],
+            extensions: vec!["py"],
+        }]));
         let app = test_app_with_lsp(&dir, opencode_core::Config::default(), lsp.clone());
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
         let port = listener.local_addr().expect("address").port();
@@ -10580,15 +10203,13 @@ while True:
             let _ = axum::serve(listener, router).await;
         });
 
-        let http = reqwest::Client::builder()
+        let http = opencode_api::transport::client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("http");
         let base = format!("http://127.0.0.1:{port}");
 
-        let diags: Value = http
-            .get(format!("{base}/api/experimental/lsp/diagnostics"))
-            .send()
+        let diags: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/lsp/diagnostics")))
             .await
             .expect("diagnostics")
             .json()
@@ -10596,53 +10217,51 @@ while True:
             .expect("json");
         assert_eq!(diags["data"]["diagnostics"][0]["message"], json!("bad token"), "{diags}");
 
-        let hover: Value = http
-            .post(format!("{base}/api/experimental/lsp/query"))
-            .json(&json!({ "operation": "hover", "path": "main.py", "line": 1, "character": 1 }))
-            .send()
-            .await
-            .expect("hover")
-            .json()
-            .await
-            .expect("json");
+        let hover: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/lsp/query"))
+                .json(&json!({ "operation": "hover", "path": "main.py", "line": 1, "character": 1 })),
+        )
+        .await
+        .expect("hover")
+        .json()
+        .await
+        .expect("json");
         assert_eq!(hover["data"]["contents"], json!("fn hello() -> ()"), "{hover}");
 
-        let defs: Value = http
-            .post(format!("{base}/api/experimental/lsp/query"))
-            .json(&json!({ "operation": "definition", "path": "main.py", "line": 1, "character": 1 }))
-            .send()
-            .await
-            .expect("definition")
-            .json()
-            .await
-            .expect("json");
+        let defs: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/lsp/query"))
+                .json(&json!({ "operation": "definition", "path": "main.py", "line": 1, "character": 1 })),
+        )
+        .await
+        .expect("definition")
+        .json()
+        .await
+        .expect("json");
         assert_eq!(defs["data"]["locations"][0]["column"], json!(4), "{defs}");
 
-        let doc_syms: Value = http
-            .post(format!("{base}/api/experimental/lsp/query"))
-            .json(&json!({ "operation": "documentSymbol", "path": "main.py" }))
-            .send()
-            .await
-            .expect("doc symbols")
-            .json()
-            .await
-            .expect("json");
+        let doc_syms: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/lsp/query"))
+                .json(&json!({ "operation": "documentSymbol", "path": "main.py" })),
+        )
+        .await
+        .expect("doc symbols")
+        .json()
+        .await
+        .expect("json");
         assert_eq!(doc_syms["data"]["symbols"][0]["name"], json!("hello"), "{doc_syms}");
 
-        let ws_syms: Value = http
-            .post(format!("{base}/api/experimental/lsp/query"))
-            .json(&json!({ "operation": "workspaceSymbol", "query": "main" }))
-            .send()
-            .await
-            .expect("ws symbols")
-            .json()
-            .await
-            .expect("json");
+        let ws_syms: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/lsp/query"))
+                .json(&json!({ "operation": "workspaceSymbol", "query": "main" })),
+        )
+        .await
+        .expect("ws symbols")
+        .json()
+        .await
+        .expect("json");
         assert_eq!(ws_syms["data"]["symbols"][0]["name"], json!("sym_main"), "{ws_syms}");
 
-        let status: Value = http
-            .get(format!("{base}/api/experimental/lsp"))
-            .send()
+        let status: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/lsp")))
             .await
             .expect("status")
             .json()
@@ -10684,15 +10303,15 @@ mod bench {
             let _ = axum::serve(listener, router).await;
         });
 
-        let http = reqwest::Client::builder().build().expect("http");
+        let http = opencode_api::transport::client_builder().build().expect("http");
         let url = format!("http://127.0.0.1:{port}/api/info");
         // warm up connection
-        let _ = http.get(&url).send().await.unwrap();
+        let _ = opencode_api::transport::fetch(http.get(&url)).await.unwrap();
 
         let requests = 5_000usize;
         let http_start = std::time::Instant::now();
         for _ in 0..requests {
-            let resp = http.get(&url).send().await.unwrap();
+            let resp = opencode_api::transport::fetch(http.get(&url)).await.unwrap();
             assert_eq!(resp.status(), reqwest::StatusCode::OK);
         }
         let http_elapsed = http_start.elapsed();
@@ -10713,13 +10332,7 @@ mod bench {
 
         let bus_start = std::time::Instant::now();
         for _ in 0..events {
-            let _ = app.bus.send(opencode_core::event::text_delta(
-                &app.sequencer,
-                "ses_bench",
-                "msg_bench",
-                0,
-                "tok",
-            ));
+            let _ = app.bus.send(opencode_core::event::text_delta(&app.sequencer, "ses_bench", "msg_bench", 0, "tok"));
         }
         let received = drain.await.unwrap();
         let bus_elapsed = bus_start.elapsed();
@@ -10807,7 +10420,7 @@ mod client_mcp {
             let _ = axum::serve(listener, router).await;
         });
 
-        let http = reqwest::Client::builder()
+        let http = opencode_api::transport::client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("http");
@@ -10815,22 +10428,21 @@ mod client_mcp {
         let dir_str = dir.to_string_lossy().into_owned();
 
         // Missing header cannot mint a ticket
-        let denied = http
-            .post(format!("{base}/api/experimental/client-mcp/token?name=tui"))
-            .send()
-            .await
-            .expect("post");
+        let denied =
+            opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/client-mcp/token?name=tui")))
+                .await
+                .expect("post");
         assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
 
-        let token_res: Value = http
-            .post(format!("{base}/api/experimental/client-mcp/token?name=tui&location[directory]={dir_str}"))
-            .header("x-opencode-ticket", "1")
-            .send()
-            .await
-            .expect("token")
-            .json()
-            .await
-            .expect("json");
+        let token_res: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/client-mcp/token?name=tui&location[directory]={dir_str}"))
+                .header("x-opencode-ticket", "1"),
+        )
+        .await
+        .expect("token")
+        .json()
+        .await
+        .expect("json");
         let ticket = token_res["data"]["ticket"].as_str().expect("ticket").to_string();
 
         // Mismatched name cannot consume the ticket? Wait: remove consumes it on attempt; mint another for reuse test
@@ -10843,15 +10455,15 @@ mod client_mcp {
         assert!(tokio_tungstenite::connect_async(&reuse_url).await.is_err());
 
         // Mint fresh ticket and attach
-        let token_res: Value = http
-            .post(format!("{base}/api/experimental/client-mcp/token?name=tui&location[directory]={dir_str}"))
-            .header("x-opencode-ticket", "1")
-            .send()
-            .await
-            .expect("token")
-            .json()
-            .await
-            .expect("json");
+        let token_res: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/client-mcp/token?name=tui&location[directory]={dir_str}"))
+                .header("x-opencode-ticket", "1"),
+        )
+        .await
+        .expect("token")
+        .json()
+        .await
+        .expect("json");
         let fresh = token_res["data"]["ticket"].as_str().expect("ticket").to_string();
         let ws_url = format!("ws://127.0.0.1:{port}/api/experimental/client-mcp?name=tui&ticket={fresh}");
         let client_task = spawn_mcp_socket_client(ws_url);
@@ -10859,10 +10471,18 @@ mod client_mcp {
         // Wait until attached in /api/mcp
         let mut connected = false;
         for _ in 0..40 {
-            let listed: Value = http.get(format!("{base}/api/mcp")).send().await.unwrap().json().await.unwrap();
+            let listed: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/mcp")))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
             if listed["data"]
                 .as_array()
-                .map(|list| list.iter().any(|item| item["name"] == json!("tui") && item["status"]["status"] == json!("connected")))
+                .map(|list| {
+                    list.iter()
+                        .any(|item| item["name"] == json!("tui") && item["status"]["status"] == json!("connected"))
+                })
                 .unwrap_or(false)
             {
                 connected = true;
@@ -10881,9 +10501,7 @@ mod client_mcp {
         assert_eq!(output, "opened:user");
 
         // Disconnect removes the client and its tools
-        let disc = http
-            .post(format!("{base}/api/experimental/mcp/tui/disconnect"))
-            .send()
+        let disc = opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/mcp/tui/disconnect")))
             .await
             .expect("disconnect");
         assert_eq!(disc.status(), reqwest::StatusCode::NO_CONTENT);
@@ -10959,10 +10577,9 @@ mod mcp_oauth {
                 let header = format!(
                     r#"Bearer realm="mcp", resource_metadata="{base}/.well-known/oauth-protected-resource/mcp""#
                 );
-                response.headers_mut().insert(
-                    axum::http::header::WWW_AUTHENTICATE,
-                    HeaderValue::from_str(&header).unwrap(),
-                );
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::WWW_AUTHENTICATE, HeaderValue::from_str(&header).unwrap());
                 return response;
             }
             match message["method"].as_str().unwrap_or_default() {
@@ -11018,79 +10635,83 @@ mod mcp_oauth {
             let _ = axum::serve(listener, router).await;
         });
 
-        let http = reqwest::Client::builder()
+        let http = opencode_api::transport::client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("http");
         let base = format!("http://127.0.0.1:{port}");
 
         // 1. Add protected remote MCP server -> 204 and status is needs_auth with integrationID mcp_protected
-        let added = http
-            .put(format!("{base}/api/experimental/mcp/protected"))
-            .json(&json!({
+        let added =
+            opencode_api::transport::fetch(http.put(format!("{base}/api/experimental/mcp/protected")).json(&json!({
                 "config": { "type": "remote", "url": format!("http://127.0.0.1:{mock_port}/mcp") }
-            }))
-            .send()
+            })))
             .await
             .expect("add");
         assert_eq!(added.status(), reqwest::StatusCode::NO_CONTENT);
 
-        let listed: Value = http.get(format!("{base}/api/mcp")).send().await.unwrap().json().await.unwrap();
+        let listed: Value =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/mcp"))).await.unwrap().json().await.unwrap();
         assert_eq!(listed["data"][0]["status"]["status"], json!("needs_auth"), "{listed}");
         assert_eq!(listed["data"][0]["integrationID"], json!("mcp_protected"), "{listed}");
 
         // 2. Integration list exposes mcp_protected
-        let integrations: Value = http.get(format!("{base}/api/integration")).send().await.unwrap().json().await.unwrap();
+        let integrations: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/integration")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert!(
             integrations["data"]
                 .as_array()
-                .map(|list| list.iter().any(|item| item["id"] == json!("mcp_protected") && item["metadata"]["source"] == json!("mcp")))
+                .map(|list| list
+                    .iter()
+                    .any(|item| item["id"] == json!("mcp_protected") && item["metadata"]["source"] == json!("mcp")))
                 .unwrap_or(false),
             "{integrations}"
         );
 
         // 3. Start OAuth flow -> returns attemptID & PKCE authorize URL
-        let started: Value = http
-            .post(format!("{base}/api/integration/mcp_protected/connect/oauth"))
-            .json(&json!({ "methodID": "oauth" }))
-            .send()
-            .await
-            .expect("connect oauth")
-            .json()
-            .await
-            .expect("json");
+        let started: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/integration/mcp_protected/connect/oauth"))
+                .json(&json!({ "methodID": "oauth" })),
+        )
+        .await
+        .expect("connect oauth")
+        .json()
+        .await
+        .expect("json");
         let attempt_id = started["data"]["attemptID"].as_str().expect("attemptID").to_string();
         let auth_url = started["data"]["url"].as_str().expect("url");
         assert!(auth_url.contains("code_challenge_method=S256"), "{auth_url}");
         assert!(auth_url.contains("client_id=mcp_oauth_client"), "{auth_url}");
 
         // 4. Complete with authorization code -> 204, server reconnects, status is complete & connected
-        let completed = http
-            .post(format!("{base}/api/integration/mcp_protected/connect/oauth/{attempt_id}/complete"))
-            .json(&json!({ "code": "valid_code" }))
-            .send()
-            .await
-            .expect("complete");
+        let completed = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/integration/mcp_protected/connect/oauth/{attempt_id}/complete"))
+                .json(&json!({ "code": "valid_code" })),
+        )
+        .await
+        .expect("complete");
         assert_eq!(completed.status(), reqwest::StatusCode::NO_CONTENT);
 
-        let attempt_status: Value = http
-            .get(format!("{base}/api/integration/mcp_protected/connect/oauth/{attempt_id}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let attempt_status: Value = opencode_api::transport::fetch(
+            http.get(format!("{base}/api/integration/mcp_protected/connect/oauth/{attempt_id}")),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         assert_eq!(attempt_status["data"]["status"], json!("complete"), "{attempt_status}");
 
-        let mcp_after: Value = http.get(format!("{base}/api/mcp")).send().await.unwrap().json().await.unwrap();
+        let mcp_after: Value =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/mcp"))).await.unwrap().json().await.unwrap();
         assert_eq!(mcp_after["data"][0]["status"]["status"], json!("connected"), "{mcp_after}");
 
-        let output = app
-            .call_mcp("mcp__protected__secret_tool", json!({}))
-            .await
-            .expect("connected")
-            .expect("tool call");
+        let output =
+            app.call_mcp("mcp__protected__secret_tool", json!({})).await.expect("connected").expect("tool call");
         assert_eq!(output, "authorized!");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -11112,42 +10733,36 @@ mod provider_tool_loops {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap();
+        let http =
+            opencode_api::transport::client_builder().timeout(std::time::Duration::from_secs(10)).build().unwrap();
         let base = format!("http://127.0.0.1:{port}");
-        let created: Value = http
-            .post(format!("{base}/api/session"))
-            .json(&json!({ "title": "tool loop" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let created: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/session")).json(&json!({ "title": "tool loop" })),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         let id = created["data"]["id"].as_str().unwrap().to_string();
-        let res = http
-            .post(format!("{base}/api/session/{id}/prompt"))
-            .json(&json!({ "text": prompt_text }))
-            .send()
-            .await
-            .unwrap();
+        let res = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/session/{id}/prompt")).json(&json!({ "text": prompt_text })),
+        )
+        .await
+        .unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::OK);
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Ok(event) = events.recv().await {
-                    if event["type"] == json!("session.idle") {
-                        break;
-                    }
+                if let Ok(event) = events.recv().await
+                    && event["type"] == json!("session.idle")
+                {
+                    break;
                 }
             }
         })
         .await
         .expect("session.idle");
-        let ctx: Value = http
-            .get(format!("{base}/api/session/{id}/context"))
-            .send()
+        let ctx: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id}/context")))
             .await
             .unwrap()
             .json()
@@ -11158,9 +10773,9 @@ mod provider_tool_loops {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn openai_anthropic_and_gemini_run_multi_round_tool_loops() {
+        use axum::Json;
         use axum::extract::State;
         use axum::routing::post;
-        use axum::Json;
 
         let dir = std::env::temp_dir().join(format!("opencode-loops-{}", opencode_core::session::id("t")));
         std::fs::create_dir_all(&dir).unwrap();
@@ -11168,7 +10783,10 @@ mod provider_tool_loops {
 
         // A. OpenAI-compatible mock
         let oai_requests: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        async fn oai_handler(State(reqs): State<Arc<std::sync::Mutex<Vec<Value>>>>, Json(body): Json<Value>) -> Response {
+        async fn oai_handler(
+            State(reqs): State<Arc<std::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
             let round = {
                 let mut locked = reqs.lock().unwrap();
                 locked.push(body);
@@ -11180,16 +10798,19 @@ mod provider_tool_loops {
                     "data: [DONE]\n\n"
                 )
             } else {
-                concat!(
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"oai:ok\"}}]}\n\n",
-                    "data: [DONE]\n\n"
-                )
+                concat!("data: {\"choices\":[{\"delta\":{\"content\":\"oai:ok\"}}]}\n\n", "data: [DONE]\n\n")
             };
             ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
         }
         let oai_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let oai_port = oai_listener.local_addr().unwrap().port();
-        tokio::spawn(axum::serve(oai_listener, Router::new().route("/chat/completions", post(oai_handler)).with_state(oai_requests.clone())).into_future());
+        tokio::spawn(
+            axum::serve(
+                oai_listener,
+                Router::new().route("/chat/completions", post(oai_handler)).with_state(oai_requests.clone()),
+            )
+            .into_future(),
+        );
 
         let oai_cfg = opencode_core::Config::parse(&format!(
             r#"{{ "model": "oai/m", "providers": {{ "oai": {{ "settings": {{ "baseURL": "http://127.0.0.1:{oai_port}", "apiKey": "k" }}, "models": {{ "m": {{}} }} }} }} }}"#
@@ -11199,12 +10820,21 @@ mod provider_tool_loops {
         {
             let reqs = oai_requests.lock().unwrap();
             assert_eq!(reqs.len(), 2);
-            assert!(reqs[1]["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool" && m["content"] == "magic-42"));
+            assert!(
+                reqs[1]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "tool" && m["content"] == "magic-42")
+            );
         }
 
         // B. Anthropic mock
         let ant_requests: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        async fn ant_handler(State(reqs): State<Arc<std::sync::Mutex<Vec<Value>>>>, Json(body): Json<Value>) -> Response {
+        async fn ant_handler(
+            State(reqs): State<Arc<std::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
             let round = {
                 let mut locked = reqs.lock().unwrap();
                 locked.push(body);
@@ -11228,7 +10858,13 @@ mod provider_tool_loops {
         }
         let ant_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let ant_port = ant_listener.local_addr().unwrap().port();
-        tokio::spawn(axum::serve(ant_listener, Router::new().route("/messages", post(ant_handler)).with_state(ant_requests.clone())).into_future());
+        tokio::spawn(
+            axum::serve(
+                ant_listener,
+                Router::new().route("/messages", post(ant_handler)).with_state(ant_requests.clone()),
+            )
+            .into_future(),
+        );
 
         let ant_cfg = opencode_core::Config::parse(&format!(
             r#"{{ "model": "anthropic/claude", "providers": {{ "anthropic": {{ "package": "@opencode/ai/providers/anthropic", "settings": {{ "baseURL": "http://127.0.0.1:{ant_port}", "apiKey": "k" }}, "models": {{ "claude": {{}} }} }} }} }}"#
@@ -11245,26 +10881,31 @@ mod provider_tool_loops {
 
         // C. Gemini mock (thoughtSignature + usageMetadata in the same event + systemInstruction + functionResponse)
         let gem_requests: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        async fn gem_handler(State(reqs): State<Arc<std::sync::Mutex<Vec<Value>>>>, Json(body): Json<Value>) -> Response {
+        async fn gem_handler(
+            State(reqs): State<Arc<std::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
             let round = {
                 let mut locked = reqs.lock().unwrap();
                 locked.push(body);
                 locked.len()
             };
             let sse = if round == 1 {
-                concat!(
-                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"plan\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"note.txt\"}},\"thoughtSignature\":\"gsig_99\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7}}\n\n"
-                )
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"plan\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"note.txt\"}},\"thoughtSignature\":\"gsig_99\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7}}\n\n"
             } else {
-                concat!(
-                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gem:ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":4}}\n\n"
-                )
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gem:ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":4}}\n\n"
             };
             ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
         }
         let gem_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let gem_port = gem_listener.local_addr().unwrap().port();
-        tokio::spawn(axum::serve(gem_listener, Router::new().route("/models/{*rest}", post(gem_handler)).with_state(gem_requests.clone())).into_future());
+        tokio::spawn(
+            axum::serve(
+                gem_listener,
+                Router::new().route("/models/{*rest}", post(gem_handler)).with_state(gem_requests.clone()),
+            )
+            .into_future(),
+        );
 
         let gem_cfg = opencode_core::Config::parse(&format!(
             r#"{{ "model": "google/gemini-2.5", "providers": {{ "google": {{ "package": "@opencode/ai/providers/google", "settings": {{ "baseURL": "http://127.0.0.1:{gem_port}", "apiKey": "k" }}, "models": {{ "gemini-2.5": {{}} }} }} }} }}"#
@@ -11297,8 +10938,12 @@ mod semantic_parity {
     async fn semantic_parity_across_sessions_fs_permissions_forms_credentials_artifacts_and_spaces() {
         let dir = std::env::temp_dir().join(format!("opencode-parity-{}", opencode_core::session::id("p")));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("hello.txt"), "world
-").unwrap();
+        std::fs::write(
+            dir.join("hello.txt"),
+            "world
+",
+        )
+        .unwrap();
         let cfg = opencode_core::Config::parse(
             r#"{ "model": "flama/m", "providers": { "flama": { "name": "Flama", "settings": { "baseURL": "https://ai.tryflama.com/v1", "apiKey": "secret-key" }, "models": { "m": { "name": "M" } } } } }"#,
         );
@@ -11309,83 +10954,239 @@ mod semantic_parity {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap();
+        let http =
+            opencode_api::transport::client_builder().timeout(std::time::Duration::from_secs(10)).build().unwrap();
         let base = format!("http://127.0.0.1:{port}");
 
         // 1. Provider & model endpoints never leak apiKey
-        let providers: Value = http.get(format!("{base}/api/provider")).send().await.unwrap().json().await.unwrap();
+        let providers: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/provider")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert!(!providers.to_string().contains("secret-key"));
-        let models: Value = http.get(format!("{base}/api/model")).send().await.unwrap().json().await.unwrap();
+        let models: Value =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/model"))).await.unwrap().json().await.unwrap();
         assert_eq!(models["data"][0]["modelID"], json!("m"));
 
         // 2. Session CRUD + paging + fork + revert + export/import
-        let s1: Value = http.post(format!("{base}/api/session")).json(&json!({ "title": "one" })).send().await.unwrap().json().await.unwrap();
+        let s1: Value =
+            opencode_api::transport::fetch(http.post(format!("{base}/api/session")).json(&json!({ "title": "one" })))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         let id1 = s1["data"]["id"].as_str().unwrap().to_string();
-        let s2: Value = http.post(format!("{base}/api/session")).json(&json!({ "title": "two" })).send().await.unwrap().json().await.unwrap();
+        let s2: Value =
+            opencode_api::transport::fetch(http.post(format!("{base}/api/session")).json(&json!({ "title": "two" })))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         let id2 = s2["data"]["id"].as_str().unwrap().to_string();
         assert_ne!(id1, id2);
 
-        let page1: Value = http.get(format!("{base}/api/session?limit=1")).send().await.unwrap().json().await.unwrap();
+        let page1: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session?limit=1")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(page1["data"].as_array().unwrap().len(), 1);
         let cursor = page1["cursor"]["next"].as_str().expect("next cursor");
-        let page2: Value = http.get(format!("{base}/api/session?limit=1&cursor={cursor}")).send().await.unwrap().json().await.unwrap();
+        let page2: Value =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/session?limit=1&cursor={cursor}")))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         assert_eq!(page2["data"].as_array().unwrap().len(), 1);
         assert_ne!(page1["data"][0]["id"], page2["data"][0]["id"]);
 
         app.store.append(&id1, opencode_core::message::Message::user("m1".to_string())).await.unwrap();
         app.store.append(&id1, opencode_core::message::Message::user("m2".to_string())).await.unwrap();
-        let msgs: Value = http.get(format!("{base}/api/session/{id1}/message?order=asc&limit=1")).send().await.unwrap().json().await.unwrap();
+        let msgs: Value =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id1}/message?order=asc&limit=1")))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         let m1_id = msgs["data"][0]["id"].as_str().unwrap().to_string();
         let m_next = msgs["cursor"]["next"].as_str().unwrap();
-        let msgs2: Value = http.get(format!("{base}/api/session/{id1}/message?order=asc&limit=1&cursor={m_next}")).send().await.unwrap().json().await.unwrap();
+        let msgs2: Value = opencode_api::transport::fetch(
+            http.get(format!("{base}/api/session/{id1}/message?order=asc&limit=1&cursor={m_next}")),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         let m2_id = msgs2["data"][0]["id"].as_str().unwrap().to_string();
         assert_ne!(m1_id, m2_id);
 
         // Fork before m2 -> only m1 copied
-        let forked: Value = http.post(format!("{base}/api/session/{id1}/fork")).json(&json!({ "before": m2_id })).send().await.unwrap().json().await.unwrap();
+        let forked: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/session/{id1}/fork")).json(&json!({ "before": m2_id })),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         let fid = forked["data"]["id"].as_str().unwrap();
-        let f_msgs: Value = http.get(format!("{base}/api/session/{fid}/context")).send().await.unwrap().json().await.unwrap();
+        let f_msgs: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{fid}/context")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(f_msgs["data"].as_array().unwrap().len(), 1);
 
         // Stage revert at m2, commit -> m2 removed
-        assert_eq!(http.post(format!("{base}/api/session/{id1}/revert/stage")).json(&json!({ "messageID": m2_id })).send().await.unwrap().status(), reqwest::StatusCode::OK);
-        assert_eq!(http.post(format!("{base}/api/session/{id1}/revert/commit")).send().await.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
-        let after_rev: Value = http.get(format!("{base}/api/session/{id1}/context")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(
+            opencode_api::transport::fetch(
+                http.post(format!("{base}/api/session/{id1}/revert/stage")).json(&json!({ "messageID": m2_id }))
+            )
+            .await
+            .unwrap()
+            .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            opencode_api::transport::fetch(http.post(format!("{base}/api/session/{id1}/revert/commit")))
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NO_CONTENT
+        );
+        let after_rev: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id1}/context")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(after_rev["data"].as_array().unwrap().len(), 1);
 
         // Export + import round-trip
-        let exported: Value = http.get(format!("{base}/api/experimental/session/{id1}/export")).send().await.unwrap().json().await.unwrap();
-        let imported: Value = http.post(format!("{base}/api/experimental/session/import")).json(&exported["data"]).send().await.unwrap().json().await.unwrap();
+        let exported: Value =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/session/{id1}/export")))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        let imported: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/session/import")).json(&exported["data"]),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         assert_ne!(imported["data"]["id"], json!(id1));
 
         // 3. FS write, read, list, find, escape refusal
-        assert_eq!(http.post(format!("{base}/api/experimental/fs/write?path=sub/new.txt")).body("abc").send().await.unwrap().status(), reqwest::StatusCode::OK);
-        let read_back = http.get(format!("{base}/api/fs/read/sub/new.txt")).send().await.unwrap().text().await.unwrap();
+        assert_eq!(
+            opencode_api::transport::fetch(
+                http.post(format!("{base}/api/experimental/fs/write?path=sub/new.txt")).body("abc")
+            )
+            .await
+            .unwrap()
+            .status(),
+            reqwest::StatusCode::OK
+        );
+        let read_back = opencode_api::transport::fetch(http.get(format!("{base}/api/fs/read/sub/new.txt")))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert_eq!(read_back, "abc");
-        let escape = http.get(format!("{base}/api/fs/read/..%2Fetc%2Fpasswd")).send().await.unwrap().status();
-        assert!(escape == reqwest::StatusCode::BAD_REQUEST || escape == reqwest::StatusCode::NOT_FOUND || escape == reqwest::StatusCode::FORBIDDEN);
-        let found: Value = http.get(format!("{base}/api/fs/find?query=new.txt")).send().await.unwrap().json().await.unwrap();
+        let escape = opencode_api::transport::fetch(http.get(format!("{base}/api/fs/read/..%2Fetc%2Fpasswd")))
+            .await
+            .unwrap()
+            .status();
+        assert!(
+            escape == reqwest::StatusCode::BAD_REQUEST
+                || escape == reqwest::StatusCode::NOT_FOUND
+                || escape == reqwest::StatusCode::FORBIDDEN
+        );
+        let found: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/fs/find?query=new.txt")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert!(found.to_string().contains("sub/new.txt"));
 
         // 4. Permissions saved + forms + credentials + artifacts + spaces + push + machine
-        let saved: Value = http.post(format!("{base}/api/session/{id1}/permission")).json(&json!({ "action": "bash", "resources": ["ls"] })).send().await.unwrap().json().await.unwrap();
+        let saved: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/session/{id1}/permission"))
+                .json(&json!({ "action": "bash", "resources": ["ls"] })),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         let pid = saved["data"]["id"].as_str().unwrap();
-        assert_eq!(http.post(format!("{base}/api/session/{id1}/permission/{pid}/reply")).json(&json!({ "decision": "allow" })).send().await.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            opencode_api::transport::fetch(
+                http.post(format!("{base}/api/session/{id1}/permission/{pid}/reply"))
+                    .json(&json!({ "decision": "allow" }))
+            )
+            .await
+            .unwrap()
+            .status(),
+            reqwest::StatusCode::NO_CONTENT
+        );
 
-        let form: Value = http.post(format!("{base}/api/session/{id1}/form")).json(&json!({ "title": "Pick", "fields": [{ "id": "f1", "type": "text", "label": "Val" }] })).send().await.unwrap().json().await.unwrap();
+        let form: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/session/{id1}/form"))
+                .json(&json!({ "title": "Pick", "fields": [{ "id": "f1", "type": "text", "label": "Val" }] })),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         let form_id = form["data"]["id"].as_str().unwrap();
-        assert_eq!(http.post(format!("{base}/api/session/{id1}/form/{form_id}/reply")).json(&json!({ "answer": { "f1": "ok" } })).send().await.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            opencode_api::transport::fetch(
+                http.post(format!("{base}/api/session/{id1}/form/{form_id}/reply"))
+                    .json(&json!({ "answer": { "f1": "ok" } }))
+            )
+            .await
+            .unwrap()
+            .status(),
+            reqwest::StatusCode::NO_CONTENT
+        );
 
-        let cred: Value = http.post(format!("{base}/api/credential")).json(&json!({ "integrationID": "flama", "label": "c", "value": { "type": "key", "key": "k2" }, "activate": true })).send().await.unwrap().json().await.unwrap();
+        let cred: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/credential")).json(&json!({ "integrationID": "flama", "label": "c", "value": { "type": "key", "key": "k2" }, "activate": true }))).await.unwrap().json().await.unwrap();
         let cid = cred["data"]["id"].as_str().unwrap();
-        assert_eq!(http.delete(format!("{base}/api/credential/{cid}")).send().await.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            opencode_api::transport::fetch(http.delete(format!("{base}/api/credential/{cid}"))).await.unwrap().status(),
+            reqwest::StatusCode::NO_CONTENT
+        );
 
-        let art: Value = http.post(format!("{base}/api/experimental/artifacts")).json(&json!({ "title": "Page", "files": { "index.html": "<h1>hi</h1>" }, "entry": "index.html", "sessionID": id1 })).send().await.unwrap().json().await.unwrap();
+        let art: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/artifacts")).json(&json!({ "title": "Page", "files": { "index.html": "<h1>hi</h1>" }, "entry": "index.html", "sessionID": id1 }))).await.unwrap().json().await.unwrap();
         let aid = art["data"]["id"].as_str().unwrap();
-        assert_eq!(http.get(format!("{base}/api/experimental/artifacts/{aid}/view/index.html")).send().await.unwrap().text().await.unwrap(), "<h1>hi</h1>");
+        assert_eq!(
+            opencode_api::transport::fetch(
+                http.get(format!("{base}/api/experimental/artifacts/{aid}/view/index.html"))
+            )
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+            "<h1>hi</h1>"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -11422,9 +11223,7 @@ mod active_and_tunnel_and_rpc {
         tokio::spawn(
             axum::serve(
                 mock_listener,
-                Router::new()
-                    .route("/chat/completions", axum::routing::post(slow_completions))
-                    .with_state(release_rx),
+                Router::new().route("/chat/completions", axum::routing::post(slow_completions)).with_state(release_rx),
             )
             .into_future(),
         );
@@ -11439,58 +11238,96 @@ mod active_and_tunnel_and_rpc {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(axum::serve(listener, crate::router(app.clone())).into_future());
-        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().unwrap();
+        let http =
+            opencode_api::transport::client_builder().timeout(std::time::Duration::from_secs(10)).build().unwrap();
         let base = format!("http://127.0.0.1:{port}");
 
-        let created: Value = http.post(format!("{base}/api/session")).json(&json!({})).send().await.unwrap().json().await.unwrap();
-        let id = created["data"]["id"].as_str().unwrap().to_string();
-
-        let empty: Value = http.get(format!("{base}/api/session/active")).send().await.unwrap().json().await.unwrap();
-        assert_eq!(empty["data"], json!({}));
-
-        assert_eq!(
-            http.post(format!("{base}/api/session/{id}/prompt")).json(&json!({ "text": "hold" })).send().await.unwrap().status(),
-            reqwest::StatusCode::OK
-        );
-
-        let while_running: Value = http.get(format!("{base}/api/session/active")).send().await.unwrap().json().await.unwrap();
-        let decoded: opencode_api_types::SessionActiveOutput = serde_json::from_value(while_running["data"].clone()).unwrap();
-        assert_eq!(decoded.get(&id).map(|v| v.r#type.as_str()), Some("running"));
-
-        // A compaction asked for while the turn runs waits in the inbox instead of overlapping it.
-        let compacted: Value = http
-            .post(format!("{base}/api/session/{id}/compact"))
-            .json(&json!({}))
-            .send()
+        let created: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/session")).json(&json!({})))
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
+        let id = created["data"]["id"].as_str().unwrap().to_string();
+
+        let empty: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/active")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(empty["data"], json!({}));
+
+        assert_eq!(
+            opencode_api::transport::fetch(
+                http.post(format!("{base}/api/session/{id}/prompt")).json(&json!({ "text": "hold" }))
+            )
+            .await
+            .unwrap()
+            .status(),
+            reqwest::StatusCode::OK
+        );
+
+        let while_running: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/active")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let decoded: opencode_api_types::SessionActiveOutput =
+            serde_json::from_value(while_running["data"].clone()).unwrap();
+        assert_eq!(decoded.get(&id).map(|v| v.r#type.as_str()), Some("running"));
+
+        // A compaction asked for while the turn runs waits in the inbox instead of overlapping it.
+        let compacted: Value =
+            opencode_api::transport::fetch(http.post(format!("{base}/api/session/{id}/compact")).json(&json!({})))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         assert_eq!(compacted["data"]["type"], json!("compaction"));
-        let waiting: Value = http.get(format!("{base}/api/session/{id}/inbox")).send().await.unwrap().json().await.unwrap();
-        assert!(waiting["data"].as_array().unwrap().iter().any(|item| item["type"] == json!("compaction")), "{waiting}");
+        let waiting: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id}/inbox")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            waiting["data"].as_array().unwrap().iter().any(|item| item["type"] == json!("compaction")),
+            "{waiting}"
+        );
 
         let _ = release_tx.send(true);
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Ok(event) = events.recv().await {
-                    if event["type"] == json!("session.idle") && event["data"]["sessionID"] == json!(id) {
-                        break;
-                    }
+                if let Ok(event) = events.recv().await
+                    && event["type"] == json!("session.idle")
+                    && event["data"]["sessionID"] == json!(id)
+                {
+                    break;
                 }
             }
         })
         .await
         .expect("idle");
 
-        let after: Value = http.get(format!("{base}/api/session/active")).send().await.unwrap().json().await.unwrap();
+        let after: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/active")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(after["data"], json!({}));
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                let inbox: Value =
-                    http.get(format!("{base}/api/session/{id}/inbox")).send().await.unwrap().json().await.unwrap();
+                let inbox: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id}/inbox")))
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
                 if inbox["data"].as_array().map(Vec::is_empty).unwrap_or(true) {
                     break;
                 }
@@ -11500,26 +11337,28 @@ mod active_and_tunnel_and_rpc {
         .await
         .expect("the queued compaction was delivered");
 
-        let ordered: Value = http
-            .get(format!("{base}/api/session/{id}/message?order=asc"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let types: Vec<&str> = ordered["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|message| message["type"].as_str())
-            .collect();
+        let ordered: Value =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/session/{id}/message?order=asc")))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        let types: Vec<&str> =
+            ordered["data"].as_array().unwrap().iter().filter_map(|message| message["type"].as_str()).collect();
         let compaction = types.iter().position(|kind| *kind == "compaction").expect("compaction row");
         let idle = types.iter().position(|kind| *kind == "idle").expect("idle row");
         assert!(compaction < idle, "the queued compaction must precede idle: {types:?}");
 
         // RPC built-ins
-        let ping: Value = http.post(format!("{base}/api/rpc/server/ping")).json(&json!({ "input": { "n": 1 } })).send().await.unwrap().json().await.unwrap();
+        let ping: Value = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/rpc/server/ping")).json(&json!({ "input": { "n": 1 } })),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         assert_eq!(ping["output"]["ok"], json!(true));
         assert_eq!(ping["output"]["input"]["n"], json!(1));
 
@@ -11534,7 +11373,7 @@ mod active_and_tunnel_and_rpc {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(axum::serve(listener, crate::router(app.clone())).into_future());
-        let http = reqwest::Client::new();
+        let http = opencode_api::transport::http_client();
 
         let attach_request = tokio_tungstenite::tungstenite::http::Request::builder()
             .uri(format!(
@@ -11550,25 +11389,25 @@ mod active_and_tunnel_and_rpc {
             .unwrap();
         let (mut attachment, _) = tokio_tungstenite::connect_async(attach_request).await.expect("attachment upgrades");
 
-        let minted: Value = http
-            .post(format!("http://127.0.0.1:{port}/api/rpc/experimental.browser/tunnel.ticket"))
-            .json(&json!({ "input": { "sessionID": "ses_1", "connectionID": "conn_1", "protocol": 1 } }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let minted: Value = opencode_api::transport::fetch(
+            http.post(format!("http://127.0.0.1:{port}/api/rpc/experimental.browser/tunnel.ticket"))
+                .json(&json!({ "input": { "sessionID": "ses_1", "connectionID": "conn_1", "protocol": 1 } })),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         let ticket = minted["output"]["ticket"].as_str().expect("ticket").to_string();
         assert_eq!(minted["output"]["expiresIn"], json!(30));
         assert_eq!(minted["output"]["protocol"], json!(1));
 
-        let missing: reqwest::Response = http
-            .post(format!("http://127.0.0.1:{port}/api/rpc/experimental.browser/tunnel.ticket"))
-            .json(&json!({ "input": { "sessionID": "ses_1", "connectionID": "conn_missing", "protocol": 1 } }))
-            .send()
-            .await
-            .unwrap();
+        let missing: reqwest::Response = opencode_api::transport::fetch(
+            http.post(format!("http://127.0.0.1:{port}/api/rpc/experimental.browser/tunnel.ticket"))
+                .json(&json!({ "input": { "sessionID": "ses_1", "connectionID": "conn_missing", "protocol": 1 } })),
+        )
+        .await
+        .unwrap();
         assert_eq!(missing.status(), reqwest::StatusCode::BAD_REQUEST);
 
         let tunnel_request = tokio_tungstenite::tungstenite::http::Request::builder()
@@ -11587,15 +11426,13 @@ mod active_and_tunnel_and_rpc {
         let (mut tunnel, _) = tokio_tungstenite::connect_async(tunnel_request).await.expect("tunnel upgrades");
 
         attachment.send(ClientMessage::Binary(vec![1, 2, 3].into())).await.unwrap();
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), tunnel.next()).await.unwrap().unwrap().unwrap();
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_secs(5), tunnel.next()).await.unwrap().unwrap().unwrap();
         assert_eq!(frame, ClientMessage::Binary(vec![1, 2, 3].into()));
 
         tunnel.send(ClientMessage::Binary(vec![9, 8, 7].into())).await.unwrap();
-        let back = tokio::time::timeout(std::time::Duration::from_secs(5), attachment.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let back =
+            tokio::time::timeout(std::time::Duration::from_secs(5), attachment.next()).await.unwrap().unwrap().unwrap();
         assert_eq!(back, ClientMessage::Binary(vec![9, 8, 7].into()));
 
         let reuse = tokio_tungstenite::tungstenite::http::Request::builder()
@@ -11643,9 +11480,14 @@ mod active_and_tunnel_and_rpc {
         );
 
         // Query-string ticket is always 403
-        let http = reqwest::Client::new();
+        let http = opencode_api::transport::http_client();
         assert_eq!(
-            http.get(format!("http://127.0.0.1:{port}/api/experimental/browser/tunnel?ticket=btkt_1")).send().await.unwrap().status(),
+            opencode_api::transport::fetch(
+                http.get(format!("http://127.0.0.1:{port}/api/experimental/browser/tunnel?ticket=btkt_1"))
+            )
+            .await
+            .unwrap()
+            .status(),
             reqwest::StatusCode::FORBIDDEN
         );
 
@@ -11665,7 +11507,8 @@ mod active_and_tunnel_and_rpc {
         let (mut socket, _) = tokio_tungstenite::connect_async(request).await.expect("tunnel upgrades");
 
         from_att_tx.send(vec![1, 2, 3, 4]).unwrap();
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
         assert_eq!(frame, ClientMessage::Binary(vec![1, 2, 3, 4].into()));
 
         socket.send(ClientMessage::Binary(vec![9, 8, 7].into())).await.unwrap();

@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The same ceiling the TypeScript tool layer uses for a tool's output.
 pub const OUTPUT_LIMIT: usize = 30_000;
@@ -332,7 +332,9 @@ pub async fn execute_with_lsp(call: &Call, directory: &Path, lsp: &crate::lsp::L
                         Err(error) => Outcome::failed(format!("{path}: {error}")),
                     }
                 }
-                many => Outcome::failed(format!("{path}: oldString appears {many} times; add context to make it unique")),
+                many => {
+                    Outcome::failed(format!("{path}: oldString appears {many} times; add context to make it unique"))
+                }
             }
         }
         "bash" => {
@@ -348,7 +350,8 @@ pub async fn execute_with_lsp(call: &Call, directory: &Path, lsp: &crate::lsp::L
                 .spawn();
             match child {
                 Ok(child) => {
-                    match tokio::time::timeout(std::time::Duration::from_secs(seconds), child.wait_with_output()).await {
+                    match tokio::time::timeout(std::time::Duration::from_secs(seconds), child.wait_with_output()).await
+                    {
                         Ok(Ok(output)) => {
                             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
                             text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -369,12 +372,19 @@ pub async fn execute_with_lsp(call: &Call, directory: &Path, lsp: &crate::lsp::L
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return Outcome::failed("webfetch needs an http(s) url");
             }
-            match webfetch_client().get(&url).timeout(std::time::Duration::from_secs(30)).send().await {
+            match opencode_api::transport::fetch(
+                webfetch_client().get(&url).timeout(std::time::Duration::from_secs(30)),
+            )
+            .await
+            {
                 Ok(response) => {
                     let status = response.status();
                     match response.text().await {
                         Ok(body) if status.is_success() => Outcome::ok(body),
-                        Ok(body) => Outcome::failed(format!("{url}: HTTP {status}: {}", body.chars().take(200).collect::<String>())),
+                        Ok(body) => Outcome::failed(format!(
+                            "{url}: HTTP {status}: {}",
+                            body.chars().take(200).collect::<String>()
+                        )),
                         Err(error) => Outcome::failed(error.to_string()),
                     }
                 }
@@ -552,9 +562,18 @@ fn glob_match(directory: &Path, pattern: &str, limit: usize) -> Result<Vec<Strin
     Ok(found)
 }
 
-fn grep(directory: &Path, root: &Path, pattern: &str, include: Option<&str>, limit: usize) -> Result<Vec<String>, String> {
+fn grep(
+    directory: &Path,
+    root: &Path,
+    pattern: &str,
+    include: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>, String> {
     let regex = regex::Regex::new(pattern).map_err(|error| format!("bad pattern: {error}"))?;
-    let include = include.map(|pattern| regex::Regex::new(&glob_to_regex(pattern))).transpose().map_err(|error| error.to_string())?;
+    let include = include
+        .map(|pattern| regex::Regex::new(&glob_to_regex(pattern)))
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let base = root.strip_prefix(directory).map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
     let mut found = Vec::new();
     walk(directory, |path, is_dir| {
@@ -598,8 +617,11 @@ mod tests {
     fn tempdir() -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir()
-            .join(format!("oc-tool-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let path = std::env::temp_dir().join(format!(
+            "oc-tool-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&path).unwrap();
         path
     }
@@ -663,11 +685,8 @@ mod tests {
             let sub = dir.join(format!("pkg_{group}/src"));
             std::fs::create_dir_all(&sub).unwrap();
             for file in 0..50 {
-                let body = if file == 0 {
-                    "pub fn needle_target() -> i32 { 42 }\n"
-                } else {
-                    "pub fn filler() -> i32 { 1 }\n"
-                };
+                let body =
+                    if file == 0 { "pub fn needle_target() -> i32 { 42 }\n" } else { "pub fn filler() -> i32 { 1 }\n" };
                 std::fs::write(sub.join(format!("mod_{file}.rs")), body).unwrap();
             }
         }

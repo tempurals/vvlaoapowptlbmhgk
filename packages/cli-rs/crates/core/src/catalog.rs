@@ -50,13 +50,13 @@ impl Catalog {
         let Some(providers) = value.as_object() else { return Self::default() };
         let mut decoded = providers
             .iter()
-            .filter_map(|(id, provider)| {
+            .map(|(id, provider)| {
                 let models = provider
                     .get("models")
                     .and_then(Value::as_object)
                     .map(|models| models.values().filter_map(decode_model).collect())
                     .unwrap_or_default();
-                Some(Provider {
+                Provider {
                     id: id.clone(),
                     name: provider.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
                     env: provider
@@ -65,7 +65,7 @@ impl Catalog {
                         .map(|env| env.iter().filter_map(Value::as_str).map(str::to_string).collect())
                         .unwrap_or_default(),
                     models,
-                })
+                }
             })
             .collect::<Vec<_>>();
         decoded.sort_by(|left, right| left.id.cmp(&right.id));
@@ -82,10 +82,13 @@ fn decode_model(value: &Value) -> Option<Model> {
         .or_else(|| value.get("api").and_then(Value::as_object).and_then(|api| api.keys().next().map(String::as_str)));
     let api = api_key.and_then(|key| value.get("api").and_then(|api| api.get(key)));
     let cost = value.get("cost").and_then(|cost| cost.get("text"));
-    let price = |kind: &str| cost.and_then(|cost| cost.get(kind)).and_then(|kind| kind.get("price")).and_then(Value::as_f64);
+    let price =
+        |kind: &str| cost.and_then(|cost| cost.get(kind)).and_then(|kind| kind.get("price")).and_then(Value::as_f64);
     let input_price = price("input").unwrap_or(0.0);
     let output_price = price("output").unwrap_or(0.0);
-    let cache = |kind: &str| cost.and_then(|cost| cost.get(kind)).and_then(|kind| kind.get("cache")).cloned().unwrap_or(Value::Null);
+    let cache = |kind: &str| {
+        cost.and_then(|cost| cost.get(kind)).and_then(|kind| kind.get("cache")).cloned().unwrap_or(Value::Null)
+    };
     let reasoning = value
         .pointer("/capabilities/reasoning")
         .filter(|reasoning| reasoning.get("supported").and_then(Value::as_bool).unwrap_or(false))
@@ -124,10 +127,7 @@ fn decode_model(value: &Value) -> Option<Model> {
         }]),
         compatibility,
         base_url: api.and_then(|api| api.get("base_url")).and_then(Value::as_str).map(str::to_string),
-        package: api
-            .and_then(|api| api.pointer("/sdk/opencodeai"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        package: api.and_then(|api| api.pointer("/sdk/opencodeai")).and_then(Value::as_str).map(str::to_string),
         free: input_price == 0.0 && output_price == 0.0,
     })
 }
@@ -177,6 +177,83 @@ impl Catalog {
 /// Provider settings are JavaScript objects; keep the shape useful for callers that only need the map.
 pub fn object(value: &Value) -> Map<String, Value> {
     value.as_object().cloned().unwrap_or_default()
+}
+
+const CATALOG_URL: &str = "https://models.opencode.ai/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription&include=openai-codex,openai-chatgpt";
+const REFRESH: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+impl Catalog {
+    /// The live catalog when it can be fetched, its cached copy when fresh or the fetch fails, and the bundled
+    /// snapshot as the last resort. One startup fetch at most; a cache younger than an hour avoids the network.
+    pub fn load(data: &std::path::Path) -> Self {
+        let directory = data.to_path_buf();
+        let body_path = directory.join("catalog.json");
+        let etag_path = directory.join("catalog.etag");
+        let fresh = std::fs::metadata(&body_path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < REFRESH);
+        let cached = std::fs::read_to_string(&body_path).ok();
+        if fresh && let Some(text) = &cached {
+            let decoded = Self::from_text(text);
+            if !decoded.providers.is_empty() {
+                return decoded;
+            }
+        }
+        let etag = std::fs::read_to_string(&etag_path)
+            .ok()
+            .map(|etag| etag.trim().to_string())
+            .filter(|etag| !etag.is_empty());
+        let fetched = std::thread::spawn(move || fetch(etag)).join().ok().flatten();
+        if let Some((text, etag)) = fetched {
+            let _ = std::fs::create_dir_all(&directory);
+            let _ = std::fs::write(&body_path, &text);
+            match etag {
+                Some(etag) => {
+                    let _ = std::fs::write(&etag_path, etag);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&etag_path);
+                }
+            }
+            let decoded = Self::from_text(&text);
+            if !decoded.providers.is_empty() {
+                return decoded;
+            }
+        }
+        cached
+            .and_then(|text| Some(Self::from_text(&text)).filter(|catalog| !catalog.providers.is_empty()))
+            .unwrap_or_else(Self::bundled)
+    }
+
+    fn from_text(text: &str) -> Self {
+        serde_json::from_str::<Value>(text).map(|value| Self::from_value(&value)).unwrap_or_default()
+    }
+}
+
+fn fetch(etag: Option<String>) -> Option<(String, Option<String>)> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    runtime.block_on(async move {
+        let request = opencode_api::transport::http_client()
+            .get(CATALOG_URL)
+            .timeout(std::time::Duration::from_secs(15))
+            .header("user-agent", "opencode-rs");
+        let request = match etag {
+            Some(etag) => request.header("if-none-match", etag),
+            None => request,
+        };
+        let response = opencode_api::transport::fetch(request).await.ok()?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return None;
+        }
+        if !response.status().is_success() {
+            return None;
+        }
+        let etag = response.headers().get("etag").and_then(|value| value.to_str().ok()).map(str::to_string);
+        Some((response.text().await.ok()?, etag))
+    })
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use super::*;
 use axum::routing::{get, post};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const VIDEO: &[u8] = b"\x00\x00\x00\x18ftypmp42fake-video";
 
@@ -69,14 +69,12 @@ async fn video_job_polls_the_provider_and_materializes_the_video_blob() {
     let (base, server_task) = serve(crate::router(app.clone())).await;
     let http = opencode_core::provider::client();
 
-    let started: Value = http
-        .post(format!("{base}/api/experimental/generate/video"))
-        .json(&json!({
+    let started: Value =
+        opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/generate/video")).json(&json!({
             "model": { "providerID": "xai", "id": "grok-video" },
             "prompt": "a fox",
             "duration": 2
-        }))
-        .send()
+        })))
         .await
         .unwrap()
         .json()
@@ -90,9 +88,7 @@ async fn video_job_polls_the_provider_and_materializes_the_video_blob() {
     assert!(hex[..12].bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert!(hex[12..].bytes().all(|byte| byte.is_ascii_alphanumeric()));
 
-    let first: Value = http
-        .get(format!("{base}/api/experimental/generate/video/{id}"))
-        .send()
+    let first: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/generate/video/{id}")))
         .await
         .unwrap()
         .json()
@@ -100,9 +96,7 @@ async fn video_job_polls_the_provider_and_materializes_the_video_blob() {
         .unwrap();
     assert_eq!(first["data"]["status"], "running");
 
-    let done: Value = http
-        .get(format!("{base}/api/experimental/generate/video/{id}"))
-        .send()
+    let done: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/generate/video/{id}")))
         .await
         .unwrap()
         .json()
@@ -110,9 +104,7 @@ async fn video_job_polls_the_provider_and_materializes_the_video_blob() {
         .unwrap();
     assert_eq!(done["data"]["status"], "completed");
     let blob = done["data"]["blobs"][0]["id"].as_str().unwrap();
-    let bytes = http
-        .get(format!("{base}/api/experimental/blob/{blob}/content"))
-        .send()
+    let bytes = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/blob/{blob}/content")))
         .await
         .unwrap()
         .bytes()
@@ -120,21 +112,21 @@ async fn video_job_polls_the_provider_and_materializes_the_video_blob() {
         .unwrap();
     assert_eq!(bytes.as_ref(), VIDEO);
 
-    let wrong: reqwest::Response = http
-        .post(format!("{base}/api/experimental/generate/video"))
-        .json(&json!({ "model": { "providerID": "xai", "id": "chat" }, "prompt": "x" }))
-        .send()
-        .await
-        .unwrap();
+    let wrong: reqwest::Response = opencode_api::transport::fetch(
+        http.post(format!("{base}/api/experimental/generate/video"))
+            .json(&json!({ "model": { "providerID": "xai", "id": "chat" }, "prompt": "x" })),
+    )
+    .await
+    .unwrap();
     assert_eq!(wrong.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(wrong.json::<Value>().await.unwrap()["_tag"], "UnsupportedModelError");
     assert_eq!(polls.load(Ordering::SeqCst), 2);
 
-    let missing = http
-        .get(format!("{base}/api/experimental/generate/video/video_00000000000000000000000000"))
-        .send()
-        .await
-        .unwrap();
+    let missing = opencode_api::transport::fetch(
+        http.get(format!("{base}/api/experimental/generate/video/video_00000000000000000000000000")),
+    )
+    .await
+    .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
     server_task.abort();
@@ -206,14 +198,12 @@ async fn openrouter_video_jobs_submit_poll_and_download_with_the_provider_key() 
     let (base, server_task) = serve(crate::router(app.clone())).await;
     let http = opencode_core::provider::client();
 
-    let started: Value = http
-        .post(format!("{base}/api/experimental/generate/video"))
-        .json(&json!({
+    let started: Value =
+        opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/generate/video")).json(&json!({
             "model": { "providerID": "openrouter", "id": "google/veo-3" },
             "prompt": "a garden",
             "duration": 8
-        }))
-        .send()
+        })))
         .await
         .unwrap()
         .json()
@@ -222,9 +212,7 @@ async fn openrouter_video_jobs_submit_poll_and_download_with_the_provider_key() 
     let id = started["data"]["id"].as_str().unwrap().to_string();
     assert_eq!(started["data"]["status"], "running");
 
-    let first: Value = http
-        .get(format!("{base}/api/experimental/generate/video/{id}"))
-        .send()
+    let first: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/generate/video/{id}")))
         .await
         .unwrap()
         .json()
@@ -232,9 +220,7 @@ async fn openrouter_video_jobs_submit_poll_and_download_with_the_provider_key() 
         .unwrap();
     assert_eq!(first["data"]["status"], "running");
 
-    let done: Value = http
-        .get(format!("{base}/api/experimental/generate/video/{id}"))
-        .send()
+    let done: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/generate/video/{id}")))
         .await
         .unwrap()
         .json()
@@ -243,9 +229,7 @@ async fn openrouter_video_jobs_submit_poll_and_download_with_the_provider_key() 
     assert_eq!(done["data"]["status"], "completed");
     assert_eq!(done["data"]["blobs"][0]["mime"], "video/mp4");
     let blob = done["data"]["blobs"][0]["id"].as_str().unwrap();
-    let bytes = http
-        .get(format!("{base}/api/experimental/blob/{blob}/content"))
-        .send()
+    let bytes = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/blob/{blob}/content")))
         .await
         .unwrap()
         .bytes()
@@ -336,14 +320,12 @@ async fn hailuo_tasks_retrieve_their_file_before_downloading() {
     let (base, server_task) = serve(crate::router(app.clone())).await;
     let http = opencode_core::provider::client();
 
-    let started: Value = http
-        .post(format!("{base}/api/experimental/generate/video"))
-        .json(&json!({
+    let started: Value =
+        opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/generate/video")).json(&json!({
             "model": { "providerID": "minimax", "id": "minimax-hailuo-02" },
             "prompt": "a crane",
             "start": { "url": "https://example.com/first.png" }
-        }))
-        .send()
+        })))
         .await
         .unwrap()
         .json()
@@ -351,9 +333,7 @@ async fn hailuo_tasks_retrieve_their_file_before_downloading() {
         .unwrap();
     let id = started["data"]["id"].as_str().unwrap().to_string();
 
-    let first: Value = http
-        .get(format!("{base}/api/experimental/generate/video/{id}"))
-        .send()
+    let first: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/generate/video/{id}")))
         .await
         .unwrap()
         .json()
@@ -361,9 +341,7 @@ async fn hailuo_tasks_retrieve_their_file_before_downloading() {
         .unwrap();
     assert_eq!(first["data"]["status"], "running");
 
-    let done: Value = http
-        .get(format!("{base}/api/experimental/generate/video/{id}"))
-        .send()
+    let done: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/generate/video/{id}")))
         .await
         .unwrap()
         .json()
@@ -371,9 +349,7 @@ async fn hailuo_tasks_retrieve_their_file_before_downloading() {
         .unwrap();
     assert_eq!(done["data"]["status"], "completed");
     let blob = done["data"]["blobs"][0]["id"].as_str().unwrap();
-    let bytes = http
-        .get(format!("{base}/api/experimental/blob/{blob}/content"))
-        .send()
+    let bytes = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/blob/{blob}/content")))
         .await
         .unwrap()
         .bytes()

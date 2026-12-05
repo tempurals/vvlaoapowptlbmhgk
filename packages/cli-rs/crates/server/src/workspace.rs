@@ -2,7 +2,7 @@
 //! step. Only regular files under 1 MiB are copied, up to 500 per snapshot; VCS metadata, dependencies, build output
 //! and the server's own state are skipped.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -109,9 +109,9 @@ pub(crate) fn restore(root: &Path, snapshot_dir: &Path, id: &str) -> std::io::Re
 fn safe_relative(text: &str) -> Option<PathBuf> {
     let path = PathBuf::from(text);
     if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_))
-        })
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
     {
         return None;
     }

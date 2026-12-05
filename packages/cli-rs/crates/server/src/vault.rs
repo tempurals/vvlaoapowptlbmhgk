@@ -17,10 +17,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rustix::net::{
-    recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags,
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
+    recvmsg, sendmsg,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const MAX_MESSAGE: usize = 64 * 1024;
 
@@ -66,11 +66,7 @@ impl Client {
             return Ok(None);
         }
         let Some(fd) = fd else { return Ok(None) };
-        Ok(Some((
-            response["info"].clone(),
-            response["session"].as_str().unwrap_or_default().to_string(),
-            fd,
-        )))
+        Ok(Some((response["info"].clone(), response["session"].as_str().unwrap_or_default().to_string(), fd)))
     }
 
     pub fn list(&self) -> io::Result<Vec<Value>> {
@@ -208,10 +204,10 @@ fn send(stream: &UnixStream, line: &[u8], fd: Option<BorrowedFd>) -> io::Result<
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let descriptors = fd.map(|fd| [fd]);
-    if let Some(descriptors) = &descriptors {
-        if !control.push(SendAncillaryMessage::ScmRights(descriptors)) {
-            return Err(io::Error::other("could not attach the terminal descriptor"));
-        }
+    if let Some(descriptors) = &descriptors
+        && !control.push(SendAncillaryMessage::ScmRights(descriptors))
+    {
+        return Err(io::Error::other("could not attach the terminal descriptor"));
     }
     sendmsg(stream, &iov, &mut control, SendFlags::empty())?;
     Ok(())

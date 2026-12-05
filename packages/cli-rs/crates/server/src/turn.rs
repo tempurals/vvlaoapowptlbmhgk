@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use opencode_core::event;
 use opencode_core::message::ToolPart;
@@ -43,13 +43,8 @@ pub async fn run(
         messages.push(json!({ "role": role, "content": text }));
     }
 
-    let instructions = app
-        .instructions
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&session)
-        .cloned()
-        .unwrap_or_default();
+    let instructions =
+        app.instructions.lock().unwrap_or_else(|poison| poison.into_inner()).get(&session).cloned().unwrap_or_default();
     if !instructions.is_empty() {
         messages.push(json!({ "role": "system", "content": format!("Session instructions: {}", json!(instructions)) }));
     }
@@ -94,65 +89,54 @@ pub async fn run(
         let mut started_reasoning = false;
         let mut part_reasoning = String::new();
 
-        let streamed = provider::stream(
-            &app.http,
-            &provider,
-            &model,
-            &messages,
-            Some(&definitions),
-            &mut cancel,
-            |chunk| match chunk {
-                Chunk::Text(delta) => {
-                    if !started_text {
-                        let _ = bus.send(event::text_started(
+        let streamed =
+            provider::stream(&app.http, &provider, &model, &messages, Some(&definitions), &mut cancel, |chunk| {
+                match chunk {
+                    Chunk::Text(delta) => {
+                        if !started_text {
+                            let _ = bus.send(event::text_started(
+                                &sequencer,
+                                &published_session,
+                                &published_message,
+                                text_ordinal,
+                            ));
+                            started_text = true;
+                        }
+                        part_text.push_str(delta);
+                        let _ = bus.send(event::text_delta(
                             &sequencer,
                             &published_session,
                             &published_message,
                             text_ordinal,
+                            delta,
                         ));
-                        started_text = true;
                     }
-                    part_text.push_str(delta);
-                    let _ = bus.send(event::text_delta(
-                        &sequencer,
-                        &published_session,
-                        &published_message,
-                        text_ordinal,
-                        delta,
-                    ));
-                }
-                Chunk::Reasoning(delta) => {
-                    if !started_reasoning {
-                        let _ = bus.send(event::reasoning_started(
+                    Chunk::Reasoning(delta) => {
+                        if !started_reasoning {
+                            let _ = bus.send(event::reasoning_started(
+                                &sequencer,
+                                &published_session,
+                                &published_message,
+                                reasoning_ordinal,
+                            ));
+                            started_reasoning = true;
+                        }
+                        part_reasoning.push_str(delta);
+                        let _ = bus.send(event::reasoning_delta(
                             &sequencer,
                             &published_session,
                             &published_message,
                             reasoning_ordinal,
+                            delta,
                         ));
-                        started_reasoning = true;
                     }
-                    part_reasoning.push_str(delta);
-                    let _ = bus.send(event::reasoning_delta(
-                        &sequencer,
-                        &published_session,
-                        &published_message,
-                        reasoning_ordinal,
-                        delta,
-                    ));
+                    _ => {}
                 }
-                _ => {}
-            },
-        )
-        .await;
+            })
+            .await;
 
         if started_text {
-            let _ = app.bus.send(event::text_ended(
-                &app.sequencer,
-                &session,
-                &message_id,
-                text_ordinal,
-                &part_text,
-            ));
+            let _ = app.bus.send(event::text_ended(&app.sequencer, &session, &message_id, text_ordinal, &part_text));
             text_ordinal += 1;
         }
         if started_reasoning {
@@ -171,16 +155,8 @@ pub async fn run(
             Err(error) => {
                 text.push_str(&format!("\n[provider error] {error}"));
                 app.store.set_text(&session, &message_id, &text).await;
-                let _ = app.bus.send(event::step_ended(
-                    &app.sequencer,
-                    &session,
-                    &message_id,
-                    "error",
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ));
+                let _ =
+                    app.bus.send(event::step_ended(&app.sequencer, &session, &message_id, "error", 0.0, 0.0, 0.0, 0.0));
                 capture_snapshot(&app, &session, &message_id, _round as i64 + 1).await;
                 break;
             }
@@ -228,13 +204,8 @@ pub async fn run(
 
         for call in streamed.tool_calls {
             let input = if call.arguments.is_object() { call.arguments.clone() } else { json!({}) };
-            let _ = app.bus.send(event::tool_input_started(
-                &app.sequencer,
-                &session,
-                &message_id,
-                &call.id,
-                &call.name,
-            ));
+            let _ =
+                app.bus.send(event::tool_input_started(&app.sequencer, &session, &message_id, &call.id, &call.name));
             let _ = app.bus.send(event::tool_input_ended(
                 &app.sequencer,
                 &session,
@@ -243,21 +214,20 @@ pub async fn run(
                 &call.arguments.to_string(),
             ));
 
-            let _ = app.store
-                .push_tool(&session, &message_id, ToolPart::running(call.id.clone(), call.name.clone(), call.arguments.clone()))
+            let _ = app
+                .store
+                .push_tool(
+                    &session,
+                    &message_id,
+                    ToolPart::running(call.id.clone(), call.name.clone(), call.arguments.clone()),
+                )
                 .await;
 
             let allowed = tool::read_only(&call.name) || ask_permission(&app, &session, &call).await;
             let outcome = if !allowed {
                 opencode_core::tool::Outcome { output: String::new(), error: Some("rejected by the user".to_string()) }
             } else {
-                let _ = app.bus.send(event::tool_called(
-                    &app.sequencer,
-                    &session,
-                    &message_id,
-                    &call.id,
-                    input,
-                ));
+                let _ = app.bus.send(event::tool_called(&app.sequencer, &session, &message_id, &call.id, input));
                 if call.name == "bash" {
                     run_bash(&app, &session, &message_id, &call).await
                 } else if let Some(result) = app.call_mcp(&call.name, call.arguments.clone()).await {
@@ -309,10 +279,13 @@ pub async fn run(
     let _ = crate::deliver_front_compaction(&app, &session).await;
     let _ = app.store.append(&session, opencode_core::message::Message::idle(outcome)).await;
     let finished_at = opencode_core::session::now();
-    let _ = app.store.update(&session, move |session| {
-        session.idle = Some(finished_at);
-        session.outcome = Some(outcome.to_string());
-    }).await;
+    let _ = app
+        .store
+        .update(&session, move |session| {
+            session.idle = Some(finished_at);
+            session.outcome = Some(outcome.to_string());
+        })
+        .await;
     // Clear the active map before `session.idle`: a client that reads `/api/session/active` when idle arrives must
     // not see the turn it just saw end.
     app.turns.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&session);
@@ -331,12 +304,7 @@ fn now_ms() -> i64 {
 
 /// Runs a `bash` call through the shell manager, so the transcript's shell message and the tool view stream the same
 /// output from `GET /api/shell/{id}/output`.
-async fn run_bash(
-    app: &Arc<App>,
-    session: &str,
-    message: &str,
-    call: &Call,
-) -> opencode_core::tool::Outcome {
+async fn run_bash(app: &Arc<App>, session: &str, message: &str, call: &Call) -> opencode_core::tool::Outcome {
     let Some(command) = call.arguments.get("command").and_then(Value::as_str).filter(|text| !text.trim().is_empty())
     else {
         return opencode_core::tool::Outcome::failed("bash needs a command");
@@ -355,17 +323,9 @@ async fn run_bash(
         Err(error) => return opencode_core::tool::Outcome::failed(error),
     };
 
-    let _ = app.store
-        .append(session, opencode_core::message::Message::shell(id.clone(), &info))
-        .await;
+    let _ = app.store.append(session, opencode_core::message::Message::shell(id.clone(), &info)).await;
     let _ = app.bus.send(event::session_shell_started(&app.sequencer, session, &info));
-    let _ = app.bus.send(event::tool_progress(
-        &app.sequencer,
-        session,
-        message,
-        &call.id,
-        json!({ "shellID": id }),
-    ));
+    let _ = app.bus.send(event::tool_progress(&app.sequencer, session, message, &call.id, json!({ "shellID": id })));
 
     let exit = done.await.ok().flatten();
     let (text, size) = crate::shell_text(app, &id).await;
@@ -376,11 +336,8 @@ async fn run_bash(
 
     match exit {
         Some(exit) if exit.status == "exited" => {
-            let output = if text.trim().is_empty() {
-                format!("(exit {})", exit.exit.unwrap_or(-1.0) as i64)
-            } else {
-                text
-            };
+            let output =
+                if text.trim().is_empty() { format!("(exit {})", exit.exit.unwrap_or(-1.0) as i64) } else { text };
             opencode_core::tool::Outcome::ok(output)
         }
         Some(_) => opencode_core::tool::Outcome::failed(format!("command timed out after {seconds}s")),
@@ -404,14 +361,8 @@ async fn ask_permission(app: &Arc<App>, session: &str, call: &Call) -> bool {
     }
 
     let summary = format!("{}: {}", call.name, resources.join(", "));
-    let _ = app.bus.send(event::permission_asked(
-        &app.sequencer,
-        session,
-        &request,
-        &action,
-        &resources,
-        Some(&summary),
-    ));
+    let _ =
+        app.bus.send(event::permission_asked(&app.sequencer, session, &request, &action, &resources, Some(&summary)));
 
     match tokio::time::timeout(PERMISSION_TIMEOUT, receiver).await {
         Ok(Ok(decision)) => {

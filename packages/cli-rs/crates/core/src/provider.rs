@@ -11,7 +11,7 @@
 //! Requests carry a browser `user-agent`: `ai.tryflama.com` answers the default client signature with Cloudflare's
 //! error 1010, so a request without one never reaches the API.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::config::{Model, Provider};
 use crate::tool::Call;
@@ -75,7 +75,12 @@ pub enum Chunk {
     /// The model's reasoning, which some endpoints stream before the answer.
     Reasoning(String),
     /// A streamed tool call fragment, keyed by its index in the reply.
-    ToolCall { index: usize, id: Option<String>, name: Option<String>, arguments: String },
+    ToolCall {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        arguments: String,
+    },
     /// A complete tool call part (used by protocols like Gemini that emit whole calls per part).
     CompleteToolCall {
         id: Option<String>,
@@ -83,7 +88,10 @@ pub enum Chunk {
         arguments: String,
         thought_signature: Option<String>,
     },
-    Usage { input: i64, output: i64 },
+    Usage {
+        input: i64,
+        output: i64,
+    },
     Done,
 }
 
@@ -268,12 +276,7 @@ pub fn gemini_chunks(line: &str, out: &mut Vec<Chunk>) {
                 .or_else(|| part.get("thought_signature"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            out.push(Chunk::CompleteToolCall {
-                id,
-                name: name.to_string(),
-                arguments,
-                thought_signature,
-            });
+            out.push(Chunk::CompleteToolCall { id, name: name.to_string(), arguments, thought_signature });
             continue;
         }
         if let Some(text) = part.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
@@ -449,10 +452,13 @@ impl Reader {
     }
 }
 
+/// One tool call as the stream assembles it: `(id, name, arguments, thought signature)`.
+type PartialToolCall = (Option<String>, Option<String>, String, Option<String>);
+
 /// Collects chunks into the turn's result.
 struct Turn {
     result: Streamed,
-    partial: Vec<(Option<String>, Option<String>, String, Option<String>)>,
+    partial: Vec<PartialToolCall>,
 }
 
 impl Turn {
@@ -561,10 +567,7 @@ fn gemini_tools(tools: &Value) -> Option<Value> {
         .filter_map(|tool| {
             let function = tool.get("function")?;
             let parameters = clean_gemini_schema(
-                function
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                function.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
             );
             Some(json!({
                 "name": function.get("name")?.as_str()?,
@@ -716,13 +719,12 @@ fn gemini_system_and_contents(messages: &[Value]) -> (Option<String>, Vec<Value>
 
 async fn send(request: reqwest::RequestBuilder, key: &str, style: Kind) -> Result<reqwest::Response, Error> {
     let request = match style {
-        Kind::Anthropic => request
-            .header("x-api-key", key)
-            .header("anthropic-version", "2023-06-01"),
+        Kind::Anthropic => request.header("x-api-key", key).header("anthropic-version", "2023-06-01"),
         Kind::Gemini => request,
         Kind::OpenAi | Kind::Responses => request.bearer_auth(key),
     };
-    let response = request.send().await.map_err(|error| Error::Transport(error.to_string()))?;
+    let response =
+        opencode_api::transport::fetch(request).await.map_err(|error| Error::Transport(error.to_string()))?;
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let bytes = response.bytes().await.map_err(|error| Error::Transport(error.to_string()))?;
@@ -730,6 +732,9 @@ async fn send(request: reqwest::RequestBuilder, key: &str, style: Kind) -> Resul
     }
     Ok(response)
 }
+
+/// The request a provider style needs: its URL, its body, and the parser for its event stream.
+type ProviderRequest = (String, Value, fn(&str, &mut Vec<Chunk>));
 
 /// `stream` over whichever shape the provider speaks (OpenAI-compatible, Anthropic, or Gemini, including
 /// multi-round tool calls and tool results on all three).
@@ -745,7 +750,7 @@ pub async fn stream(
     let key = provider.api_key.as_deref().ok_or(Error::MissingKey)?;
     let style = kind_for(provider, model);
 
-    let (url, mut body, parse): (String, Value, fn(&str, &mut Vec<Chunk>)) = match style {
+    let (url, mut body, parse): ProviderRequest = match style {
         Kind::OpenAi => {
             let mut body = json!({ "model": model.id, "messages": messages, "stream": true, "stream_options": { "include_usage": true } });
             if let Some(tools) = tools {
@@ -842,7 +847,9 @@ fn apply_variant(model: &Model, style: Kind, body: &mut Value) {
     if style != Kind::OpenAi {
         return;
     }
-    if let Some(effort) = variant.settings.as_ref().and_then(|settings| settings.get("reasoningEffort")).and_then(Value::as_str) {
+    if let Some(effort) =
+        variant.settings.as_ref().and_then(|settings| settings.get("reasoningEffort")).and_then(Value::as_str)
+    {
         body.insert("reasoning_effort".to_string(), json!(effort));
     }
 }
@@ -867,8 +874,10 @@ fn merge_object(target: &mut serde_json::Map<String, Value>, overlay: &serde_jso
 /// so `ring` is installed once, before the first client exists.
 pub fn client() -> reqwest::Client {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
+    opencode_api::transport::client_builder()
+        .user_agent(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+        )
         .build()
         .unwrap_or_default()
 }
@@ -907,10 +916,7 @@ mod tests {
         assert_eq!(streamed.tool_calls.len(), 2);
         assert_eq!(streamed.tool_calls[0].name, "read");
         assert_eq!(streamed.tool_calls[1].name, "list");
-        assert_eq!(
-            streamed.thought_signatures.get(&streamed.tool_calls[0].id).map(String::as_str),
-            Some("sig_1")
-        );
+        assert_eq!(streamed.thought_signatures.get(&streamed.tool_calls[0].id).map(String::as_str), Some("sig_1"));
 
         let messages = vec![
             json!({ "role": "system", "content": "Be concise." }),
@@ -998,11 +1004,7 @@ mod tests {
     fn splits_chunks_across_lines() {
         let mut lines = Lines::default();
         assert!(lines.take(b"data: {\"choices\":[{\"delta\":{\"content\":\"he").is_empty());
-        let parsed: Vec<Chunk> = lines
-            .take(b"llo\"}}]}\n\n")
-            .iter()
-            .filter_map(|line| openai_chunk(line))
-            .collect();
+        let parsed: Vec<Chunk> = lines.take(b"llo\"}}]}\n\n").iter().filter_map(|line| openai_chunk(line)).collect();
         assert_eq!(parsed, vec![Chunk::Text("hello".to_string())]);
     }
 
@@ -1046,24 +1048,27 @@ mod tests {
 
     #[test]
     fn reads_anthropic_text_thinking_and_tools() {
-        let text = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}";
+        let text =
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}";
         assert_eq!(anthropic_chunk(text), Some(Chunk::Text("hi".to_string())));
         let thinking = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}";
         assert_eq!(anthropic_chunk(thinking), Some(Chunk::Reasoning("hmm".to_string())));
         let start = "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\"}}";
         assert_eq!(
             anthropic_chunk(start),
-            Some(Chunk::ToolCall { index: 1, id: Some("toolu_1".into()), name: Some("read".into()), arguments: String::new() })
+            Some(Chunk::ToolCall {
+                index: 1,
+                id: Some("toolu_1".into()),
+                name: Some("read".into()),
+                arguments: String::new()
+            })
         );
         let delta = "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}";
         assert_eq!(
             anthropic_chunk(delta),
             Some(Chunk::ToolCall { index: 1, id: None, name: None, arguments: "{\"path\":\"a.txt\"}".into() })
         );
-        assert_eq!(
-            anthropic_chunk("data: {\"type\":\"message_stop\"}"),
-            Some(Chunk::Done)
-        );
+        assert_eq!(anthropic_chunk("data: {\"type\":\"message_stop\"}"), Some(Chunk::Done));
     }
 
     #[test]
@@ -1155,12 +1160,24 @@ mod tests {
         let mut chunks = Vec::new();
         responses_chunks(r#"data: {"type":"response.output_text.delta","delta":"he"}"#, &mut chunks);
         responses_chunks(r#"data: {"type":"response.reasoning_summary_text.delta","delta":"hm"}"#, &mut chunks);
-        responses_chunks(r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"read"}}"#, &mut chunks);
-        responses_chunks(r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":\"a\"}"}"#, &mut chunks);
-        responses_chunks(r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":3}}}"#, &mut chunks);
+        responses_chunks(
+            r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"read"}}"#,
+            &mut chunks,
+        );
+        responses_chunks(
+            r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":\"a\"}"}"#,
+            &mut chunks,
+        );
+        responses_chunks(
+            r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":3}}}"#,
+            &mut chunks,
+        );
         assert_eq!(chunks[0], Chunk::Text("he".into()));
         assert_eq!(chunks[1], Chunk::Reasoning("hm".into()));
-        assert_eq!(chunks[2], Chunk::ToolCall { index: 1, id: Some("c1".into()), name: Some("read".into()), arguments: String::new() });
+        assert_eq!(
+            chunks[2],
+            Chunk::ToolCall { index: 1, id: Some("c1".into()), name: Some("read".into()), arguments: String::new() }
+        );
         assert_eq!(chunks[3], Chunk::ToolCall { index: 1, id: None, name: None, arguments: "{\"path\":\"a\"}".into() });
         assert_eq!(chunks[4], Chunk::Usage { input: 7, output: 3 });
         assert_eq!(chunks[5], Chunk::Done);

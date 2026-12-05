@@ -36,18 +36,15 @@ async fn a_snapshot_captures_and_restores_workspace_files() {
         (base, task)
     };
     let http = opencode_core::provider::client();
-    let snapshots: Value = http
-        .get(format!("{base}/api/session/{session_id}/snapshot"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let snapshots: Value =
+        opencode_api::transport::fetch(http.get(format!("{base}/api/session/{session_id}/snapshot")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     assert_eq!(snapshots["data"][0]["files"], 2);
-    let one: Value = http
-        .get(format!("{base}/api/session/{session_id}/snapshot/{id}"))
-        .send()
+    let one: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{session_id}/snapshot/{id}")))
         .await
         .unwrap()
         .json()

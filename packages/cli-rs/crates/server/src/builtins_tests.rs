@@ -23,7 +23,8 @@ async fn builtin_skills_commands_and_references_are_served() {
     let (base, task) = serve(crate::router(app.clone())).await;
     let http = opencode_core::provider::client();
 
-    let skills: Value = http.get(format!("{base}/api/skill")).send().await.unwrap().json().await.unwrap();
+    let skills: Value =
+        opencode_api::transport::fetch(http.get(format!("{base}/api/skill"))).await.unwrap().json().await.unwrap();
     let data = skills["data"].as_array().unwrap();
     let opencode = data.iter().find(|skill| skill["id"] == "opencode").unwrap();
     assert_eq!(opencode["path"], "skill://opencode/SKILL.md");
@@ -34,31 +35,34 @@ async fn builtin_skills_commands_and_references_are_served() {
     assert!(data.iter().any(|skill| skill["id"] == "codemode-agents"));
     assert!(data.iter().any(|skill| skill["id"] == "browser"));
 
-    let commands: Value = http.get(format!("{base}/api/command")).send().await.unwrap().json().await.unwrap();
+    let commands: Value =
+        opencode_api::transport::fetch(http.get(format!("{base}/api/command"))).await.unwrap().json().await.unwrap();
     let names: Vec<&str> = commands["data"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
     assert_eq!(names, ["init", "review", "goal", "automation"]);
 
-    let file = http
-        .get(format!("{base}/api/experimental/skill/report/file/SKILL.md"))
-        .send()
+    let file = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/skill/report/file/SKILL.md")))
         .await
         .unwrap();
     assert_eq!(file.status(), StatusCode::OK);
     assert!(file.headers()["content-type"].to_str().unwrap().starts_with("text/markdown"));
-    let api = http
-        .get(format!("{base}/api/experimental/skill/opencode/file/api.md"))
-        .send()
+    let api = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/skill/opencode/file/api.md")))
         .await
         .unwrap();
     assert_eq!(api.status(), StatusCode::OK);
 
-    let references: Value = http.get(format!("{base}/api/reference")).send().await.unwrap().json().await.unwrap();
+    let references: Value =
+        opencode_api::transport::fetch(http.get(format!("{base}/api/reference"))).await.unwrap().json().await.unwrap();
     let files = &references["data"][0];
     assert_eq!(files["name"], "files");
     assert_eq!(files["source"]["type"], "local");
     assert!(files["description"].as_str().unwrap().contains("Your personal workspace"));
 
-    let flags: Value = http.get(format!("{base}/api/experimental/flag")).send().await.unwrap().json().await.unwrap();
+    let flags: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/flag")))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(flags["data"]["full_codemode"], json!(true));
 
     task.abort();

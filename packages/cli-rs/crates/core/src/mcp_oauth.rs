@@ -7,9 +7,9 @@
 use std::sync::OnceLock;
 
 use base64::Engine;
-use ring::digest::{digest, SHA256};
+use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Client ID Metadata Document fallback when a server does not support dynamic client registration.
 pub const CLIENT_METADATA_URL: &str = "https://opencode.ai/oauth/opencode/client.json";
@@ -45,12 +45,7 @@ impl OAuthConfig {
             return Self { enabled: false, ..Self::default() };
         }
         let str_field = |key: &str| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
+            value.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
         };
         Self {
             enabled: true,
@@ -143,13 +138,11 @@ pub fn extract_resource_metadata_url(www_authenticate: Option<&str>) -> Option<S
 }
 
 async fn fetch_json(http: &reqwest::Client, url: &str) -> Result<Value, String> {
-    let response = http
-        .get(url)
-        .header("accept", "application/json")
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|error| format!("{url}: {error}"))?;
+    let response = opencode_api::transport::fetch(
+        http.get(url).header("accept", "application/json").timeout(std::time::Duration::from_secs(15)),
+    )
+    .await
+    .map_err(|error| format!("{url}: {error}"))?;
     if !response.status().is_success() {
         return Err(format!("{url}: HTTP {}", response.status()));
     }
@@ -174,7 +167,8 @@ pub async fn discover_oauth(
 ) -> Result<DiscoveryState, String> {
     let fallback = http_client();
     let http = http.unwrap_or(&fallback);
-    let parsed_server = url::Url::parse(server_url).map_err(|error| format!("invalid MCP url {server_url}: {error}"))?;
+    let parsed_server = opencode_api_types::js::parse_url(server_url)
+        .map_err(|error| format!("invalid MCP url {server_url}: {error}"))?;
     let mut resource = parsed_server.clone();
     resource.set_fragment(None);
     let resource_str = resource.to_string();
@@ -208,10 +202,10 @@ pub async fn discover_oauth(
     let mut advertised_resource: Option<String> = None;
     for candidate in resource_candidates {
         if let Ok(doc) = fetch_json(http, &candidate).await {
-            if let Some(list) = doc.get("authorization_servers").and_then(Value::as_array) {
-                if let Some(first) = list.iter().filter_map(Value::as_str).next() {
-                    auth_server_url = Some(first.to_string());
-                }
+            if let Some(list) = doc.get("authorization_servers").and_then(Value::as_array)
+                && let Some(first) = list.iter().filter_map(Value::as_str).next()
+            {
+                auth_server_url = Some(first.to_string());
             }
             if let Some(scopes) = doc.get("scopes_supported").and_then(Value::as_array) {
                 resource_scopes = scopes.iter().filter_map(Value::as_str).map(str::to_string).collect();
@@ -226,7 +220,8 @@ pub async fn discover_oauth(
     }
 
     let auth_base = auth_server_url.unwrap_or_else(|| origin.clone());
-    let parsed_auth = url::Url::parse(&auth_base).map_err(|error| format!("invalid auth server {auth_base}: {error}"))?;
+    let parsed_auth = opencode_api_types::js::parse_url(&auth_base)
+        .map_err(|error| format!("invalid auth server {auth_base}: {error}"))?;
     let auth_origin = origin_of(&parsed_auth);
     let auth_path = parsed_auth.path().trim_end_matches('/');
     let mut auth_candidates = Vec::new();
@@ -283,14 +278,14 @@ pub async fn register_client(
     if let Some(scope) = &config.scope {
         body["scope"] = json!(scope);
     }
-    let response = http
-        .post(endpoint)
-        .header("accept", "application/json")
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|error| format!("DCR {endpoint}: {error}"))?;
+    let response = opencode_api::transport::fetch(
+        http.post(endpoint)
+            .header("accept", "application/json")
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(15)),
+    )
+    .await
+    .map_err(|error| format!("DCR {endpoint}: {error}"))?;
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
@@ -303,11 +298,8 @@ pub async fn register_client(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| format!("DCR {endpoint}: missing client_id"))?
         .to_string();
-    let client_secret = registered
-        .get("client_secret")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let client_secret =
+        registered.get("client_secret").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
     Ok((client_id, client_secret))
 }
 
@@ -320,7 +312,7 @@ pub fn authorization_url(
     state: &str,
     scope: Option<&str>,
 ) -> Result<String, String> {
-    let mut url = url::Url::parse(&discovery.metadata.authorization_endpoint)
+    let mut url = opencode_api_types::js::parse_url(&discovery.metadata.authorization_endpoint)
         .map_err(|error| format!("invalid authorization endpoint: {error}"))?;
     {
         let mut query = url.query_pairs_mut();
@@ -354,15 +346,9 @@ fn parse_token_reply(body: Value) -> Result<OAuthTokens, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "token response missing access_token".to_string())?
         .to_string();
-    let refresh_token = body
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let expires_at = body
-        .get("expires_in")
-        .and_then(Value::as_f64)
-        .map(|seconds| crate::session::now() + seconds * 1000.0);
+    let refresh_token = body.get("refresh_token").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let expires_at =
+        body.get("expires_in").and_then(Value::as_f64).map(|seconds| crate::session::now() + seconds * 1000.0);
     Ok(OAuthTokens {
         access_token,
         refresh_token,
@@ -404,15 +390,15 @@ pub async fn exchange_code(
         form.push(("client_secret", secret.to_string()));
     }
     let body = form_encode(&form);
-    let response = http
-        .post(&discovery.metadata.token_endpoint)
-        .header("accept", "application/json")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(body)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|error| format!("token exchange: {error}"))?;
+    let response = opencode_api::transport::fetch(
+        http.post(&discovery.metadata.token_endpoint)
+            .header("accept", "application/json")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .timeout(std::time::Duration::from_secs(15)),
+    )
+    .await
+    .map_err(|error| format!("token exchange: {error}"))?;
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
@@ -432,10 +418,7 @@ pub async fn refresh_tokens(
 ) -> Result<OAuthTokens, String> {
     let fallback = http_client();
     let http = http.unwrap_or(&fallback);
-    let mut form = vec![
-        ("grant_type", "refresh_token".to_string()),
-        ("refresh_token", refresh_token.to_string()),
-    ];
+    let mut form = vec![("grant_type", "refresh_token".to_string()), ("refresh_token", refresh_token.to_string())];
     if let Some(id) = client_id {
         form.push(("client_id", id.to_string()));
     }
@@ -443,15 +426,15 @@ pub async fn refresh_tokens(
         form.push(("client_secret", secret.to_string()));
     }
     let body = form_encode(&form);
-    let response = http
-        .post(token_endpoint)
-        .header("accept", "application/json")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(body)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|error| format!("token refresh: {error}"))?;
+    let response = opencode_api::transport::fetch(
+        http.post(token_endpoint)
+            .header("accept", "application/json")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .timeout(std::time::Duration::from_secs(15)),
+    )
+    .await
+    .map_err(|error| format!("token refresh: {error}"))?;
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
@@ -473,14 +456,15 @@ mod tests {
     fn pkce_pair_computes_s256_challenge() {
         let (verifier, challenge) = pkce_pair();
         assert!(verifier.len() >= 43);
-        let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(digest(&SHA256, verifier.as_bytes()).as_ref());
+        let expected =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()).as_ref());
         assert_eq!(challenge, expected);
     }
 
     #[test]
     fn extracts_resource_metadata_header() {
-        let header = r#"Bearer realm="mcp", resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#;
+        let header =
+            r#"Bearer realm="mcp", resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#;
         assert_eq!(
             extract_resource_metadata_url(Some(header)).as_deref(),
             Some("https://mcp.example/.well-known/oauth-protected-resource")
@@ -570,22 +554,15 @@ mod tests {
         let cfg = OAuthConfig::default();
         let discovery = discover_oauth(None, &format!("{base}/mcp"), &cfg, None).await.expect("discover");
         assert_eq!(discovery.metadata.issuer, base);
-        let (client_id, client_secret) = register_client(None, &discovery, &cfg, "http://127.0.0.1:9999/cb")
-            .await
-            .expect("dcr");
+        let (client_id, client_secret) =
+            register_client(None, &discovery, &cfg, "http://127.0.0.1:9999/cb").await.expect("dcr");
         assert_eq!(client_id, "dyn_client_1");
 
         let (verifier, challenge) = pkce_pair();
         *mock.challenge.lock().unwrap() = Some(challenge.clone());
-        let auth_url = authorization_url(
-            &discovery,
-            &client_id,
-            "http://127.0.0.1:9999/cb",
-            &challenge,
-            "state_1",
-            None,
-        )
-        .expect("auth url");
+        let auth_url =
+            authorization_url(&discovery, &client_id, "http://127.0.0.1:9999/cb", &challenge, "state_1", None)
+                .expect("auth url");
         assert!(auth_url.contains("code_challenge_method=S256"));
         assert!(auth_url.contains("scope=mcp%3Atools"));
 

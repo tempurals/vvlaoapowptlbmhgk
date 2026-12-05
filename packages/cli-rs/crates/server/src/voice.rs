@@ -4,9 +4,9 @@
 //! The engine list mirrors `@opencode/ai`'s realtime engines. Offered models are the configured `realtime` models of
 //! the provider that would start them; a provider without a credential is left out rather than listed unavailable.
 
-use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::{json, Map, Value};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{App, Shared};
@@ -14,8 +14,7 @@ use crate::{App, Shared};
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const XAI_BASE_URL: &str = "https://api.x.ai/v1";
 const GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-const GOOGLE_WS_URL: &str =
-    "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+const GOOGLE_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
 
 const OPENAI_LIVE: &str = "openai-live";
 const OPENAI_REALTIME: &str = "openai-realtime";
@@ -96,9 +95,7 @@ pub(crate) async fn session(app: &Shared, input: &Value) -> Response {
     let Some(offer) = offers.iter().find(|offer| offer.model == model) else {
         let listed = offers.iter().map(|offer| offer.model.as_str()).collect::<Vec<_>>().join(", ");
         let listed = if listed.is_empty() { "none".to_string() } else { listed };
-        return failure(Failure::Invalid(format!(
-            "Unsupported voice model: {model}. This server lists {listed}."
-        )));
+        return failure(Failure::Invalid(format!("Unsupported voice model: {model}. This server lists {listed}.")));
     };
     if !offer.engine.transports.contains(&kind) {
         return failure(Failure::Invalid(format!(
@@ -126,10 +123,16 @@ pub(crate) async fn session(app: &Shared, input: &Value) -> Response {
             live(app, offer, &session, transport, &base).await
         }
         OPENAI_REALTIME if kind == "websocket" => {
-            client_secret(app, offer, OPENAI_BASE_URL, Some(&session), Some(json!({
-                "anchor": "created_at",
-                "seconds": 60,
-            })))
+            client_secret(
+                app,
+                offer,
+                OPENAI_BASE_URL,
+                Some(&session),
+                Some(json!({
+                    "anchor": "created_at",
+                    "seconds": 60,
+                })),
+            )
             .await
         }
         OPENAI_REALTIME => realtime_call(app, offer, transport, &session, OPENAI_BASE_URL).await,
@@ -153,10 +156,8 @@ async fn offers(app: &App) -> Vec<Offer> {
     let mut offers = Vec::new();
     for engine in ENGINES {
         let found = source(&config, &credentials, engine);
-        let provider = found
-            .as_ref()
-            .map(|(provider, _)| provider.clone())
-            .unwrap_or_else(|| engine.provider.to_string());
+        let provider =
+            found.as_ref().map(|(provider, _)| provider.clone()).unwrap_or_else(|| engine.provider.to_string());
         let voices: Vec<&opencode_core::models_dev::Voice> = catalog
             .iter()
             .filter(|entry| entry.provider == provider)
@@ -201,19 +202,21 @@ async fn offers(app: &App) -> Vec<Offer> {
 
 fn missing_key_message(engine: &str) -> &'static str {
     match engine {
-        OPENAI_LIVE => "GPT-Live needs an OpenAI API key (a stored key or OPENAI_API_KEY) or an OpenCode Console connection on the server. ChatGPT sign-in can't start voice sessions.",
-        OPENAI_REALTIME => "Voice needs an OpenAI API key on the server (a stored key or OPENAI_API_KEY). ChatGPT sign-in can't start voice sessions.",
+        OPENAI_LIVE => {
+            "GPT-Live needs an OpenAI API key (a stored key or OPENAI_API_KEY) or an OpenCode Console connection on the server. ChatGPT sign-in can't start voice sessions."
+        }
+        OPENAI_REALTIME => {
+            "Voice needs an OpenAI API key on the server (a stored key or OPENAI_API_KEY). ChatGPT sign-in can't start voice sessions."
+        }
         XAI_REALTIME => "Voice needs an xAI API key on the server (a stored key or XAI_API_KEY).",
-        _ => "Voice needs a Google API key on the server (a stored key, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or GOOGLE_API_KEY).",
+        _ => {
+            "Voice needs a Google API key on the server (a stored key, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or GOOGLE_API_KEY)."
+        }
     }
 }
 
 /// The provider that would start an engine: its own configured credential, or OpenCode's hosted GPT-Live.
-fn source(
-    config: &opencode_core::Config,
-    credentials: &[Value],
-    engine: &Engine,
-) -> Option<(String, Access)> {
+fn source(config: &opencode_core::Config, credentials: &[Value], engine: &Engine) -> Option<(String, Access)> {
     if let Some(access) = access_for(config, credentials, engine.provider) {
         return Some((engine.provider.to_string(), access));
     }
@@ -226,9 +229,8 @@ fn source(
 /// A provider's API key on its own API, or an OpenCode Console key/sign-in on OpenCode's hosted GPT-Live.
 pub(crate) fn access_for(config: &opencode_core::Config, credentials: &[Value], provider: &str) -> Option<Access> {
     let configured = config.provider(provider);
-    let active = credentials
-        .iter()
-        .find(|entry| entry["integrationID"] == json!(provider) && entry["active"] == json!(true));
+    let active =
+        credentials.iter().find(|entry| entry["integrationID"] == json!(provider) && entry["active"] == json!(true));
     if provider == "opencode" {
         let base_url = configured.map(|provider| provider.base_url.clone());
         if let Some(entry) = active {
@@ -246,13 +248,17 @@ pub(crate) fn access_for(config: &opencode_core::Config, credentials: &[Value], 
             }
         }
         return configured.and_then(|provider| {
-            provider.api_key.clone().map(|token| Access { token, base_url: Some(provider.base_url.clone()), headers: Vec::new() })
+            provider.api_key.clone().map(|token| Access {
+                token,
+                base_url: Some(provider.base_url.clone()),
+                headers: Vec::new(),
+            })
         });
     }
-    if let Some(entry) = active {
-        if let Some(token) = entry["value"]["key"].as_str() {
-            return Some(Access { token: token.to_string(), base_url: None, headers: Vec::new() });
-        }
+    if let Some(entry) = active
+        && let Some(token) = entry["value"]["key"].as_str()
+    {
+        return Some(Access { token: token.to_string(), base_url: None, headers: Vec::new() });
     }
     if let Some(token) = configured.and_then(|provider| provider.api_key.clone()) {
         return Some(Access { token, base_url: None, headers: Vec::new() });
@@ -268,10 +274,11 @@ pub(crate) fn access_for(config: &opencode_core::Config, credentials: &[Value], 
             _ => &[],
         }
     };
-    names
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-        .map(|token| Access { token, base_url: None, headers: Vec::new() })
+    names.iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty())).map(|token| Access {
+        token,
+        base_url: None,
+        headers: Vec::new(),
+    })
 }
 
 /// Claude-style session bodies: the caller's session fields with the model inserted last.
@@ -284,30 +291,42 @@ fn session_body(session: &Value, model: &str) -> Value {
 /// openai-live: `POST {base}/live/sessions` answers `{transport:{sdp}}`.
 async fn live(app: &Shared, offer: &Offer, session: &Value, transport: &Value, base: &str) -> Result<Value, Failure> {
     let body = json!({ "session": session_body(session, &offer.model), "transport": transport });
-    let text = request_json(app, &format!("{}/live/sessions", base.trim_end_matches('/')), offer.key.as_deref().unwrap_or_default(), None, &offer.headers, &body).await?;
+    let text = request_json(
+        app,
+        &format!("{}/live/sessions", base.trim_end_matches('/')),
+        offer.key.as_deref().unwrap_or_default(),
+        None,
+        &offer.headers,
+        &body,
+    )
+    .await?;
     let value: Value = serde_json::from_str(&text).map_err(|_| invalid_response(OPENAI_LIVE, &text))?;
-    let sdp = value["transport"]["sdp"]
-        .as_str()
-        .ok_or_else(|| invalid_response(OPENAI_LIVE, &text))?;
+    let sdp = value["transport"]["sdp"].as_str().ok_or_else(|| invalid_response(OPENAI_LIVE, &text))?;
     Ok(json!({ "type": "webrtc", "sdp": sdp }))
 }
 
 /// openai-realtime over WebRTC: `POST {base}/realtime/calls` with multipart `sdp` and `session` answers raw SDP.
-async fn realtime_call(app: &Shared, offer: &Offer, transport: &Value, session: &Value, base: &str) -> Result<Value, Failure> {
+async fn realtime_call(
+    app: &Shared,
+    offer: &Offer,
+    transport: &Value,
+    session: &Value,
+    base: &str,
+) -> Result<Value, Failure> {
     let dcid = transport.get("dcid").and_then(Value::as_u64);
     let query = dcid.map(|dcid| format!("?dcid={dcid}")).unwrap_or_default();
     let sdp = transport["sdp"].as_str().unwrap_or_default();
     let body = multipart(sdp, &session_body(session, &offer.model).to_string());
-    let response = app
-        .http
-        .post(format!("{}/realtime/calls{query}", base.trim_end_matches('/')))
-        .bearer_auth(offer.key.as_deref().unwrap_or_default())
-        .header("content-type", format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}"))
-        .timeout(Duration::from_secs(60))
-        .body(body)
-        .send()
-        .await
-        .map_err(|error| Failure::Unavailable { message: error.to_string(), service: Some("openai".to_string()) })?;
+    let response = opencode_api::transport::fetch(
+        app.http
+            .post(format!("{}/realtime/calls{query}", base.trim_end_matches('/')))
+            .bearer_auth(offer.key.as_deref().unwrap_or_default())
+            .header("content-type", format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}"))
+            .timeout(Duration::from_secs(60))
+            .body(body),
+    )
+    .await
+    .map_err(|error| Failure::Unavailable { message: error.to_string(), service: Some("openai".to_string()) })?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -344,12 +363,8 @@ async fn client_secret(
     )
     .await?;
     let value: Value = serde_json::from_str(&text).map_err(|_| invalid_response(offer.engine.id, &text))?;
-    let token = value["value"]
-        .as_str()
-        .ok_or_else(|| invalid_response(offer.engine.id, &text))?;
-    let expires_at = value["expires_at"]
-        .as_f64()
-        .ok_or_else(|| invalid_response(offer.engine.id, &text))?;
+    let token = value["value"].as_str().ok_or_else(|| invalid_response(offer.engine.id, &text))?;
+    let expires_at = value["expires_at"].as_f64().ok_or_else(|| invalid_response(offer.engine.id, &text))?;
     let expires_at = if expires_at.fract() == 0.0 { json!(expires_at as i64) } else { json!(expires_at) };
     let scheme = if base.starts_with("https://") { "wss://" } else { "ws://" };
     let host = base.trim_start_matches("https://").trim_start_matches("http://");
@@ -373,11 +388,17 @@ async fn gemini(app: &Shared, offer: &Offer, session: &Value, base: &str) -> Res
         "bidiGenerateContentSetup": setup,
     });
     let url = format!("{}/auth_tokens", base.trim_end_matches('/'));
-    let text = request_json(app, &url, offer.key.as_deref().unwrap_or_default(), Some("x-goog-api-key"), &offer.headers, &body).await?;
+    let text = request_json(
+        app,
+        &url,
+        offer.key.as_deref().unwrap_or_default(),
+        Some("x-goog-api-key"),
+        &offer.headers,
+        &body,
+    )
+    .await?;
     let value: Value = serde_json::from_str(&text).map_err(|_| invalid_response(GEMINI_LIVE, &text))?;
-    let token = value["name"]
-        .as_str()
-        .ok_or_else(|| invalid_response(GEMINI_LIVE, &text))?;
+    let token = value["name"].as_str().ok_or_else(|| invalid_response(GEMINI_LIVE, &text))?;
     Ok(json!({
         "type": "websocket",
         "url": GOOGLE_WS_URL,
@@ -411,9 +432,7 @@ async fn request_json(
         Some(name) => request.header(name, key),
         None => request.bearer_auth(key),
     };
-    let response = request
-        .json(body)
-        .send()
+    let response = opencode_api::transport::fetch(request.json(body))
         .await
         .map_err(|error| Failure::Unavailable { message: error.to_string(), service: None })?;
     let status = response.status();
@@ -435,11 +454,7 @@ fn invalid_response(engine: &str, body: &str) -> Failure {
 }
 
 fn truncate(text: &str) -> String {
-    if text.chars().count() > 300 {
-        text.chars().take(300).collect()
-    } else {
-        text.to_string()
-    }
+    if text.chars().count() > 300 { text.chars().take(300).collect() } else { text.to_string() }
 }
 
 fn percent_encode(text: &str) -> String {
@@ -512,9 +527,9 @@ fn failure(error: Failure) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use axum::routing::post;
     use axum::Router;
+    use axum::routing::post;
+    use std::sync::Arc;
 
     async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -595,13 +610,10 @@ mod tests {
             }
         }));
         let app = crate::fixtures::test_app_with(&directory, config);
-        *app.models_dev.write().unwrap() =
-            Arc::new(opencode_core::models_dev::Catalog::seeded(Vec::new()));
+        *app.models_dev.write().unwrap() = Arc::new(opencode_core::models_dev::Catalog::seeded(Vec::new()));
         let (base, task) = serve(crate::router(app.clone())).await;
         let http = opencode_core::provider::client();
-        let listed: Value = http
-            .get(format!("{base}/api/experimental/voice/models"))
-            .send()
+        let listed: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/voice/models")))
             .await
             .unwrap()
             .json()
@@ -609,22 +621,22 @@ mod tests {
             .unwrap();
         assert_eq!(listed["data"]["default"], "gpt-live");
         assert_eq!(listed["data"]["models"].as_array().unwrap().len(), 4);
-        let wrong_transport = http
-            .post(format!("{base}/api/experimental/voice/session"))
-            .json(&json!({ "model": "gpt-live", "transport": { "type": "websocket" } }))
-            .send()
-            .await
-            .unwrap();
+        let wrong_transport = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/voice/session"))
+                .json(&json!({ "model": "gpt-live", "transport": { "type": "websocket" } })),
+        )
+        .await
+        .unwrap();
         assert_eq!(wrong_transport.status(), axum::http::StatusCode::BAD_REQUEST);
         let body: Value = wrong_transport.json().await.unwrap();
         assert_eq!(body["_tag"], "InvalidRequestError");
         assert!(body["message"].as_str().unwrap().contains("only supports webrtc transport"));
-        let unknown = http
-            .post(format!("{base}/api/experimental/voice/session"))
-            .json(&json!({ "model": "missing", "transport": { "type": "websocket" } }))
-            .send()
-            .await
-            .unwrap();
+        let unknown = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/voice/session"))
+                .json(&json!({ "model": "missing", "transport": { "type": "websocket" } })),
+        )
+        .await
+        .unwrap();
         assert_eq!(unknown.status(), axum::http::StatusCode::BAD_REQUEST);
         let body: Value = unknown.json().await.unwrap();
         assert!(body["message"].as_str().unwrap().contains("Unsupported voice model: missing"));
@@ -730,7 +742,13 @@ mod catalog_tests {
     use super::*;
     use std::sync::Arc;
 
-    fn voices(provider: &str, api: &str, id: &str, name: &str, released: &str) -> opencode_core::models_dev::ProviderVoices {
+    fn voices(
+        provider: &str,
+        api: &str,
+        id: &str,
+        name: &str,
+        released: &str,
+    ) -> opencode_core::models_dev::ProviderVoices {
         opencode_core::models_dev::ProviderVoices {
             provider: provider.to_string(),
             voices: vec![opencode_core::models_dev::Voice {

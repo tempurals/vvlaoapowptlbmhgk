@@ -2,7 +2,7 @@
 //! the TypeScript packages. The text is copied verbatim; only the runtime diagnostics of the report skill and the
 //! `opencode://` API section of the opencode skill are filled in.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const OPENCODE: &str = include_str!("../assets/skill-opencode.md");
 const OPENCODE_API: &str = include_str!("../assets/skill-opencode-api.md");
@@ -13,14 +13,10 @@ const COMMAND_INITIALIZE: &str = include_str!("../assets/command-initialize.txt"
 const COMMAND_REVIEW: &str = include_str!("../assets/command-review.txt");
 const COMMAND_AUTOMATION: &str = include_str!("../assets/command-automation.txt");
 
-pub const OPENCODE_DESCRIPTION: &str =
-    "Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app.";
-const REPORT_DESCRIPTION: &str =
-    "Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.";
-const CODEMODE_DESCRIPTION: &str =
-    "Read before writing a Code Mode script that calls agent() or llm(): the full API, schemas, and patterns for fanning work out, verifying it and combining the results.";
-const BROWSER_DESCRIPTION: &str =
-    "Use the in-app browser: open and read pages, click and fill forms, take screenshots, check console and network logs, and profile performance and memory. Load it before your first browser tool call.";
+pub const OPENCODE_DESCRIPTION: &str = "Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app.";
+const REPORT_DESCRIPTION: &str = "Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.";
+const CODEMODE_DESCRIPTION: &str = "Read before writing a Code Mode script that calls agent() or llm(): the full API, schemas, and patterns for fanning work out, verifying it and combining the results.";
+const BROWSER_DESCRIPTION: &str = "Use the in-app browser: open and read pages, click and fill forms, take screenshots, check console and network logs, and profile performance and memory. Load it before your first browser tool call.";
 
 /// The opencode skill body, with the API section pointed at `opencode://` fetch when that flag is enabled.
 pub fn opencode_content(api: bool) -> String {

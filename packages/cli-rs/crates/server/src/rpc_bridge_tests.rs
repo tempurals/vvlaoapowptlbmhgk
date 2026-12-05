@@ -1,7 +1,7 @@
 use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -50,12 +50,10 @@ impl PluginHost {
 }
 
 async fn post(base: &str, path: &str, body: Value) -> (StatusCode, Value) {
-    let response = opencode_core::provider::client()
-        .post(format!("{base}{path}"))
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
+    let response =
+        opencode_api::transport::fetch(opencode_core::provider::client().post(format!("{base}{path}")).json(&body))
+            .await
+            .unwrap();
     let status = response.status();
     (status, response.json().await.unwrap())
 }

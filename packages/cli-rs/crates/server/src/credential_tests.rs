@@ -16,22 +16,20 @@ async fn credentials_survive_restart_and_deletion() {
 
     let app = crate::fixtures::test_app_with(&directory, opencode_core::Config::default());
     let (base, server) = serve(crate::router(app.clone())).await;
-    let created: Value = http
-        .post(format!("{base}/api/credential"))
-        .json(&json!({
-            "integrationID": "flama",
-            "label": "persisted key",
-            "value": { "type": "key", "key": "secret-value" },
-            "activate": true
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let created: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/credential")).json(&json!({
+        "integrationID": "flama",
+        "label": "persisted key",
+        "value": { "type": "key", "key": "secret-value" },
+        "activate": true
+    })))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
     let credential_id = created["data"]["id"].as_str().unwrap().to_string();
-    let list: Value = http.get(format!("{base}/api/credential")).send().await.unwrap().json().await.unwrap();
+    let list: Value =
+        opencode_api::transport::fetch(http.get(format!("{base}/api/credential"))).await.unwrap().json().await.unwrap();
     assert_eq!(list["data"].as_array().unwrap().len(), 1);
 
     let path = directory.join("credentials.json");
@@ -45,19 +43,15 @@ async fn credentials_survive_restart_and_deletion() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let restarted = crate::fixtures::test_app_with(&directory, opencode_core::Config::default());
-    assert_eq!(restarted.credentials.lock().unwrap().len(), 1);
-    let credentials = restarted.credentials.lock().unwrap();
+    let credentials = restarted.credentials.lock().unwrap().clone();
+    assert_eq!(credentials.len(), 1);
     assert_eq!(credentials[0]["id"], json!(credential_id));
     assert_eq!(credentials[0]["value"]["key"], "secret-value");
     assert_eq!(credentials[0]["active"], json!(true));
-    drop(credentials);
 
     let (base, server) = serve(crate::router(restarted.clone())).await;
-    let deleted = http
-        .delete(format!("{base}/api/credential/{credential_id}"))
-        .send()
-        .await
-        .unwrap();
+    let deleted =
+        opencode_api::transport::fetch(http.delete(format!("{base}/api/credential/{credential_id}"))).await.unwrap();
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
     server.abort();
     drop(restarted);

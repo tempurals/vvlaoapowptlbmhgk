@@ -77,7 +77,7 @@ fn allow_list_matches_the_graph() {
 /// lower layer, so the shipped graph has no cycle and an edit never rebuilds a crate beside or below it. The table is
 /// the graph: a new crate or a new or removed edge changes it here, deliberately.
 const LAYERS: [&[Crate]; 6] = [
-    &[("api-types", &[], &[]), ("core", &[], &[]), ("parity", &[], &[]), ("util", &[], &[])],
+    &[("api-types", &[], &[]), ("parity", &[], &[]), ("util", &[], &[])],
     &[
         ("api", &["api-types", "util"], &[]),
         ("drive", &["api-types", "util"], &[]),
@@ -85,14 +85,19 @@ const LAYERS: [&[Crate]; 6] = [
         ("plugin-abi", &["api-types"], &[]),
     ],
     &[
+        // `core` sends through `api`'s transport, so it sits above `api`.
+        ("core", &["api", "api-types"], &[]),
         // Their tests draw through the plugin host above them: an upward dev edge, which ships nothing.
         ("latex", &["plugin-abi"], &["parity", "plugin", "ui"]),
         ("mermaid", &["plugin-abi"], &["parity", "plugin", "ui"]),
-        ("server", &["api-types", "core", "local"], &[]),
-        ("service", &["api", "local", "util"], &[]),
         ("ui", &["api-types", "util"], &["parity"]),
     ],
-    &[("plugin", &["api-types", "plugin-abi", "ui", "util"], &[]), ("store", &["api", "util"], &["local", "service"])],
+    &[
+        ("plugin", &["api-types", "plugin-abi", "ui", "util"], &[]),
+        ("server", &["api", "api-types", "core", "local"], &[]),
+        ("service", &["api", "local", "util"], &[]),
+        ("store", &["api", "util"], &["local", "service"]),
+    ],
     &[
         ("acp", &["api", "service", "util"], &[]),
         ("mini", &["api", "local", "store", "ui", "util"], &[]),

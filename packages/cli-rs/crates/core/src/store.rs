@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::message::{Message, Part, ToolPart};
@@ -133,8 +133,7 @@ impl Store {
     pub async fn snapshots(&self, session: &str) -> Vec<Value> {
         let key = session.to_string();
         self.query(move |db| {
-            let mut statement =
-                db.prepare("SELECT data FROM snapshots WHERE session_id = ?1 ORDER BY seq")?;
+            let mut statement = db.prepare("SELECT data FROM snapshots WHERE session_id = ?1 ORDER BY seq")?;
             let rows = statement.query_map(params![key], |row| row.get::<_, String>(0))?;
             Ok(rows
                 .flatten()
@@ -157,11 +156,9 @@ impl Store {
         let id = id.to_string();
         self.query(move |db| {
             let text: Option<String> = db
-                .query_row(
-                    "SELECT data FROM snapshots WHERE session_id = ?1 AND id = ?2",
-                    params![key, id],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT data FROM snapshots WHERE session_id = ?1 AND id = ?2", params![key, id], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             Ok(text.and_then(|text| serde_json::from_str::<Value>(&text).ok()))
         })
@@ -228,19 +225,27 @@ impl Store {
     }
 
     /// Applies `edit` to one session in place; `None` when no session has that id.
-    pub async fn update(&self, id: &str, edit: impl FnOnce(&mut Session) + Send + 'static) -> std::io::Result<Option<Value>> {
+    pub async fn update(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Session) + Send + 'static,
+    ) -> std::io::Result<Option<Value>> {
         let id = id.to_string();
         self.query(move |db| {
             let text: Option<String> =
                 db.query_row("SELECT data FROM sessions WHERE id = ?1", params![id], |row| row.get(0)).optional()?;
             let Some(text) = text else { return Ok(None) };
-            let Some(mut session) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Session::from_value) else {
+            let Some(mut session) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Session::from_value)
+            else {
                 return Ok(None);
             };
             edit(&mut session);
             session.updated = crate::session::now();
             let value = session.to_value();
-            db.execute("UPDATE sessions SET updated = ?1, data = ?2 WHERE id = ?3", params![session.updated, value.to_string(), id])?;
+            db.execute(
+                "UPDATE sessions SET updated = ?1, data = ?2 WHERE id = ?3",
+                params![session.updated, value.to_string(), id],
+            )?;
             Ok(Some(value))
         })
         .await
@@ -303,11 +308,7 @@ impl Store {
             Some((direction, seq)) => (direction.to_string(), seq.parse::<i64>().ok()),
             None => ("next".to_string(), None),
         };
-        let descending = if direction == "previous" {
-            requested == "asc"
-        } else {
-            requested != "asc"
-        };
+        let descending = if direction == "previous" { requested == "asc" } else { requested != "asc" };
 
         let key = session.to_string();
         let kind = kind.map(str::to_string);
@@ -328,9 +329,8 @@ impl Store {
 
                 let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
                 let mut statement = db.prepare(&sql)?;
-                let rows = statement.query_map(params.as_slice(), |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?;
+                let rows = statement
+                    .query_map(params.as_slice(), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
                 let mut collected: Vec<(i64, String)> = rows.flatten().collect();
                 let more = collected.len() as i64 > limit;
                 collected.truncate(limit as usize);
@@ -412,7 +412,8 @@ impl Store {
                 )
                 .optional()?;
             let Some(text) = text else { return Ok(None) };
-            let Some(mut stored) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Message::from_value) else {
+            let Some(mut stored) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Message::from_value)
+            else {
                 return Ok(None);
             };
             edit(&mut stored);
@@ -457,7 +458,9 @@ impl Store {
         let _ = self
             .mutate(session, message, move |stored| {
                 let Some(parts) = stored.parts_mut() else { return };
-                if let Some(Part::Tool(part)) = parts.iter_mut().find(|part| matches!(part, Part::Tool(part) if part.id == tool)) {
+                if let Some(Part::Tool(part)) =
+                    parts.iter_mut().find(|part| matches!(part, Part::Tool(part) if part.id == tool))
+                {
                     match result {
                         Ok(output) => part.output = Some(output),
                         Err(error) => part.error = Some(error),
@@ -499,7 +502,13 @@ impl Store {
     }
 
     /// Marks the assistant message finished.
-    pub async fn complete(&self, session: &str, message: &str, input: i64, output: i64) -> std::io::Result<Option<Value>> {
+    pub async fn complete(
+        &self,
+        session: &str,
+        message: &str,
+        input: i64,
+        output: i64,
+    ) -> std::io::Result<Option<Value>> {
         self.mutate(session, message, move |stored| {
             if let Message::Assistant { completed, usage, .. } = stored {
                 *completed = Some(crate::session::now());
@@ -513,37 +522,45 @@ impl Store {
     /// second open does not read them again.
     fn import_legacy(&self) {
         let Ok(db) = self.db.lock() else { return };
-        let empty: bool = db.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0)).map(|n| n == 0).unwrap_or(false);
+        let empty: bool = db
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0))
+            .map(|n| n == 0)
+            .unwrap_or(false);
         if !empty {
             return;
         }
         let Some(directory) = self.path.parent() else { return };
         let sessions = directory.join("sessions.json");
         let messages = directory.join("messages.json");
-        if let Ok(text) = std::fs::read_to_string(&sessions) {
-            if let Ok(values) = serde_json::from_str::<Vec<Value>>(&text) {
-                for value in values.iter().filter_map(Session::from_value) {
-                    let json = value.to_value().to_string();
+        if let Ok(text) = std::fs::read_to_string(&sessions)
+            && let Ok(values) = serde_json::from_str::<Vec<Value>>(&text)
+        {
+            for value in values.iter().filter_map(Session::from_value) {
+                let json = value.to_value().to_string();
+                let _ = db.execute(
+                    "INSERT OR REPLACE INTO sessions (id, updated, data) VALUES (?1, ?2, ?3)",
+                    params![value.id, value.updated, json],
+                );
+            }
+            let _ = std::fs::rename(&sessions, directory.join("sessions.json.imported"));
+        }
+        if let Ok(text) = std::fs::read_to_string(&messages)
+            && let Ok(values) = serde_json::from_str::<std::collections::HashMap<String, Vec<Value>>>(&text)
+        {
+            for (session, items) in values {
+                for item in items {
                     let _ = db.execute(
-                        "INSERT OR REPLACE INTO sessions (id, updated, data) VALUES (?1, ?2, ?3)",
-                        params![value.id, value.updated, json],
+                        "INSERT OR IGNORE INTO messages (session_id, id, created, data) VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            session,
+                            item["id"].as_str().unwrap_or_default(),
+                            item["time"]["created"].as_f64().unwrap_or_default(),
+                            item.to_string()
+                        ],
                     );
                 }
-                let _ = std::fs::rename(&sessions, directory.join("sessions.json.imported"));
             }
-        }
-        if let Ok(text) = std::fs::read_to_string(&messages) {
-            if let Ok(values) = serde_json::from_str::<std::collections::HashMap<String, Vec<Value>>>(&text) {
-                for (session, items) in values {
-                    for item in items {
-                        let _ = db.execute(
-                            "INSERT OR IGNORE INTO messages (session_id, id, created, data) VALUES (?1, ?2, ?3, ?4)",
-                            params![session, item["id"].as_str().unwrap_or_default(), item["time"]["created"].as_f64().unwrap_or_default(), item.to_string()],
-                        );
-                    }
-                }
-                let _ = std::fs::rename(&messages, directory.join("messages.json.imported"));
-            }
+            let _ = std::fs::rename(&messages, directory.join("messages.json.imported"));
         }
     }
     /// Copies a session and its transcript (`session.fork`). `before` keeps only the messages older than it, which
@@ -552,10 +569,12 @@ impl Store {
         let source = session.to_string();
         let boundary = before.map(str::to_string);
         self.query(move |db| {
-            let text: Option<String> =
-                db.query_row("SELECT data FROM sessions WHERE id = ?1", params![source], |row| row.get(0)).optional()?;
+            let text: Option<String> = db
+                .query_row("SELECT data FROM sessions WHERE id = ?1", params![source], |row| row.get(0))
+                .optional()?;
             let Some(text) = text else { return Ok(None) };
-            let Some(original) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Session::from_value) else {
+            let Some(original) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Session::from_value)
+            else {
                 return Ok(None);
             };
             let boundary_doc = match &boundary {
@@ -631,11 +650,9 @@ impl Store {
         let key = session.to_string();
         self.query(move |db| {
             let seq: Option<i64> = db
-                .query_row(
-                    "SELECT seq FROM messages WHERE session_id = ?1 AND id = ?2",
-                    params![key, message],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT seq FROM messages WHERE session_id = ?1 AND id = ?2", params![key, message], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             let Some(seq) = seq else { return Ok(()) };
             db.execute("DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2", params![key, seq])?;
@@ -644,7 +661,6 @@ impl Store {
         .await?;
         self.update(session, |session: &mut Session| session.revert = None).await
     }
-
 }
 
 #[cfg(test)]
@@ -685,7 +701,10 @@ mod tests {
         assert!(transcript[1]["time"]["completed"].is_number());
 
         let conversation = store.conversation(&id).await;
-        assert_eq!(conversation, vec![("user".to_string(), "hello".to_string()), ("assistant".to_string(), "hi there".to_string())]);
+        assert_eq!(
+            conversation,
+            vec![("user".to_string(), "hello".to_string()), ("assistant".to_string(), "hi there".to_string())]
+        );
         assert!(store.get(&user_id).await.is_none(), "only sessions are addressable as sessions");
     }
 
@@ -735,7 +754,8 @@ mod tests {
         store.finish_tool(&id, &message_id, "call_1", Ok("contents".into())).await;
 
         let value = store.message_value(&id, &message_id).await.unwrap();
-        let tools: Vec<&Value> = value["content"].as_array().unwrap().iter().filter(|part| part["type"] == "tool").collect();
+        let tools: Vec<&Value> =
+            value["content"].as_array().unwrap().iter().filter(|part| part["type"] == "tool").collect();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["state"]["status"], "completed");
         assert_eq!(tools[0]["state"]["content"][0]["text"], "contents");

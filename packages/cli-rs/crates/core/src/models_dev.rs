@@ -2,7 +2,7 @@
 //! fetched once, cached in the state directory with its ETag, and revalidated at most hourly; a failed fetch serves
 //! the stale copy.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -63,10 +63,7 @@ impl Catalog {
                     Some(Cached { at: SystemTime::now(), voices: voices.clone() });
                 voices
             }
-            Err(_) => self
-                .cached_any_age()
-                .or_else(|| self.load().ok())
-                .unwrap_or_default(),
+            Err(_) => self.cached_any_age().or_else(|| self.load().ok()).unwrap_or_default(),
         }
     }
 
@@ -81,11 +78,7 @@ impl Catalog {
     }
 
     fn cached_any_age(&self) -> Option<Vec<ProviderVoices>> {
-        self.fetched
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_ref()
-            .map(|cached| cached.voices.clone())
+        self.fetched.lock().unwrap_or_else(|poison| poison.into_inner()).as_ref().map(|cached| cached.voices.clone())
     }
 
     async fn refresh(&self, client: &reqwest::Client) -> Result<Vec<ProviderVoices>, String> {
@@ -96,7 +89,7 @@ impl Catalog {
                 request = request.header("if-none-match", tag);
             }
         }
-        let response = request.send().await.map_err(|error| error.to_string())?;
+        let response = opencode_api::transport::fetch(request).await.map_err(|error| error.to_string())?;
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             return self.load().map_err(|error| error.to_string());
         }
@@ -104,11 +97,7 @@ impl Catalog {
         if !status.is_success() {
             return Err(format!("models.dev returned HTTP {status}"));
         }
-        let tag = response
-            .headers()
-            .get("etag")
-            .and_then(|tag| tag.to_str().ok())
-            .map(str::to_string);
+        let tag = response.headers().get("etag").and_then(|tag| tag.to_str().ok()).map(str::to_string);
         let body = response.bytes().await.map_err(|error| error.to_string())?;
         if let Some(tag) = tag {
             let _ = std::fs::write(&self.etag, tag);
@@ -171,20 +160,22 @@ pub fn decode(body: &[u8]) -> Vec<ProviderVoices> {
 
 /// The catalog as a JSON document the tests and diagnostics can read.
 pub fn to_value(providers: &[ProviderVoices]) -> Value {
-    json!(providers
-        .iter()
-        .map(|provider| {
-            json!({
-                "provider": provider.provider,
-                "voices": provider.voices.iter().map(|voice| json!({
-                    "id": voice.id,
-                    "name": voice.name,
-                    "api": voice.api,
-                    "releaseDate": voice.release_date,
-                })).collect::<Vec<_>>(),
+    json!(
+        providers
+            .iter()
+            .map(|provider| {
+                json!({
+                    "provider": provider.provider,
+                    "voices": provider.voices.iter().map(|voice| json!({
+                        "id": voice.id,
+                        "name": voice.name,
+                        "api": voice.api,
+                        "releaseDate": voice.release_date,
+                    })).collect::<Vec<_>>(),
+                })
             })
-        })
-        .collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    )
 }
 
 #[cfg(test)]

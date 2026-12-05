@@ -16,15 +16,13 @@ async fn automations_survive_restart_pause_and_delete() {
 
     let app = crate::fixtures::test_app_with(&directory, opencode_core::Config::default());
     let (base, server) = serve(crate::router(app.clone())).await;
-    let created: Value = http
-        .post(format!("{base}/api/experimental/automation"))
-        .json(&json!({
+    let created: Value =
+        opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/automation")).json(&json!({
             "name": "persisted",
             "directory": directory.to_string_lossy(),
             "trigger": { "type": "every", "every": "1 hour" },
             "action": { "type": "shell", "command": "true" }
-        }))
-        .send()
+        })))
         .await
         .unwrap()
         .json()
@@ -45,18 +43,22 @@ async fn automations_survive_restart_pause_and_delete() {
     let restarted = crate::fixtures::test_app_with(&directory, opencode_core::Config::default());
     assert_eq!(restarted.automations.lock().unwrap().len(), 1);
     let (base, server) = serve(crate::router(restarted.clone())).await;
-    let listed: Value = http.get(format!("{base}/api/experimental/automation")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(listed["data"][0]["id"], json!(id));
-    assert_eq!(listed["data"][0]["status"], "active");
-
-    let paused: Value = http
-        .post(format!("{base}/api/experimental/automation/{id}/pause"))
-        .send()
+    let listed: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/experimental/automation")))
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
+    assert_eq!(listed["data"][0]["id"], json!(id));
+    assert_eq!(listed["data"][0]["status"], "active");
+
+    let paused: Value =
+        opencode_api::transport::fetch(http.post(format!("{base}/api/experimental/automation/{id}/pause")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     assert_eq!(paused["data"]["status"], "paused");
     server.abort();
     drop(restarted);
@@ -66,7 +68,10 @@ async fn automations_survive_restart_pause_and_delete() {
     assert_eq!(after_pause.automations.lock().unwrap()[&id]["status"], "paused");
     let (base, server) = serve(crate::router(after_pause.clone())).await;
     assert_eq!(
-        http.delete(format!("{base}/api/experimental/automation/{id}")).send().await.unwrap().status(),
+        opencode_api::transport::fetch(http.delete(format!("{base}/api/experimental/automation/{id}")))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NO_CONTENT
     );
     server.abort();

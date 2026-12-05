@@ -4,7 +4,7 @@
 //! Tool parts carry their whole state (`running`, `completed`, `error`) so a transcript reloaded from disk renders the
 //! same as one watched live.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::session::{id, now};
 
@@ -58,7 +58,11 @@ impl ToolPart {
 
 #[derive(Clone, Debug)]
 pub enum Message {
-    User { id: String, created: f64, text: String },
+    User {
+        id: String,
+        created: f64,
+        text: String,
+    },
     Assistant {
         id: String,
         created: f64,
@@ -99,7 +103,12 @@ pub enum Message {
         output: Option<Value>,
     },
     /// The end of an execution (`SessionMessageIdle`): its outcome, after the assistant's last part.
-    Idle { id: String, created: f64, completed: Option<f64>, outcome: String },
+    Idle {
+        id: String,
+        created: f64,
+        completed: Option<f64>,
+        outcome: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -332,9 +341,7 @@ impl Message {
                     parts,
                     usage: value
                         .get("tokens")
-                        .and_then(|tokens| {
-                            Some((tokens.get("input")?.as_i64()?, tokens.get("output")?.as_i64()?))
-                        }),
+                        .and_then(|tokens| Some((tokens.get("input")?.as_i64()?, tokens.get("output")?.as_i64()?))),
                 })
             }
             "synthetic" => Some(Self::Synthetic {

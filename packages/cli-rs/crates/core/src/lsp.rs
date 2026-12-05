@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
@@ -73,11 +73,7 @@ pub struct ServerStatus {
 /// The servers this port knows by default. A binary not installed on `PATH` is skipped at call time.
 pub fn servers() -> Vec<Server> {
     vec![
-        Server {
-            language: "rust".to_string(),
-            command: vec!["rust-analyzer".to_string()],
-            extensions: vec!["rs"],
-        },
+        Server { language: "rust".to_string(), command: vec!["rust-analyzer".to_string()], extensions: vec!["rs"] },
         Server {
             language: "typescript".to_string(),
             command: vec!["typescript-language-server".to_string(), "--stdio".to_string()],
@@ -96,7 +92,7 @@ pub fn for_path(path: &Path) -> Option<Server> {
     let extension = path.extension()?.to_str()?;
     servers()
         .into_iter()
-        .find(|server| server.extensions.iter().any(|known| *known == extension))
+        .find(|server| server.extensions.contains(&extension))
         .filter(|server| which(&server.command[0]))
 }
 
@@ -140,7 +136,7 @@ pub fn path_to_uri(path: &Path) -> String {
 
 /// Extracts a filesystem path string from a `file://` URI.
 pub fn uri_to_path(uri: &str) -> String {
-    url::Url::parse(uri)
+    opencode_api_types::js::parse_url(uri)
         .ok()
         .and_then(|parsed| parsed.to_file_path().ok())
         .map(|path| path.to_string_lossy().into_owned())
@@ -156,37 +152,27 @@ pub struct LspManager {
 
 impl Default for LspManager {
     fn default() -> Self {
-        Self {
-            configured: servers(),
-            check_available: true,
-            clients: Mutex::new(HashMap::new()),
-        }
+        Self { configured: servers(), check_available: true, clients: Mutex::new(HashMap::new()) }
     }
 }
 
 impl LspManager {
     /// A manager over an explicit server list (useful for tests or custom server binaries).
     pub fn with_servers(servers: Vec<Server>) -> Self {
-        Self {
-            configured: servers,
-            check_available: false,
-            clients: Mutex::new(HashMap::new()),
-        }
+        Self { configured: servers, check_available: false, clients: Mutex::new(HashMap::new()) }
     }
 
     fn server_for(&self, path: &Path) -> Option<Server> {
         let extension = path.extension()?.to_str()?;
         self.configured
             .iter()
-            .find(|server| server.extensions.iter().any(|known| *known == extension))
+            .find(|server| server.extensions.contains(&extension))
             .filter(|server| !self.check_available || which(&server.command[0]))
             .cloned()
     }
 
     fn language_for(&self, path: &Path) -> String {
-        self.server_for(path)
-            .map(|server| server.language)
-            .unwrap_or_else(|| "plaintext".to_string())
+        self.server_for(path).map(|server| server.language).unwrap_or_else(|| "plaintext".to_string())
     }
 
     /// Status of every configured language server for `root`.
@@ -234,11 +220,7 @@ impl LspManager {
         let files = collect_project_files(root, &self.configured, self.check_available, max_files.max(1));
         let mut by_language: HashMap<String, (Server, Vec<PathBuf>)> = HashMap::new();
         for (server, path) in files {
-            by_language
-                .entry(server.language.clone())
-                .or_insert_with(|| (server, Vec::new()))
-                .1
-                .push(path);
+            by_language.entry(server.language.clone()).or_insert_with(|| (server, Vec::new())).1.push(path);
         }
         let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let mut all = Vec::new();
@@ -339,9 +321,9 @@ impl LspManager {
         query: &str,
     ) -> Result<Vec<Symbol>, String> {
         let targets: Vec<Server> = match path {
-            Some(path) => vec![self
-                .server_for(path)
-                .ok_or_else(|| format!("no language server for {}", path.display()))?],
+            Some(path) => {
+                vec![self.server_for(path).ok_or_else(|| format!("no language server for {}", path.display()))?]
+            }
             None => self
                 .configured
                 .iter()
@@ -371,10 +353,10 @@ impl LspManager {
                 Err(error) => last_error = Some(error),
             }
         }
-        if symbols.is_empty() {
-            if let Some(error) = last_error {
-                return Err(error);
-            }
+        if symbols.is_empty()
+            && let Some(error) = last_error
+        {
+            return Err(error);
         }
         Ok(symbols)
     }
@@ -403,10 +385,8 @@ fn collect_project_files(
     check_available: bool,
     max_per_server: usize,
 ) -> Vec<(Server, PathBuf)> {
-    let available: Vec<&Server> = configured
-        .iter()
-        .filter(|server| !check_available || which(&server.command[0]))
-        .collect();
+    let available: Vec<&Server> =
+        configured.iter().filter(|server| !check_available || which(&server.command[0])).collect();
     if available.is_empty() {
         return Vec::new();
     }
@@ -541,9 +521,7 @@ impl Client {
                 }
             }
         };
-        tokio::time::timeout(REQUEST_TIMEOUT, read)
-            .await
-            .map_err(|_| format!("lsp: {method} timed out"))?
+        tokio::time::timeout(REQUEST_TIMEOUT, read).await.map_err(|_| format!("lsp: {method} timed out"))?
     }
 
     /// One framed message, or `None` at end of stream.
@@ -559,10 +537,10 @@ impl Client {
             if header.is_empty() {
                 break;
             }
-            if let Some((name, value)) = header.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("content-length") {
-                    length = value.trim().parse().ok();
-                }
+            if let Some((name, value)) = header.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().ok();
             }
         }
         let Some(length) = length else { return Err("lsp: frame without Content-Length".to_string()) };
@@ -650,10 +628,10 @@ impl Client {
                 continue;
             }
             let file = self.record_diagnostics(&message["params"]);
-            if let Some(list) = self.diagnostics.get(&file) {
-                if target.is_none() || target == Some(file.as_str()) {
-                    out.extend(list.iter().cloned());
-                }
+            if let Some(list) = self.diagnostics.get(&file)
+                && (target.is_none() || target == Some(file.as_str()))
+            {
+                out.extend(list.iter().cloned());
             }
             if target == Some(file.as_str()) || !out.is_empty() {
                 return out;
@@ -667,9 +645,7 @@ impl Client {
             return Vec::new();
         }
         let uri = path_to_uri(path);
-        let Ok(result) = self
-            .request("textDocument/diagnostic", json!({ "textDocument": { "uri": uri } }))
-            .await
+        let Ok(result) = self.request("textDocument/diagnostic", json!({ "textDocument": { "uri": uri } })).await
         else {
             return Vec::new();
         };
@@ -711,10 +687,7 @@ impl Client {
     /// `textDocument/documentSymbol` for `path`.
     pub async fn document_symbols(&mut self, path: &Path) -> Result<Vec<Symbol>, String> {
         let result = self
-            .request(
-                "textDocument/documentSymbol",
-                json!({ "textDocument": { "uri": path_to_uri(path) } }),
-            )
+            .request("textDocument/documentSymbol", json!({ "textDocument": { "uri": path_to_uri(path) } }))
             .await?;
         let fallback_file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned();
         Ok(parse_symbols(&result, &fallback_file))
@@ -755,12 +728,9 @@ fn extract_hover(contents: &Value) -> Option<String> {
     match contents {
         Value::Null => None,
         Value::String(text) => (!text.trim().is_empty()).then(|| text.trim().to_string()),
-        Value::Object(map) => map
-            .get("value")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string),
+        Value::Object(map) => {
+            map.get("value").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_string)
+        }
         Value::Array(items) => {
             let parts: Vec<String> = items.iter().filter_map(extract_hover).collect();
             (!parts.is_empty()).then(|| parts.join("\n\n"))
@@ -779,7 +749,8 @@ fn parse_locations(value: &Value) -> Vec<Location> {
         .iter()
         .filter_map(|item| {
             let uri = item.get("uri").or_else(|| item.get("targetUri")).and_then(Value::as_str)?;
-            let range = item.get("range").or_else(|| item.get("targetSelectionRange")).or_else(|| item.get("targetRange"))?;
+            let range =
+                item.get("range").or_else(|| item.get("targetSelectionRange")).or_else(|| item.get("targetRange"))?;
             Some(Location {
                 file: uri_to_path(uri),
                 line: range["start"]["line"].as_u64().unwrap_or_default() + 1,
@@ -835,11 +806,8 @@ fn collect_symbol(item: &Value, fallback_file: &str, out: &mut Vec<Symbol>) {
     let kind = symbol_kind(item["kind"].as_u64().unwrap_or_default()).to_string();
     let detail = item.get("detail").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_string);
     if let Some(location) = item.get("location") {
-        let file = location
-            .get("uri")
-            .and_then(Value::as_str)
-            .map(uri_to_path)
-            .unwrap_or_else(|| fallback_file.to_string());
+        let file =
+            location.get("uri").and_then(Value::as_str).map(uri_to_path).unwrap_or_else(|| fallback_file.to_string());
         out.push(Symbol {
             name: name.to_string(),
             kind,
@@ -871,8 +839,8 @@ fn collect_symbol(item: &Value, fallback_file: &str, out: &mut Vec<Symbol>) {
 fn tempdir() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir()
-        .join(format!("oc-lsp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let path =
+        std::env::temp_dir().join(format!("oc-lsp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&path).unwrap();
     path
 }

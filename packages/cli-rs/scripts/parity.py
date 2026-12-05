@@ -104,6 +104,10 @@ OPTIONAL = {
     ".data[].cost", ".data[].tokens", ".data[].error", ".data[].error.type", ".data[].error.message",
     ".data[].tokens.input", ".data[].tokens.output", ".data[].tokens.reasoning",
     ".data[].tokens.cache", ".data[].tokens.cache.read", ".data[].tokens.cache.write",
+    ".data.title",
+    ".data[].settings.provider",
+    ".data[].compatibility.reasoningField", ".data[].compatibility.maxTokensField",
+    ".data.compatibility.reasoningField", ".data.compatibility.maxTokensField",
     ".data.models[].available", ".data.models[].engine", ".data.models[].model", ".data.models[].name",
 }
 

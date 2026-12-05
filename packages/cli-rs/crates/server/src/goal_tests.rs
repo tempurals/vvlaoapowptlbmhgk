@@ -9,25 +9,27 @@ async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 
 async fn goal_get(base: &str, session: &str) -> Value {
-    opencode_core::provider::client()
-        .post(format!("{base}/api/rpc/opencode.goal/get"))
-        .json(&json!({ "input": { "sessionID": session } }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
+    opencode_api::transport::fetch(
+        opencode_core::provider::client()
+            .post(format!("{base}/api/rpc/opencode.goal/get"))
+            .json(&json!({ "input": { "sessionID": session } })),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap()
 }
 
 async fn command(base: &str, session: &str, text: &str) -> reqwest::StatusCode {
-    opencode_core::provider::client()
-        .post(format!("{base}/api/session/{session}/command"))
-        .json(&json!({ "name": "goal", "text": text }))
-        .send()
-        .await
-        .unwrap()
-        .status()
+    opencode_api::transport::fetch(
+        opencode_core::provider::client()
+            .post(format!("{base}/api/session/{session}/command"))
+            .json(&json!({ "name": "goal", "text": text })),
+    )
+    .await
+    .unwrap()
+    .status()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -51,7 +53,12 @@ async fn goal_command_creates_rounds_pauses_resumes_and_clears() {
     let (base, server_task) = serve(crate::router(app.clone())).await;
     let http = opencode_core::provider::client();
 
-    let first: Value = http.post(format!("{base}/api/session")).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let first: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/session")).json(&json!({})))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let first = first["data"]["id"].as_str().unwrap().to_string();
     assert_eq!(command(&base, &first, "make the tests pass").await, StatusCode::NO_CONTENT);
     let active = goal_get(&base, &first).await;
@@ -71,23 +78,23 @@ async fn goal_command_creates_rounds_pauses_resumes_and_clears() {
     .expect("goal reached its round limit");
     assert_eq!(paused["output"]["reason"], "Reached the round limit");
 
-    let messages: Value = http
-        .get(format!("{base}/api/session/{first}/message?order=asc&limit=500"))
-        .send()
+    let messages: Value =
+        opencode_api::transport::fetch(http.get(format!("{base}/api/session/{first}/message?order=asc&limit=500")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    let synthetic =
+        messages["data"].as_array().unwrap().iter().filter(|message| message["type"] == json!("synthetic")).count();
+    assert_eq!(synthetic, crate::GOAL_MAX_ROUNDS as usize, "one prompt per goal round: {synthetic}");
+
+    let second: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/session")).json(&json!({})))
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let synthetic = messages["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|message| message["type"] == json!("synthetic"))
-        .count();
-    assert_eq!(synthetic, crate::GOAL_MAX_ROUNDS as usize, "one prompt per goal round: {synthetic}");
-
-    let second: Value = http.post(format!("{base}/api/session")).json(&json!({})).send().await.unwrap().json().await.unwrap();
     let second = second["data"]["id"].as_str().unwrap().to_string();
     assert_eq!(command(&base, &second, "second goal").await, StatusCode::NO_CONTENT);
     assert_eq!(command(&base, &second, "pause").await, StatusCode::NO_CONTENT);
@@ -102,7 +109,12 @@ async fn goal_command_creates_rounds_pauses_resumes_and_clears() {
     assert_eq!(command(&base, &second, "clear").await, StatusCode::NO_CONTENT);
     assert!(goal_get(&base, &second).await["output"].is_null());
 
-    let third: Value = http.post(format!("{base}/api/session")).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let third: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/session")).json(&json!({})))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let third = third["data"]["id"].as_str().unwrap().to_string();
     assert_eq!(command(&base, &third, "pause").await, StatusCode::BAD_REQUEST);
     assert_eq!(command(&base, &first, "clear").await, StatusCode::NO_CONTENT);

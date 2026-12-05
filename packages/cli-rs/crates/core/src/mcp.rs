@@ -10,8 +10,8 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use serde_json::{json, Value};
 use futures_util::StreamExt;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
@@ -82,7 +82,11 @@ impl Server {
                         let environment = entry
                             .get("environment")
                             .and_then(Value::as_object)
-                            .map(|map| map.iter().filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect())
+                            .map(|map| {
+                                map.iter()
+                                    .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         Some(Self::local(name, command, environment))
                     }
@@ -91,7 +95,11 @@ impl Server {
                         let headers = entry
                             .get("headers")
                             .and_then(Value::as_object)
-                            .map(|map| map.iter().filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string()))).collect())
+                            .map(|map| {
+                                map.iter()
+                                    .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         let mut server = Self::remote(name, url, headers);
                         server.oauth = oauth::OAuthConfig::from_value(entry.get("oauth"));
@@ -106,7 +114,11 @@ impl Server {
 
 /// Where a client's messages go.
 enum Transport {
-    Stdio { child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout> },
+    Stdio {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: BufReader<ChildStdout>,
+    },
     Http(HttpTransport),
     Sse(SseTransport),
     Channel {
@@ -153,7 +165,8 @@ impl Client {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .kill_on_drop(true);
-                let mut child = command.spawn().map_err(|error| StartError::Other(format!("{}: {error}", server.name)))?;
+                let mut child =
+                    command.spawn().map_err(|error| StartError::Other(format!("{}: {error}", server.name)))?;
                 let stdin = child.stdin.take().ok_or_else(|| StartError::Other("mcp: no stdin".to_string()))?;
                 let stdout = child.stdout.take().ok_or_else(|| StartError::Other("mcp: no stdout".to_string()))?;
                 Self {
@@ -188,10 +201,7 @@ impl Client {
                 return Err(error);
             }
         }
-        client
-            .notify("notifications/initialized", json!({}))
-            .await
-            .map_err(StartError::Other)?;
+        client.notify("notifications/initialized", json!({})).await.map_err(StartError::Other)?;
         Ok(client)
     }
 
@@ -201,11 +211,7 @@ impl Client {
         outbound: tokio::sync::mpsc::UnboundedSender<String>,
         inbound: tokio::sync::mpsc::UnboundedReceiver<Value>,
     ) -> Result<Self, String> {
-        let mut client = Self {
-            name: name.into(),
-            transport: Transport::Channel { outbound, inbound },
-            next: 0,
-        };
+        let mut client = Self { name: name.into(), transport: Transport::Channel { outbound, inbound }, next: 0 };
         client
             .request(
                 "initialize",
@@ -240,9 +246,9 @@ impl Client {
             }
             Transport::Http(http) => http.notify(&message).await,
             Transport::Sse(sse) => sse.notify(&message).await,
-            Transport::Channel { outbound, .. } => outbound
-                .send(message.to_string())
-                .map_err(|_| format!("{}: client channel closed", self.name)),
+            Transport::Channel { outbound, .. } => {
+                outbound.send(message.to_string()).map_err(|_| format!("{}: client channel closed", self.name))
+            }
         }
     }
 
@@ -258,14 +264,8 @@ impl Client {
             Transport::Stdio { stdin, stdout, .. } => {
                 let mut line = message.to_string();
                 line.push('\n');
-                stdin
-                    .write_all(line.as_bytes())
-                    .await
-                    .map_err(|error| StartError::Other(error.to_string()))?;
-                stdin
-                    .flush()
-                    .await
-                    .map_err(|error| StartError::Other(error.to_string()))?;
+                stdin.write_all(line.as_bytes()).await.map_err(|error| StartError::Other(error.to_string()))?;
+                stdin.flush().await.map_err(|error| StartError::Other(error.to_string()))?;
                 let name = self.name.clone();
                 let read = async {
                     let mut line = String::new();
@@ -436,7 +436,9 @@ impl SseBuffer {
 
 async fn refresh_if_possible(http: &reqwest::Client, auth: &mut Option<oauth::OAuthSession>) -> bool {
     let Some(session) = auth.as_mut() else { return false };
-    let (Some(endpoint), Some(refresh_token)) = (session.token_endpoint.as_deref(), session.tokens.refresh_token.as_deref()) else {
+    let (Some(endpoint), Some(refresh_token)) =
+        (session.token_endpoint.as_deref(), session.tokens.refresh_token.as_deref())
+    else {
         return false;
     };
     let Ok(tokens) = oauth::refresh_tokens(
@@ -474,10 +476,10 @@ impl HttpTransport {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        if !has_auth_header(&self.headers) {
-            if let Some(auth) = &self.auth {
-                request = request.bearer_auth(&auth.tokens.access_token);
-            }
+        if !has_auth_header(&self.headers)
+            && let Some(auth) = &self.auth
+        {
+            request = request.bearer_auth(&auth.tokens.access_token);
         }
         if let Some(session) = &self.session {
             request = request.header("mcp-session-id", session);
@@ -495,15 +497,13 @@ impl HttpTransport {
         if self.auth.as_ref().map(|auth| auth.is_due_for_refresh()).unwrap_or(false) {
             refresh_if_possible(&self.http, &mut self.auth).await;
         }
-        let mut response = self
-            .post(message)
-            .send()
+        let mut response = opencode_api::transport::fetch(self.post(message))
             .await
             .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && refresh_if_possible(&self.http, &mut self.auth).await {
-            response = self
-                .post(message)
-                .send()
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && refresh_if_possible(&self.http, &mut self.auth).await
+        {
+            response = opencode_api::transport::fetch(self.post(message))
                 .await
                 .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
         }
@@ -554,10 +554,8 @@ impl HttpTransport {
         if kind.contains("text/event-stream") {
             self.read_stream(response, id).await.map_err(StartError::Other)
         } else if kind.contains("json") {
-            let value: Value = response
-                .json()
-                .await
-                .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
+            let value: Value =
+                response.json().await.map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
             if value.get("id").and_then(Value::as_i64) == Some(id) {
                 reply(value, &self.name).map_err(StartError::Other)
             } else {
@@ -613,20 +611,18 @@ impl SseTransport {
             for (header, value) in &headers {
                 request = request.header(header, value);
             }
-            if !has_auth_header(&headers) {
-                if let Some(session) = auth {
-                    request = request.bearer_auth(&session.tokens.access_token);
-                }
+            if !has_auth_header(&headers)
+                && let Some(session) = auth
+            {
+                request = request.bearer_auth(&session.tokens.access_token);
             }
             request
         };
-        let mut response = build(&auth)
-            .send()
+        let mut response = opencode_api::transport::fetch(build(&auth))
             .await
             .map_err(|error| StartError::Other(format!("{name}: {error}")))?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && refresh_if_possible(&http, &mut auth).await {
-            response = build(&auth)
-                .send()
+            response = opencode_api::transport::fetch(build(&auth))
                 .await
                 .map_err(|error| StartError::Other(format!("{name}: {error}")))?;
         }
@@ -644,7 +640,8 @@ impl SseTransport {
         if !response.status().is_success() {
             return Err(StartError::Other(format!("{name}: SSE {}", response.status())));
         }
-        let base = url::Url::parse(&url).map_err(|error| StartError::Other(format!("{name}: {error}")))?;
+        let base =
+            opencode_api_types::js::parse_url(&url).map_err(|error| StartError::Other(format!("{name}: {error}")))?;
         let (endpoint_tx, endpoint_rx) = tokio::sync::oneshot::channel::<String>();
         let (msg_tx, incoming) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
@@ -655,16 +652,15 @@ impl SseTransport {
                 for (kind, payload) in sse.push(&chunk) {
                     if kind.as_deref() == Some("endpoint") {
                         if let Some(tx) = endpoint_tx.take() {
-                            let resolved = base
-                                .join(payload.trim())
+                            let resolved = opencode_api_types::js::join_url(&base, payload.trim())
                                 .map(|joined| joined.to_string())
                                 .unwrap_or_else(|_| payload.trim().to_string());
                             let _ = tx.send(resolved);
                         }
-                    } else if let Ok(value) = serde_json::from_str::<Value>(&payload) {
-                        if msg_tx.send(value).is_err() {
-                            return;
-                        }
+                    } else if let Ok(value) = serde_json::from_str::<Value>(&payload)
+                        && msg_tx.send(value).is_err()
+                    {
+                        return;
                     }
                 }
             }
@@ -684,24 +680,22 @@ impl SseTransport {
     }
 
     fn post(&self, message: &Value) -> reqwest::RequestBuilder {
-        let mut request = self
-            .http
-            .post(&self.post_url)
-            .header("content-type", "application/json")
-            .json(message);
+        let mut request = self.http.post(&self.post_url).header("content-type", "application/json").json(message);
         for (header, value) in &self.headers {
             request = request.header(header, value);
         }
-        if !has_auth_header(&self.headers) {
-            if let Some(auth) = &self.auth {
-                request = request.bearer_auth(&auth.tokens.access_token);
-            }
+        if !has_auth_header(&self.headers)
+            && let Some(auth) = &self.auth
+        {
+            request = request.bearer_auth(&auth.tokens.access_token);
         }
         request
     }
 
     async fn notify(&self, message: &Value) -> Result<(), String> {
-        let response = self.post(message).send().await.map_err(|error| format!("{}: {error}", self.name))?;
+        let response = opencode_api::transport::fetch(self.post(message))
+            .await
+            .map_err(|error| format!("{}: {error}", self.name))?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -712,15 +706,13 @@ impl SseTransport {
         if self.auth.as_ref().map(|auth| auth.is_due_for_refresh()).unwrap_or(false) {
             refresh_if_possible(&self.http, &mut self.auth).await;
         }
-        let mut response = self
-            .post(&message)
-            .send()
+        let mut response = opencode_api::transport::fetch(self.post(&message))
             .await
             .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && refresh_if_possible(&self.http, &mut self.auth).await {
-            response = self
-                .post(&message)
-                .send()
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && refresh_if_possible(&self.http, &mut self.auth).await
+        {
+            response = opencode_api::transport::fetch(self.post(&message))
                 .await
                 .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
         }
@@ -745,10 +737,8 @@ impl SseTransport {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if kind.contains("json") {
-            let value: Value = response
-                .json()
-                .await
-                .map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
+            let value: Value =
+                response.json().await.map_err(|error| StartError::Other(format!("{}: {error}", self.name)))?;
             if value.get("id").and_then(Value::as_i64) == Some(id) {
                 return reply(value, &self.name).map_err(StartError::Other);
             }
@@ -826,22 +816,18 @@ for line in sys.stdin:
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("fake_mcp.py");
         std::fs::write(&script, FAKE).unwrap();
-        Server::local(
-            "fake",
-            vec!["python3".to_string(), script.to_string_lossy().into_owned()],
-            BTreeMap::new(),
-        )
+        Server::local("fake", vec!["python3".to_string(), script.to_string_lossy().into_owned()], BTreeMap::new())
     }
 
     /// A streamable-HTTP MCP server: JSON for initialize and calls, SSE for tools/list, and a session header it
     /// requires on everything after initialize.
     async fn http_server() -> u16 {
+        use axum::Json;
+        use axum::Router;
         use axum::extract::State;
         use axum::http::{HeaderMap, HeaderValue, StatusCode};
         use axum::response::{IntoResponse, Response};
         use axum::routing::post;
-        use axum::Json;
-        use axum::Router;
 
         #[derive(Clone)]
         struct Seen(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -934,10 +920,7 @@ for line in sys.stdin:
             Sse::new(first.chain(rest)).keep_alive(KeepAlive::default())
         }
 
-        async fn msg_post(
-            State(tx): State<broadcast::Sender<String>>,
-            Json(message): Json<Value>,
-        ) -> StatusCode {
+        async fn msg_post(State(tx): State<broadcast::Sender<String>>, Json(message): Json<Value>) -> StatusCode {
             let method = message["method"].as_str().unwrap_or_default();
             let reply = match method {
                 "initialize" => Some(json!({
@@ -962,10 +945,7 @@ for line in sys.stdin:
             StatusCode::ACCEPTED
         }
 
-        let router = Router::new()
-            .route("/sse", get(sse_get))
-            .route("/messages", post(msg_post))
-            .with_state(tx);
+        let router = Router::new().route("/sse", get(sse_get)).route("/messages", post(msg_post)).with_state(tx);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let port = listener.local_addr().expect("address").port();
         tokio::spawn(async move {

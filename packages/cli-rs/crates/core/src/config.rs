@@ -4,8 +4,8 @@
 //! Comments are stripped before parsing; a `providers` entry missing a `settings.baseURL` is skipped rather than
 //! failing the whole file, so one broken provider does not take the client down.
 
-use serde_json::{Map, Value, json};
 use crate::catalog::Catalog;
+use serde_json::{Map, Value, json};
 
 /// One configured model, in the fields the wire `ModelInfo` needs.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,10 +84,14 @@ impl Config {
 
     /// The configured default, else the first model of the first provider.
     pub fn default_model(&self) -> Option<(&Provider, &Model)> {
-        if let Some((provider, model)) = self.default.as_ref().and_then(|(p, m)| self.model(p, m)).filter(|(_, model)| model.model_type == "chat") {
+        if let Some((provider, model)) =
+            self.default.as_ref().and_then(|(p, m)| self.model(p, m)).filter(|(_, model)| model.model_type == "chat")
+        {
             return Some((provider, model));
         }
-        self.providers.iter().find_map(|provider| provider.models.iter().find(|model| model.model_type == "chat").map(|model| (provider, model)))
+        self.providers.iter().find_map(|provider| {
+            provider.models.iter().find(|model| model.model_type == "chat").map(|model| (provider, model))
+        })
     }
 
     pub fn model(&self, provider: &str, model: &str) -> Option<(&Provider, &Model)> {
@@ -138,7 +142,9 @@ impl Config {
             .and_then(Value::as_str)
             .and_then(|model| model.split_once('/'))
             .map(|(provider, model)| (provider.to_string(), model.to_string()))
-            .filter(|(provider, model)| providers.iter().any(|entry| entry.id == *provider && entry.model(model).is_some()));
+            .filter(|(provider, model)| {
+                providers.iter().any(|entry| entry.id == *provider && entry.model(model).is_some())
+            });
         let mcp = crate::mcp::Server::from_config(value);
         Self { providers, default, mcp }
     }
@@ -155,7 +161,12 @@ impl Config {
                         .models
                         .iter()
                         .filter(|model| model.status != "deprecated")
-                        .filter(|model| matches!(model.model_type.as_str(), "chat" | "image" | "video" | "embedding" | "transcription" | "realtime"))
+                        .filter(|model| {
+                            matches!(
+                                model.model_type.as_str(),
+                                "chat" | "image" | "video" | "embedding" | "transcription" | "realtime"
+                            )
+                        })
                         .map(Model::from_catalog)
                         .collect();
                 } else {
@@ -179,7 +190,10 @@ impl Config {
                 if model.status == "deprecated" || (public && configured_key.is_none() && !model.free) {
                     continue;
                 }
-                if !matches!(model.model_type.as_str(), "chat" | "image" | "video" | "embedding" | "transcription" | "realtime") {
+                if !matches!(
+                    model.model_type.as_str(),
+                    "chat" | "image" | "video" | "embedding" | "transcription" | "realtime"
+                ) {
                     continue;
                 }
                 if base_url.is_none() {
@@ -204,6 +218,25 @@ impl Config {
     }
 }
 
+/// Reasoning variants spelled the way the model's route expects: Responses adds an automatic summary and encrypted
+/// reasoning, while chat-completions only varies the effort.
+fn catalog_variants(package: Option<&str>, efforts: &[String]) -> Vec<Variant> {
+    let responses = package.is_some_and(|package| package.to_lowercase().contains("/responses"));
+    efforts
+        .iter()
+        .map(|effort| Variant {
+            id: effort.clone(),
+            headers: Vec::new(),
+            body: Map::new(),
+            settings: Some(if responses {
+                json!({ "reasoningEffort": effort, "reasoningSummary": "auto", "include": ["reasoning.encrypted_content"] })
+            } else {
+                json!({ "reasoningEffort": effort })
+            }),
+        })
+        .collect()
+}
+
 impl Model {
     /// Fills the fields an explicit config left at their defaults from the catalog's entry for the same model.
     fn enrich(&mut self, value: &crate::catalog::Model) {
@@ -223,16 +256,7 @@ impl Model {
             self.compatibility = value.compatibility.clone();
         }
         if self.variants.is_empty() && !value.reasoning.is_empty() {
-            self.variants = value
-                .reasoning
-                .iter()
-                .map(|effort| Variant {
-                    id: effort.clone(),
-                    headers: Vec::new(),
-                    body: Map::new(),
-                    settings: Some(json!({ "reasoningEffort": effort })),
-                })
-                .collect();
+            self.variants = catalog_variants(value.package.as_deref(), &value.reasoning);
         }
         if self.context == 128_000 && self.input_limit.is_none() && self.output == 8_192 {
             self.context = value.context;
@@ -247,16 +271,7 @@ impl Model {
         }
     }
     fn from_catalog(value: &crate::catalog::Model) -> Self {
-        let variants = value
-            .reasoning
-            .iter()
-            .map(|effort| Variant {
-                id: effort.clone(),
-                headers: Vec::new(),
-                body: Map::new(),
-                settings: Some(json!({ "reasoningEffort": effort })),
-            })
-            .collect();
+        let variants = catalog_variants(value.package.as_deref(), &value.reasoning);
         Self {
             id: value.id.clone(),
             name: value.name.clone(),
@@ -282,7 +297,13 @@ impl Model {
             variant: None,
         }
     }
-    fn from_value(id: &str, value: &Value, provider_package: &str, provider_headers: &[(String, String)], provider_body: &Map<String, Value>) -> Option<Self> {
+    fn from_value(
+        id: &str,
+        value: &Value,
+        provider_package: &str,
+        provider_headers: &[(String, String)],
+        provider_body: &Map<String, Value>,
+    ) -> Option<Self> {
         let capabilities = value.get("capabilities");
         let limit = value.get("limit");
         let model_type = value.get("type").and_then(Value::as_str).unwrap_or("chat");
@@ -291,7 +312,13 @@ impl Model {
                 .and_then(|caps| caps.get(key))
                 .and_then(Value::as_array)
                 .map(|list| list.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_else(|| vec![if key == "output" && matches!(model_type, "image" | "video") { model_type.to_string() } else { "text".to_string() }])
+                .unwrap_or_else(|| {
+                    vec![if key == "output" && matches!(model_type, "image" | "video") {
+                        model_type.to_string()
+                    } else {
+                        "text".to_string()
+                    }]
+                })
         };
         let headers = merge_headers(provider_headers, &headers_from(value.get("headers")));
         let body = merge_records(provider_body, &body_from(value.get("body")));
@@ -328,7 +355,12 @@ impl Model {
 fn headers_from(value: Option<&Value>) -> Vec<(String, String)> {
     value
         .and_then(Value::as_object)
-        .map(|headers| headers.iter().filter_map(|(name, value)| value.as_str().map(|value| (name.clone(), value.to_string()))).collect())
+        .map(|headers| {
+            headers
+                .iter()
+                .filter_map(|(name, value)| value.as_str().map(|value| (name.clone(), value.to_string())))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -377,7 +409,9 @@ fn variants_from(value: &Value) -> Vec<Variant> {
                         .map(|headers| {
                             headers
                                 .iter()
-                                .filter_map(|(name, value)| value.as_str().map(|value| (name.clone(), value.to_string())))
+                                .filter_map(|(name, value)| {
+                                    value.as_str().map(|value| (name.clone(), value.to_string()))
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -520,7 +554,10 @@ mod tests {
         assert_eq!(model.body["temperature"], serde_json::json!(1));
         assert_eq!(model.body["nested"]["left"], serde_json::json!(true));
         assert_eq!(model.body["nested"]["right"], serde_json::json!(true));
-        assert_eq!(model.settings.as_ref().and_then(|value| value.get("reasoningEffort")), Some(&serde_json::json!("low")));
+        assert_eq!(
+            model.settings.as_ref().and_then(|value| value.get("reasoningEffort")),
+            Some(&serde_json::json!("low"))
+        );
         assert_eq!(provider.base_url, "https://x");
     }
 
@@ -585,9 +622,11 @@ mod tests {
                     "api": {"responses": {"base_url": "https://api.x.ai/v1", "sdk": {"opencodeai": "@opencode/ai/providers/xai"}}}}
             }}
         }));
-        let mut config = Config::parse(r#"{ "providers": { "xai": {
+        let mut config = Config::parse(
+            r#"{ "providers": { "xai": {
             "package": "@opencode/ai/providers/xai", "settings": { "baseURL": "https://api.x.ai/v1", "apiKey": "k" },
-            "models": { "grok-test": {} } } } }"#);
+            "models": { "grok-test": {} } } } }"#,
+        );
         config.merge_catalog(&catalog, |_| None);
         let model = &config.provider("xai").expect("provider").models[0];
         assert_eq!(model.name, "Grok Test");
@@ -597,10 +636,11 @@ mod tests {
         assert_eq!(model.released, 1_748_736_000_000);
         assert_eq!(model.variants.len(), 1);
 
-        let mut config = Config::parse(r#"{ "providers": { "xai": {
-            "package": "@opencode/ai/providers/xai", "settings": { "baseURL": "https://api.x.ai/v1", "apiKey": "k" } } } }"#);
+        let mut config = Config::parse(
+            r#"{ "providers": { "xai": {
+            "package": "@opencode/ai/providers/xai", "settings": { "baseURL": "https://api.x.ai/v1", "apiKey": "k" } } } }"#,
+        );
         config.merge_catalog(&catalog, |_| None);
         assert_eq!(config.provider("xai").expect("provider").models.len(), 1);
     }
-
 }

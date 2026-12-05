@@ -12,7 +12,7 @@
 //! matching the in-process registry's latest-handler semantics. A host that disconnects loses its registrations and
 //! any call still waiting on it fails as internal.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,13 +68,8 @@ impl Bridge {
         });
         let acceptor = bridge.clone();
         tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        tokio::spawn(handle(stream, acceptor.clone()));
-                    }
-                    Err(_) => break,
-                }
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle(stream, acceptor.clone()));
             }
         });
         Ok(bridge)
@@ -94,10 +89,7 @@ impl Bridge {
         }
         let call_id = opencode_core::session::id("rpc");
         let (sender, receiver) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(call_id.clone(), (sender, connection));
+        self.pending.lock().unwrap_or_else(|poison| poison.into_inner()).insert(call_id.clone(), (sender, connection));
         let request = json!({
             "op": "call",
             "callID": call_id,
@@ -111,27 +103,19 @@ impl Bridge {
         }
         match tokio::time::timeout(CALL_TIMEOUT, receiver).await {
             Ok(Ok(Reply::Output(output))) => Ok(output),
-            Ok(Ok(Reply::HostError { kind, message, data })) => {
-                Err(Failure::HostError { kind, message, data })
-            }
+            Ok(Ok(Reply::HostError { kind, message, data })) => Err(Failure::HostError { kind, message, data }),
             _ => {
                 self.pending.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&call_id);
                 Err(Failure::Internal)
             }
         }
     }
-
 }
-
 
 /// Delivers a host's reply to the call waiting on `callID`.
 fn resolve(bridge: &Bridge, message: &Value) {
     let Some(call_id) = message["callID"].as_str() else { return };
-    let sender = bridge
-        .pending
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .remove(call_id);
+    let sender = bridge.pending.lock().unwrap_or_else(|poison| poison.into_inner()).remove(call_id);
     let Some((sender, _)) = sender else { return };
     let reply = if let Some(error) = message.get("error") {
         Reply::HostError {

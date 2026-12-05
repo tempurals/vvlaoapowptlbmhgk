@@ -87,7 +87,7 @@ impl Catalog {
                 request = request.header("if-none-match", tag);
             }
         }
-        let response = request.send().await.map_err(|error| error.to_string())?;
+        let response = opencode_api::transport::fetch(request).await.map_err(|error| error.to_string())?;
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             return self.load().map_err(|error| error.to_string());
         }

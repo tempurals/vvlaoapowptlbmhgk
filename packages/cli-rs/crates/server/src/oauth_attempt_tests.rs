@@ -39,48 +39,48 @@ async fn oauth_attempts_survive_restart_and_expire_durably() {
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("oauth_attempts.json");
     let now = opencode_core::session::now();
-    std::fs::write(&path, json!([attempt("att_pending", now + 600_000.0), attempt("att_expired", now - 1.0)]).to_string())
-        .unwrap();
+    std::fs::write(
+        &path,
+        json!([attempt("att_pending", now + 600_000.0), attempt("att_expired", now - 1.0)]).to_string(),
+    )
+    .unwrap();
 
     let app = crate::fixtures::test_app_with(&directory, opencode_core::Config::default());
     assert_eq!(app.oauth_attempts.lock().unwrap().len(), 2);
     let (base, server) = serve(crate::router(app.clone())).await;
     let http = opencode_core::provider::client();
 
-    let pending: Value = http
-        .get(format!("{base}/api/integration/alpha/connect/oauth/att_pending"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let pending: Value =
+        opencode_api::transport::fetch(http.get(format!("{base}/api/integration/alpha/connect/oauth/att_pending")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     assert_eq!(pending["data"]["status"], "pending");
-    let expired: Value = http
-        .get(format!("{base}/api/integration/alpha/connect/oauth/att_expired"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let expired: Value =
+        opencode_api::transport::fetch(http.get(format!("{base}/api/integration/alpha/connect/oauth/att_expired")))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     assert_eq!(expired["data"]["status"], "expired");
 
     let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let expired_stored = stored.as_array().unwrap().iter().find(|entry| entry["attemptID"] == json!("att_expired")).unwrap();
+    let expired_stored =
+        stored.as_array().unwrap().iter().find(|entry| entry["attemptID"] == json!("att_expired")).unwrap();
     assert_eq!(expired_stored["status"], "expired");
 
-    let deleted = http
-        .delete(format!("{base}/api/integration/alpha/connect/oauth/att_pending"))
-        .send()
-        .await
-        .unwrap();
+    let deleted =
+        opencode_api::transport::fetch(http.delete(format!("{base}/api/integration/alpha/connect/oauth/att_pending")))
+            .await
+            .unwrap();
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-    let missing = http
-        .get(format!("{base}/api/integration/alpha/connect/oauth/att_pending"))
-        .send()
-        .await
-        .unwrap();
+    let missing =
+        opencode_api::transport::fetch(http.get(format!("{base}/api/integration/alpha/connect/oauth/att_pending")))
+            .await
+            .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
     server.abort();

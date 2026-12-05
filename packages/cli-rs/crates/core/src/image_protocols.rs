@@ -73,7 +73,10 @@ struct Shape {
 
 fn tier(resolution: &str) -> Option<f64> {
     let value = resolution.strip_suffix('k').or_else(|| resolution.strip_suffix('K'))?;
-    if value.is_empty() || value.split('.').count() > 2 || !value.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())) {
+    if value.is_empty()
+        || value.split('.').count() > 2
+        || !value.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
         return None;
     }
     value.parse::<f64>().ok().filter(|value| value.is_finite())
@@ -88,8 +91,15 @@ fn shape(input: &Value) -> Result<Option<Shape>, Error> {
         .map(|value| value.as_str().ok_or_else(|| media::invalid("aspect", "aspect must be width:height")))
         .transpose()?
         .unwrap_or("1:1");
-    let decimal = |part: &str| !part.is_empty() && part.split('.').count() <= 2 && part.split('.').all(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()));
-    let (width, height) = aspect.split_once(':').filter(|(width, height)| decimal(width) && decimal(height)).ok_or_else(|| media::invalid("aspect", "aspect must be positive width:height"))?;
+    let decimal = |part: &str| {
+        !part.is_empty()
+            && part.split('.').count() <= 2
+            && part.split('.').all(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let (width, height) = aspect
+        .split_once(':')
+        .filter(|(width, height)| decimal(width) && decimal(height))
+        .ok_or_else(|| media::invalid("aspect", "aspect must be positive width:height"))?;
     let width: f64 = width.parse().map_err(|_| media::invalid("aspect", "Invalid aspect"))?;
     let height: f64 = height.parse().map_err(|_| media::invalid("aspect", "Invalid aspect"))?;
     let ratio = width / height;
@@ -144,7 +154,13 @@ fn fit(aspect: &Shape, limits: Limits) -> (u64, u64) {
     let up = (limits.min_edge / width.min(height)).max((limits.min_pixels / area).sqrt()).max(1.0);
     let down = (limits.max_edge / (width.max(height) * up)).min((limits.max_pixels / area).sqrt() / up);
     let rounding_up = (limits.min_edge / width.min(height)).max((limits.min_pixels / area).sqrt()) >= 1.0;
-    let round: fn(f64) -> f64 = if down <= 1.0 { f64::floor } else if rounding_up { f64::ceil } else { f64::round };
+    let round: fn(f64) -> f64 = if down <= 1.0 {
+        f64::floor
+    } else if rounding_up {
+        f64::ceil
+    } else {
+        f64::round
+    };
     let snap = |edge: f64| {
         let value = ((edge * up * down.min(1.0) / limits.multiple) * 1e6).round() / 1e6;
         ((round(value) * limits.multiple).max(limits.multiple)) as u64
@@ -163,14 +179,18 @@ fn describe(size: (u64, u64)) -> String {
     let divisor = gcd(size.0, size.1);
     let width = size.0 / divisor;
     let height = size.1 / divisor;
-    let ratio = if width <= 32 && height <= 32 { format!("{width}:{height}") } else { format!("{:.2}:1", size.0 as f64 / size.1 as f64) };
+    let ratio = if width <= 32 && height <= 32 {
+        format!("{width}:{height}")
+    } else {
+        format!("{:.2}:1", size.0 as f64 / size.1 as f64)
+    };
     format!("{}x{} ({ratio})", size.0, size.1)
 }
 
 fn missed(shape: &Shape, size: (u64, u64), aspect: bool, resolution: bool) -> bool {
     let aspect_missed = aspect && (size.0 as f64 / size.1 as f64 / shape.ratio).ln().abs() > 0.02;
     let resolution_missed = resolution
-        && shape.tier.map_or(true, |tier| (((size.0 * size.1) as f64).sqrt() / (tier * 1024.0)).log2().abs() > 0.5);
+        && shape.tier.is_none_or(|tier| (((size.0 * size.1) as f64).sqrt() / (tier * 1024.0)).log2().abs() > 0.5);
     aspect_missed || resolution_missed
 }
 
@@ -184,7 +204,10 @@ fn exact(name: &str, input: &Value, limits: Limits) -> Result<Option<(u64, u64)>
             .flatten()
             .collect::<Vec<_>>()
             .join(" at ");
-        return Err(media::request_error(format!("{name} can't render {requested}; the closest size it takes is {}. Change aspect or resolution, or set the size in providerOptions", describe(size))));
+        return Err(media::request_error(format!(
+            "{name} can't render {requested}; the closest size it takes is {}. Change aspect or resolution, or set the size in providerOptions",
+            describe(size)
+        )));
     }
     Ok(Some(size))
 }
@@ -242,19 +265,25 @@ async fn post_json(
 ) -> Result<(u16, Value), Error> {
     let request = client.post(media::endpoint(&provider.base_url, path)?).timeout(std::time::Duration::from_secs(180));
     let request = variant_headers(auth(request, provider, google), model);
-    let response = request.json(body).send().await.map_err(|_| media::provider_error("Image provider request failed"))?;
+    let response = opencode_api::transport::fetch(request.json(body))
+        .await
+        .map_err(|_| media::provider_error("Image provider request failed"))?;
     let status = response.status().as_u16();
     let bytes = media::checked_bytes(response, MAX_RESPONSE_BYTES).await?;
-    let document = serde_json::from_slice(&bytes).map_err(|_| media::invalid_output(status, "Image provider returned invalid JSON"))?;
+    let document = serde_json::from_slice(&bytes)
+        .map_err(|_| media::invalid_output(status, "Image provider returned invalid JSON"))?;
     Ok((status, document))
 }
 
 async fn download(client: &reqwest::Client, address: &str, declared: Option<&str>) -> Result<(Vec<u8>, String), Error> {
-    let url = url::Url::parse(address).map_err(|_| media::provider_error("Image provider returned an invalid image URL"))?;
+    let url = opencode_api_types::js::parse_url(address)
+        .map_err(|_| media::provider_error("Image provider returned an invalid image URL"))?;
     if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
         return Err(media::provider_error("Image URL must use HTTP(S) without embedded credentials"));
     }
-    let response = client.get(url).timeout(std::time::Duration::from_secs(60)).send().await.map_err(|_| media::provider_error("Image download failed"))?;
+    let response = opencode_api::transport::fetch(client.get(url).timeout(std::time::Duration::from_secs(60)))
+        .await
+        .map_err(|_| media::provider_error("Image download failed"))?;
     let status = response.status().as_u16();
     let bytes = media::checked_bytes(response, MAX_MEDIA_BYTES).await?;
     if bytes.is_empty() {
@@ -264,10 +293,17 @@ async fn download(client: &reqwest::Client, address: &str, declared: Option<&str
     Ok((bytes, mime))
 }
 
-async fn image_from_item(client: &reqwest::Client, status: u16, item: &Value, declared_mime: Option<&str>) -> Result<Value, Error> {
+async fn image_from_item(
+    client: &reqwest::Client,
+    status: u16,
+    item: &Value,
+    declared_mime: Option<&str>,
+) -> Result<Value, Error> {
     let declared = declared_mime.filter(|mime| mime.starts_with("image/"));
     let (bytes, mime) = if let Some(data) = item.get("b64_json").and_then(Value::as_str) {
-        let bytes = STANDARD.decode(data).map_err(|_| media::invalid_output(status, "Image provider returned invalid base64"))?;
+        let bytes = STANDARD
+            .decode(data)
+            .map_err(|_| media::invalid_output(status, "Image provider returned invalid base64"))?;
         let mime = match declared {
             Some(mime) => mime.to_string(),
             None => media::image_mime(&bytes, None, status)?,
@@ -312,7 +348,8 @@ async fn xai(
     if let Some(resolution) = input.get("resolution").and_then(Value::as_str) {
         fields.insert("resolution".into(), json!(if tier(resolution).unwrap_or(1.0) < 1.5 { "1k" } else { "2k" }));
     }
-    let references = sources.iter().map(|source| json!({ "url": media::data_url(source), "type": "image_url" })).collect::<Vec<_>>();
+    let references =
+        sources.iter().map(|source| json!({ "url": media::data_url(source), "type": "image_url" })).collect::<Vec<_>>();
     if references.len() == 1 {
         fields.insert("image".into(), references[0].clone());
     } else if references.len() > 1 {
@@ -331,7 +368,9 @@ async fn xai(
     for output in outputs {
         let declared = output.get("mime_type").and_then(Value::as_str).filter(|mime| mime.starts_with("image/"));
         let (bytes, mime) = if let Some(data) = output.get("b64_json").and_then(Value::as_str) {
-            let bytes = STANDARD.decode(data).map_err(|_| media::invalid_output(status, "xAI Images returned invalid base64"))?;
+            let bytes = STANDARD
+                .decode(data)
+                .map_err(|_| media::invalid_output(status, "xAI Images returned invalid base64"))?;
             let mime = match declared {
                 Some(mime) => mime.to_string(),
                 None => media::image_mime(&bytes, None, status)?,
@@ -362,7 +401,9 @@ async fn google(
     sources: &[ImageSource],
 ) -> Result<Value, Error> {
     if count.is_some_and(|count| count > 1) {
-        return Err(media::request_error("Google Images generates one image per request; call it once per image instead of n>1"));
+        return Err(media::request_error(
+            "Google Images generates one image per request; call it once per image instead of n>1",
+        ));
     }
     let mut parts = vec![json!({ "text": prompt })];
     for source in sources {
@@ -401,7 +442,9 @@ async fn google(
                 let mime = inline.get("mimeType").and_then(Value::as_str).unwrap_or("image/png");
                 let data = inline.get("data").and_then(Value::as_str).unwrap_or_default();
                 if part.get("thought").and_then(Value::as_bool) != Some(true) {
-                    let bytes = STANDARD.decode(data).map_err(|_| media::invalid_output(status, "Google Images returned invalid base64"))?;
+                    let bytes = STANDARD
+                        .decode(data)
+                        .map_err(|_| media::invalid_output(status, "Google Images returned invalid base64"))?;
                     images.push(json!({ "type": "image", "data": STANDARD.encode(&bytes), "mime": mime }));
                 }
                 let mut entry = Map::new();
@@ -430,19 +473,52 @@ async fn google(
         candidate_metadata.push(Value::Object(entry));
     }
     if images.is_empty() {
-        let filtered = candidates.iter().filter_map(|candidate| candidate.get("finishReason").and_then(Value::as_str)).any(|reason| {
-            matches!(reason, "IMAGE_SAFETY" | "RECITATION" | "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "MODEL_ARMOR" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "LANGUAGE")
-        });
-        let reasons = candidates.iter().filter_map(|candidate| candidate.get("finishReason").and_then(Value::as_str)).collect::<Vec<_>>().join(", ");
+        let filtered = candidates
+            .iter()
+            .filter_map(|candidate| candidate.get("finishReason").and_then(Value::as_str))
+            .any(|reason| {
+                matches!(
+                    reason,
+                    "IMAGE_SAFETY"
+                        | "RECITATION"
+                        | "SAFETY"
+                        | "BLOCKLIST"
+                        | "PROHIBITED_CONTENT"
+                        | "SPII"
+                        | "MODEL_ARMOR"
+                        | "IMAGE_PROHIBITED_CONTENT"
+                        | "IMAGE_RECITATION"
+                        | "LANGUAGE"
+                )
+            });
+        let reasons = candidates
+            .iter()
+            .filter_map(|candidate| candidate.get("finishReason").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(", ");
         if filtered {
-            return Err(Error::Provider { message: format!("Google Images withheld its images (finish reasons: {reasons})"), reason: "content_filter", status: Some(status), retry_after_ms: None });
+            return Err(Error::Provider {
+                message: format!("Google Images withheld its images (finish reasons: {reasons})"),
+                reason: "content_filter",
+                status: Some(status),
+                retry_after_ms: None,
+            });
         }
-        return Err(media::invalid_output(status, format!("Google Images returned no final images{}", if reasons.is_empty() { String::new() } else { format!(" (finish reasons: {reasons})") })));
+        return Err(media::invalid_output(
+            status,
+            format!(
+                "Google Images returned no final images{}",
+                if reasons.is_empty() { String::new() } else { format!(" (finish reasons: {reasons})") }
+            ),
+        ));
     }
     let mut result = json!({ "images": images });
     if let Some(usage) = document.get("usageMetadata") {
         let input_tokens = usage.get("promptTokenCount").and_then(Value::as_f64);
-        let output_tokens = usage.get("candidatesTokenCount").and_then(Value::as_f64).map(|count| count + usage.get("thoughtsTokenCount").and_then(Value::as_f64).unwrap_or(0.0));
+        let output_tokens = usage
+            .get("candidatesTokenCount")
+            .and_then(Value::as_f64)
+            .map(|count| count + usage.get("thoughtsTokenCount").and_then(Value::as_f64).unwrap_or(0.0));
         if input_tokens.is_some() || output_tokens.is_some() {
             let mut tokens = Map::new();
             insert_present(&mut tokens, "input", input_tokens.map(|value| json!(value)));
@@ -475,9 +551,9 @@ async fn zai(
         return Err(media::request_error("Z.ai Images does not take n; call it once per image"));
     }
     let limits = if model.id.starts_with("glm-image") {
-        Limits::new(32.0).edges(1024.0, 2048.0).pixels(0.0, (2f64.powi(22)) as f64)
+        Limits::new(32.0).edges(1024.0, 2048.0).pixels(0.0, 2f64.powi(22))
     } else {
-        Limits::new(16.0).edges(512.0, 2048.0).pixels(0.0, (2f64.powi(21)) as f64)
+        Limits::new(16.0).edges(512.0, 2048.0).pixels(0.0, 2f64.powi(21))
     };
     let mut fields = Map::new();
     fields.insert("model".into(), json!(model.id));
@@ -486,11 +562,19 @@ async fn zai(
         fields.insert("size".into(), json!(format!("{width}x{height}")));
     }
     variant_fields(model, &mut fields);
-    let (status, document) = post_json(client, provider, model, "/images/generations", &Value::Object(fields), false).await?;
-    let outputs = document.get("data").and_then(Value::as_array).filter(|outputs| !outputs.is_empty()).ok_or_else(|| media::invalid_output(status, "Z.ai Images returned no images"))?;
+    let (status, document) =
+        post_json(client, provider, model, "/images/generations", &Value::Object(fields), false).await?;
+    let outputs = document
+        .get("data")
+        .and_then(Value::as_array)
+        .filter(|outputs| !outputs.is_empty())
+        .ok_or_else(|| media::invalid_output(status, "Z.ai Images returned no images"))?;
     let mut images = Vec::new();
     for output in outputs {
-        let address = output.get("url").and_then(Value::as_str).ok_or_else(|| media::invalid_output(status, "Z.ai Images result has no URL"))?;
+        let address = output
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| media::invalid_output(status, "Z.ai Images result has no URL"))?;
         let (bytes, mime) = download(client, address, None).await?;
         images.push(json!({ "type": "image", "data": STANDARD.encode(&bytes), "mime": mime }));
     }
@@ -527,8 +611,19 @@ async fn alibaba(
     fields.insert("input".into(), json!({ "messages": [{ "role": "user", "content": content }] }));
     fields.insert("parameters".into(), Value::Object(parameters));
     variant_fields(model, &mut fields);
-    let (status, document) = post_json(client, provider, model, "/services/aigc/multimodal-generation/generation", &Value::Object(fields), false).await?;
-    let choices = document.pointer("/output/choices").and_then(Value::as_array).ok_or_else(|| media::invalid_output(status, "Alibaba Images returned no images"))?;
+    let (status, document) = post_json(
+        client,
+        provider,
+        model,
+        "/services/aigc/multimodal-generation/generation",
+        &Value::Object(fields),
+        false,
+    )
+    .await?;
+    let choices = document
+        .pointer("/output/choices")
+        .and_then(Value::as_array)
+        .ok_or_else(|| media::invalid_output(status, "Alibaba Images returned no images"))?;
     let mut images = Vec::new();
     for choice in choices {
         for item in choice.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
@@ -582,7 +677,10 @@ async fn minimax(
     fields.insert("model".into(), json!(model.id));
     fields.insert("prompt".into(), json!(prompt));
     if let Some(source) = sources.first() {
-        fields.insert("subject_reference".into(), json!([{ "type": "character", "image_file": media::data_url(source) }]));
+        fields.insert(
+            "subject_reference".into(),
+            json!([{ "type": "character", "image_file": media::data_url(source) }]),
+        );
     }
     if let Some(count) = count {
         fields.insert("n".into(), json!(count));
@@ -595,22 +693,35 @@ async fn minimax(
         if preset.is_some() && (input.get("resolution").is_none() || requested_tier == Some(1.0)) {
             fields.insert("aspect_ratio".into(), json!(aspect));
         } else if model.id == "image-01" {
-            let (width, height) = exact("MiniMax Images", input, Limits::new(8.0).edges(512.0, 2048.0))?.expect("a shape was requested");
+            let (width, height) =
+                exact("MiniMax Images", input, Limits::new(8.0).edges(512.0, 2048.0))?.expect("a shape was requested");
             fields.insert("width".into(), json!(width));
             fields.insert("height".into(), json!(height));
         } else {
             let shape = shape(input)?.expect("a shape was requested");
             let closest = nearest(&shape, &presets.iter().map(|(_, size)| *size).collect::<Vec<_>>());
             let name = presets.iter().find(|(_, size)| *size == closest).map(|(name, _)| *name).unwrap_or("");
-            let requested = [input.get("aspect").and_then(Value::as_str), input.get("resolution").and_then(Value::as_str)].into_iter().flatten().collect::<Vec<_>>().join(" at ");
-            return Err(media::request_error(format!("{} can't render {requested}; the closest size it takes is {}x{} ({name}). Change aspect or resolution, or set aspect_ratio in providerOptions", model.id, closest.0, closest.1)));
+            let requested =
+                [input.get("aspect").and_then(Value::as_str), input.get("resolution").and_then(Value::as_str)]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" at ");
+            return Err(media::request_error(format!(
+                "{} can't render {requested}; the closest size it takes is {}x{} ({name}). Change aspect or resolution, or set aspect_ratio in providerOptions",
+                model.id, closest.0, closest.1
+            )));
         }
     }
     fields.insert("response_format".into(), json!("base64"));
     variant_fields(model, &mut fields);
-    let (status, document) = post_json(client, provider, model, "/image_generation", &Value::Object(fields), false).await?;
+    let (status, document) =
+        post_json(client, provider, model, "/image_generation", &Value::Object(fields), false).await?;
     if let Some(code) = document.pointer("/base_resp/status_code").and_then(Value::as_f64).filter(|code| *code != 0.0) {
-        let message = format!("MiniMax Images failed ({code}): {}", document.pointer("/base_resp/status_msg").and_then(Value::as_str).unwrap_or("unknown error"));
+        let message = format!(
+            "MiniMax Images failed ({code}): {}",
+            document.pointer("/base_resp/status_msg").and_then(Value::as_str).unwrap_or("unknown error")
+        );
         let reason = match code as i64 {
             1002 => "rate_limit",
             1004 | 2049 => "authentication",
@@ -624,7 +735,9 @@ async fn minimax(
     let mut images = Vec::new();
     for data in document.pointer("/data/image_base64").and_then(Value::as_array).into_iter().flatten() {
         if let Some(data) = data.as_str() {
-            let bytes = STANDARD.decode(data).map_err(|_| media::invalid_output(status, "MiniMax Images returned invalid base64"))?;
+            let bytes = STANDARD
+                .decode(data)
+                .map_err(|_| media::invalid_output(status, "MiniMax Images returned invalid base64"))?;
             let mime = media::image_mime(&bytes, None, status)?;
             images.push(json!({ "type": "image", "data": STANDARD.encode(&bytes), "mime": mime }));
         }
@@ -635,10 +748,18 @@ async fn minimax(
             images.push(json!({ "type": "image", "data": STANDARD.encode(&bytes), "mime": mime }));
         }
     }
-    let failed = document.pointer("/metadata/failed_count").and_then(|value| value.as_f64().or_else(|| value.as_str().and_then(|value| value.parse().ok()))).unwrap_or(0.0);
+    let failed = document
+        .pointer("/metadata/failed_count")
+        .and_then(|value| value.as_f64().or_else(|| value.as_str().and_then(|value| value.parse().ok())))
+        .unwrap_or(0.0);
     if images.is_empty() {
         if failed > 0.0 {
-            return Err(Error::Provider { message: format!("MiniMax Images blocked {failed} image(s) for content safety"), reason: "content_filter", status: Some(status), retry_after_ms: None });
+            return Err(Error::Provider {
+                message: format!("MiniMax Images blocked {failed} image(s) for content safety"),
+                reason: "content_filter",
+                status: Some(status),
+                retry_after_ms: None,
+            });
         }
         return Err(media::invalid_output(status, "MiniMax Images returned no images"));
     }
@@ -662,27 +783,35 @@ async fn meta(
     fields.insert("model".into(), json!(model.id));
     fields.insert("prompt".into(), json!(prompt));
     if !sources.is_empty() {
-        fields.insert("images".into(), json!(sources.iter().map(|source| json!({ "image_url": media::data_url(source) })).collect::<Vec<_>>()));
+        fields.insert(
+            "images".into(),
+            json!(sources.iter().map(|source| json!({ "image_url": media::data_url(source) })).collect::<Vec<_>>()),
+        );
     }
     if let Some(count) = count {
         fields.insert("n".into(), json!(count));
     }
-    if let Some(aspect) = input.get("aspect").and_then(Value::as_str) {
-        if let Some((width, height)) = aspect.split_once(':') {
-            if let (Ok(width), Ok(height)) = (width.parse::<f64>(), height.parse::<f64>()) {
-                if width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite() {
-                    let (width, height) = fit(&Shape { ratio: width / height, tier: None }, Limits::new(16.0));
-                    fields.insert("size".into(), json!(format!("{width}x{height}")));
-                }
-            }
-        }
+    if let Some(aspect) = input.get("aspect").and_then(Value::as_str)
+        && let Some((width, height)) = aspect.split_once(':')
+        && let (Ok(width), Ok(height)) = (width.parse::<f64>(), height.parse::<f64>())
+        && width > 0.0
+        && height > 0.0
+        && width.is_finite()
+        && height.is_finite()
+    {
+        let (width, height) = fit(&Shape { ratio: width / height, tier: None }, Limits::new(16.0));
+        fields.insert("size".into(), json!(format!("{width}x{height}")));
     }
     variant_fields(model, &mut fields);
     let path = if sources.is_empty() { "/images/generations" } else { "/images/edits" };
     let (status, document) = post_json(client, provider, model, path, &Value::Object(fields), false).await?;
     let format = document.get("output_format").and_then(Value::as_str).unwrap_or("webp").to_string();
     let mime = format!("image/{format}");
-    let outputs = document.get("data").and_then(Value::as_array).filter(|outputs| !outputs.is_empty()).ok_or_else(|| media::invalid_output(status, "Meta Images returned no images"))?;
+    let outputs = document
+        .get("data")
+        .and_then(Value::as_array)
+        .filter(|outputs| !outputs.is_empty())
+        .ok_or_else(|| media::invalid_output(status, "Meta Images returned no images"))?;
     let mut images = Vec::new();
     for output in outputs {
         images.push(image_from_item(client, status, output, Some(&mime)).await?);
@@ -711,7 +840,9 @@ async fn cloudflare(
     sources: &[ImageSource],
 ) -> Result<Value, Error> {
     if count.is_some_and(|count| count > 1) {
-        return Err(media::request_error("Cloudflare Workers AI generates one image per request; call it once per image"));
+        return Err(media::request_error(
+            "Cloudflare Workers AI generates one image per request; call it once per image",
+        ));
     }
     let size = exact("Cloudflare Workers AI", input, Limits::new(16.0).edges(256.0, 2048.0))?;
     let mut fields = Map::new();
@@ -722,7 +853,10 @@ async fn cloudflare(
     }
     let base = provider.base_url.trim_end_matches('/');
     let Some(root) = base.strip_suffix("/ai/v1") else {
-        return Err(media::request_error(format!("Cloudflare Workers AI needs accountId or a baseURL ending in /ai/v1 to derive the Run API base")));
+        return Err(media::request_error(
+            "Cloudflare Workers AI needs accountId or a baseURL ending in /ai/v1 to derive the Run API base"
+                .to_string(),
+        ));
     };
     let path = format!("/ai/run/{}", model.id);
     let request = client.post(media::endpoint(root, &path)?).timeout(std::time::Duration::from_secs(180));
@@ -733,13 +867,18 @@ async fn cloudflare(
         form.remove("prompt");
         let boundary = crate::session::id("form");
         let mut body = Vec::new();
-        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{prompt}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{prompt}\r\n").as_bytes(),
+        );
         for (name, value) in &form {
             if value.is_null() {
                 continue;
             }
             let value = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
-            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                    .as_bytes(),
+            );
         }
         for (index, source) in sources.iter().enumerate() {
             body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"input_image_{index}\"; filename=\"image_{index}\"\r\nContent-Type: {}\r\n\r\n", source.mime).as_bytes());
@@ -747,9 +886,20 @@ async fn cloudflare(
             body.extend_from_slice(b"\r\n");
         }
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-        let response = request.header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}")).body(body).send().await.map_err(|_| media::provider_error("Image provider request failed"))?;
+        let response = opencode_api::transport::fetch(
+            request
+                .header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                .body(body),
+        )
+        .await
+        .map_err(|_| media::provider_error("Image provider request failed"))?;
         let status = response.status().as_u16();
-        let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         (status, content_type, media::checked_bytes(response, MAX_RESPONSE_BYTES).await?)
     } else {
         if sources.len() > 1 {
@@ -759,18 +909,31 @@ async fn cloudflare(
             fields.insert("image_b64".into(), json!(STANDARD.encode(&source.bytes)));
         }
         variant_fields(model, &mut fields);
-        let response = request.json(&Value::Object(fields)).send().await.map_err(|_| media::provider_error("Image provider request failed"))?;
+        let response = opencode_api::transport::fetch(request.json(&Value::Object(fields)))
+            .await
+            .map_err(|_| media::provider_error("Image provider request failed"))?;
         let status = response.status().as_u16();
-        let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         (status, content_type, media::checked_bytes(response, MAX_RESPONSE_BYTES).await?)
     };
     if !content_type.starts_with("application/json") {
         let mime = media::image_mime(&bytes, None, status)?;
         return Ok(json!({ "images": [{ "type": "image", "data": STANDARD.encode(&bytes), "mime": mime }] }));
     }
-    let document: Value = serde_json::from_slice(&bytes).map_err(|_| media::invalid_output(status, "Cloudflare Workers AI returned invalid JSON"))?;
-    let data = document.pointer("/result/image").and_then(Value::as_str).ok_or_else(|| media::invalid_output(status, "Cloudflare Workers AI returned no image"))?;
-    let decoded = STANDARD.decode(data).map_err(|_| media::invalid_output(status, "Cloudflare Workers AI returned invalid base64"))?;
+    let document: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| media::invalid_output(status, "Cloudflare Workers AI returned invalid JSON"))?;
+    let data = document
+        .pointer("/result/image")
+        .and_then(Value::as_str)
+        .ok_or_else(|| media::invalid_output(status, "Cloudflare Workers AI returned no image"))?;
+    let decoded = STANDARD
+        .decode(data)
+        .map_err(|_| media::invalid_output(status, "Cloudflare Workers AI returned invalid base64"))?;
     let mime = media::image_mime(&decoded, None, status)?;
     let mut result = json!({ "images": [{ "type": "image", "data": STANDARD.encode(&decoded), "mime": mime }] });
     if let Some(usage) = document.pointer("/result/usage") {
@@ -782,13 +945,19 @@ async fn cloudflare(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, extract::State, http::HeaderMap, routing::{get, post}};
+    use axum::{
+        Router,
+        extract::State,
+        http::HeaderMap,
+        routing::{get, post},
+    };
     use std::sync::{Arc, Mutex};
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimage";
 
     fn setup(package: &str, base: &str, id: &str) -> (Provider, Model) {
-        let mut config = json!({"providers":{"test":{"package":package,"settings":{"baseURL":base,"apiKey":"secret"},"models":{}}}});
+        let mut config =
+            json!({"providers":{"test":{"package":package,"settings":{"baseURL":base,"apiKey":"secret"},"models":{}}}});
         config["providers"]["test"]["models"][id] = json!({"type":"image"});
         let config = crate::Config::from_value(&config);
         let provider = config.providers[0].clone();
@@ -805,14 +974,19 @@ mod tests {
 
     #[test]
     fn protocols_follow_the_provider_package() {
-        let provider = |package: &str| crate::Config::from_value(&json!({"providers":{"p":{"package":package,"settings":{"baseURL":"https://example.com"},"models":{}}}})).providers[0].clone();
+        let provider = |package: &str| {
+            crate::Config::from_value(&json!({"providers":{"p":{"package":package,"settings":{"baseURL":"https://example.com"},"models":{}}}})).providers[0].clone()
+        };
         assert_eq!(select(&provider("@opencode/ai/providers/xai/images")), Some(Protocol::Xai));
         assert_eq!(select(&provider("@opencode/ai/providers/google/images")), Some(Protocol::Google));
         assert_eq!(select(&provider("@opencode/ai/providers/zai/images")), Some(Protocol::Zai));
         assert_eq!(select(&provider("@opencode/ai/providers/alibaba/images")), Some(Protocol::Alibaba));
         assert_eq!(select(&provider("@opencode/ai/providers/minimax/images")), Some(Protocol::Minimax));
         assert_eq!(select(&provider("@opencode/ai/providers/meta/images")), Some(Protocol::Meta));
-        assert_eq!(select(&provider("@opencode/ai/providers/cloudflare-workers-ai/images")), Some(Protocol::Cloudflare));
+        assert_eq!(
+            select(&provider("@opencode/ai/providers/cloudflare-workers-ai/images")),
+            Some(Protocol::Cloudflare)
+        );
         assert_eq!(select(&provider("@opencode/ai/providers/openai/images")), None);
     }
 
@@ -849,7 +1023,8 @@ mod tests {
                 "modelVersion":"gemini-3","responseId":"r1"
             }))
         }))).await;
-        let (provider, model) = setup("@opencode/ai/providers/google/images", &format!("{base}/v1beta"), "gemini-image");
+        let (provider, model) =
+            setup("@opencode/ai/providers/google/images", &format!("{base}/v1beta"), "gemini-image");
         let result = image(Protocol::Google, &crate::provider::client(), &provider, &model, &json!({"prompt":"garden","aspect":"4:3","resolution":"2K","images":[{"mime":"image/png","data":STANDARD.encode(PNG)}]})).await.unwrap();
         assert_eq!(result["images"][0]["mime"], "image/png");
         assert_eq!(result["tokens"], json!({"input":3.0,"output":7.0}));
@@ -867,7 +1042,15 @@ mod tests {
             axum::Json(json!({"data":[{"url":format!("http://{host}/result")}],"created":1,"id":"i","request_id":"r"}))
         })).route("/result", get(|| async { PNG }))).await;
         let (provider, model) = setup("@opencode/ai/providers/zai/images", &format!("{base}/api/paas/v4"), "glm-image");
-        let result = image(Protocol::Zai, &crate::provider::client(), &provider, &model, &json!({"prompt":"garden","aspect":"1:1","resolution":"1K"})).await.unwrap();
+        let result = image(
+            Protocol::Zai,
+            &crate::provider::client(),
+            &provider,
+            &model,
+            &json!({"prompt":"garden","aspect":"1:1","resolution":"1K"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(result["images"][0]["data"], STANDARD.encode(PNG));
         assert_eq!(result["native"]["zai"]["requestID"], "r");
         task.abort();
@@ -899,7 +1082,15 @@ mod tests {
             axum::Json(json!({"id":"i","data":{"image_base64":[STANDARD.encode(b"GIF89a...")]},"metadata":{"success_count":1,"failed_count":0},"base_resp":{"status_code":0}}))
         }))).await;
         let (provider, model) = setup("@opencode/ai/providers/minimax/images", &format!("{base}/v1"), "image-01");
-        let result = image(Protocol::Minimax, &crate::provider::client(), &provider, &model, &json!({"prompt":"sea","n":1,"aspect":"16:9","resolution":"1K"})).await.unwrap();
+        let result = image(
+            Protocol::Minimax,
+            &crate::provider::client(),
+            &provider,
+            &model,
+            &json!({"prompt":"sea","n":1,"aspect":"16:9","resolution":"1K"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(result["images"][0]["mime"], "image/gif");
         assert_eq!(result["native"]["minimax"]["successCount"], 1);
         task.abort();
@@ -913,7 +1104,15 @@ mod tests {
             axum::Json(json!({"data":[{"url":format!("http://{host}/result")}],"output_format":"png","usage":{"input_tokens":1,"output_tokens":2}}))
         })).route("/result", get(|| async { PNG }))).await;
         let (provider, model) = setup("@opencode/ai/providers/meta/images", &format!("{base}/v1"), "meta-image");
-        let result = image(Protocol::Meta, &crate::provider::client(), &provider, &model, &json!({"prompt":"garden","n":2,"aspect":"1:1"})).await.unwrap();
+        let result = image(
+            Protocol::Meta,
+            &crate::provider::client(),
+            &provider,
+            &model,
+            &json!({"prompt":"garden","n":2,"aspect":"1:1"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(result["images"][0]["mime"], "image/png");
         assert_eq!(result["tokens"], json!({"input":1.0,"output":2.0}));
         assert_eq!(result["native"]["meta"]["outputFormat"], "png");
@@ -922,16 +1121,28 @@ mod tests {
 
     #[tokio::test]
     async fn cloudflare_decodes_the_run_envelope_and_raw_bodies() {
-        let (base, task) = serve(Router::new()
-            .route("/ai/run/flux-1-schnell", post(|| async { axum::Json(json!({"result":{"image":STANDARD.encode(PNG),"usage":{"neurons":1}}})) }))
-            .route("/ai/run/stable-diffusion", post(|| async { PNG }))).await;
+        let (base, task) = serve(
+            Router::new()
+                .route(
+                    "/ai/run/flux-1-schnell",
+                    post(|| async {
+                        axum::Json(json!({"result":{"image":STANDARD.encode(PNG),"usage":{"neurons":1}}}))
+                    }),
+                )
+                .route("/ai/run/stable-diffusion", post(|| async { PNG })),
+        )
+        .await;
         let client = crate::provider::client();
-        let (provider, model) = setup("@opencode/ai/providers/cloudflare-workers-ai/images", &format!("{base}/ai/v1"), "flux-1-schnell");
-        let result = image(Protocol::Cloudflare, &client, &provider, &model, &json!({"prompt":"garden"})).await.unwrap();
+        let (provider, model) =
+            setup("@opencode/ai/providers/cloudflare-workers-ai/images", &format!("{base}/ai/v1"), "flux-1-schnell");
+        let result =
+            image(Protocol::Cloudflare, &client, &provider, &model, &json!({"prompt":"garden"})).await.unwrap();
         assert_eq!(result["images"][0]["mime"], "image/png");
         assert_eq!(result["native"]["cloudflare-workers-ai"]["usage"]["neurons"], 1);
-        let (provider, model) = setup("@opencode/ai/providers/cloudflare-workers-ai/images", &format!("{base}/ai/v1"), "stable-diffusion");
-        let result = image(Protocol::Cloudflare, &client, &provider, &model, &json!({"prompt":"garden"})).await.unwrap();
+        let (provider, model) =
+            setup("@opencode/ai/providers/cloudflare-workers-ai/images", &format!("{base}/ai/v1"), "stable-diffusion");
+        let result =
+            image(Protocol::Cloudflare, &client, &provider, &model, &json!({"prompt":"garden"})).await.unwrap();
         assert_eq!(result["images"][0]["mime"], "image/png");
         task.abort();
     }
@@ -944,8 +1155,20 @@ mod tests {
             *seen.lock().unwrap() = body.to_vec();
             axum::Json(json!({"result":{"image":STANDARD.encode(PNG)}}))
         })).with_state(seen.clone())).await;
-        let (provider, model) = setup("@opencode/ai/providers/cloudflare-workers-ai/images", &format!("{base}/ai/v1"), "@cf/black-forest-labs/flux-2-pro");
-        image(Protocol::Cloudflare, &crate::provider::client(), &provider, &model, &json!({"prompt":"garden","images":[{"mime":"image/png","data":STANDARD.encode(PNG)}]})).await.unwrap();
+        let (provider, model) = setup(
+            "@opencode/ai/providers/cloudflare-workers-ai/images",
+            &format!("{base}/ai/v1"),
+            "@cf/black-forest-labs/flux-2-pro",
+        );
+        image(
+            Protocol::Cloudflare,
+            &crate::provider::client(),
+            &provider,
+            &model,
+            &json!({"prompt":"garden","images":[{"mime":"image/png","data":STANDARD.encode(PNG)}]}),
+        )
+        .await
+        .unwrap();
         let body = seen.lock().unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("name=\"prompt\""));
@@ -953,5 +1176,4 @@ mod tests {
         assert!(body.windows(PNG.len()).any(|window| window == PNG));
         task.abort();
     }
-
 }

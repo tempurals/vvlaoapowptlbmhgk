@@ -4,10 +4,10 @@
 //! that reconnects replays by sequence, which is why the server keeps a counter per session rather than a wall clock.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::session::{id, now};
 
@@ -115,7 +115,6 @@ pub fn permission_replied(sequencer: &Sequencer, session: &str, request: &str, r
     event
 }
 
-
 /// `session.execution.started`: a turn began. The client's spinner and `time.busy` follow this, not the deltas.
 pub fn execution_started(sequencer: &Sequencer, session: &str) -> Value {
     envelope(sequencer, "session.execution.started", session, json!({ "sessionID": session }))
@@ -152,6 +151,7 @@ pub fn step_started(
 }
 
 /// `session.step.ended`: the step's finish reason and usage.
+#[allow(clippy::too_many_arguments)]
 pub fn step_ended(
     sequencer: &Sequencer,
     session: &str,
@@ -221,7 +221,6 @@ pub fn reasoning_ended(sequencer: &Sequencer, session: &str, message: &str, ordi
     )
 }
 
-
 /// `session.tool.input.started`: a tool call began, and its part in the assistant message.
 pub fn tool_input_started(sequencer: &Sequencer, session: &str, message: &str, id: &str, name: &str) -> Value {
     envelope(
@@ -285,43 +284,37 @@ pub fn tool_failed(sequencer: &Sequencer, session: &str, message: &str, id: &str
     )
 }
 
-
 /// `shell.created`: a shell command started. `info` is the `ShellInfo` document; the client lists it under the
 /// location in `location`.
 pub fn shell_created(sequencer: &Sequencer, location: &str, info: &Value) -> Value {
     let mut event = envelope(sequencer, "shell.created", location, json!({ "info": info }));
-    event.as_object_mut().map(|object| {
+    if let Some(object) = event.as_object_mut() {
         object.remove("durable");
         object.insert("location".into(), json!({ "directory": location }));
-    });
+    }
     event
 }
 
 /// `shell.exited`: the process ended, with its code and one of `exited` | `timeout` | `killed`.
 pub fn shell_exited(sequencer: &Sequencer, location: &str, shell: &str, exit: Option<f64>, status: &str) -> Value {
-    let mut event = envelope(
-        sequencer,
-        "shell.exited",
-        location,
-        json!({ "id": shell, "exit": exit, "status": status }),
-    );
-    event.as_object_mut().map(|object| {
+    let mut event =
+        envelope(sequencer, "shell.exited", location, json!({ "id": shell, "exit": exit, "status": status }));
+    if let Some(object) = event.as_object_mut() {
         object.remove("durable");
         object.insert("location".into(), json!({ "directory": location }));
-    });
+    }
     event
 }
 
 /// `shell.deleted`: the shell was removed.
 pub fn shell_deleted(sequencer: &Sequencer, location: &str, shell: &str) -> Value {
     let mut event = envelope(sequencer, "shell.deleted", location, json!({ "id": shell }));
-    event.as_object_mut().map(|object| {
+    if let Some(object) = event.as_object_mut() {
         object.remove("durable");
         object.insert("location".into(), json!({ "directory": location }));
-    });
+    }
     event
 }
-
 
 /// `session.shell.started`: a shell a session runs, as part of a tool call. The client inserts a shell message from it
 /// and streams the output from `GET /api/shell/{id}/output`.
@@ -341,13 +334,7 @@ pub fn session_shell_ended(sequencer: &Sequencer, session: &str, shell: &Value, 
 
 /// `session.tool.progress`: where a running tool's live output is. `metadata.shellID` is what the shell tool view
 /// reads to poll the shell's output.
-pub fn tool_progress(
-    sequencer: &Sequencer,
-    session: &str,
-    message: &str,
-    id: &str,
-    metadata: Value,
-) -> Value {
+pub fn tool_progress(sequencer: &Sequencer, session: &str, message: &str, id: &str, metadata: Value) -> Value {
     envelope(
         sequencer,
         "session.tool.progress",
@@ -355,7 +342,6 @@ pub fn tool_progress(
         json!({ "sessionID": session, "assistantMessageID": message, "id": id, "metadata": metadata }),
     )
 }
-
 
 /// A location-scoped event: the client reads `location`, and the event carries no durable aggregate.
 fn location_event(sequencer: &Sequencer, kind: &str, location: &str, data: Value) -> Value {
@@ -410,33 +396,23 @@ pub fn mcp_status_changed(sequencer: &Sequencer, location: &str, server: &str) -
 /// `filesystem.changed`: a watched path changed. `file` is relative to the location when it is inside it.
 pub fn filesystem_changed(sequencer: &Sequencer, location: &str, file: &str, event: &str) -> Value {
     let mut value = envelope(sequencer, "filesystem.changed", location, json!({ "file": file, "event": event }));
-    value.as_object_mut().map(|object| {
+    if let Some(object) = value.as_object_mut() {
         // `FilesystemChanged` has no durable field.
         object.remove("durable");
         object.insert("location".into(), json!({ "directory": location }));
-    });
+    }
     value
 }
 
-
 /// `session.compaction.started`: a compaction began. The client inserts the running compaction row from this event.
 pub fn compaction_started(sequencer: &Sequencer, session: &str, reason: &str) -> Value {
-    envelope(
-        sequencer,
-        "session.compaction.started",
-        session,
-        json!({ "sessionID": session, "reason": reason }),
-    )
+    envelope(sequencer, "session.compaction.started", session, json!({ "sessionID": session, "reason": reason }))
 }
 
 /// `session.compaction.delta`: a chunk of the summary as it streams.
 pub fn compaction_delta(sequencer: &Sequencer, session: &str, text: &str) -> Value {
-    let mut value = envelope(
-        sequencer,
-        "session.compaction.delta",
-        session,
-        json!({ "sessionID": session, "text": text }),
-    );
+    let mut value =
+        envelope(sequencer, "session.compaction.delta", session, json!({ "sessionID": session, "text": text }));
     // `SessionCompactionDelta` has no durable field.
     value.as_object_mut().map(|object| object.remove("durable"));
     value
@@ -480,7 +456,6 @@ pub fn compaction_failed(sequencer: &Sequencer, session: &str, reason: &str, mes
     )
 }
 
-
 /// `session.synthetic`: server-injected text the client shows as a synthetic message.
 pub fn session_synthetic(
     sequencer: &Sequencer,
@@ -513,7 +488,6 @@ pub fn session_moved(sequencer: &Sequencer, session: &str, directory: &str, proj
     )
 }
 
-
 /// `form.created`: a form the user has to answer.
 pub fn form_created(sequencer: &Sequencer, session: &str, form: &Value) -> Value {
     let mut value = envelope(sequencer, "form.created", session, json!({ "form": form }));
@@ -523,37 +497,21 @@ pub fn form_created(sequencer: &Sequencer, session: &str, form: &Value) -> Value
 
 /// `form.replied`: the answers to a form.
 pub fn form_replied(sequencer: &Sequencer, session: &str, form: &str, answer: &Value) -> Value {
-    let mut value = envelope(
-        sequencer,
-        "form.replied",
-        session,
-        json!({ "id": form, "sessionID": session, "answer": answer }),
-    );
+    let mut value =
+        envelope(sequencer, "form.replied", session, json!({ "id": form, "sessionID": session, "answer": answer }));
     value.as_object_mut().map(|object| object.remove("durable"));
     value
 }
 
 /// `form.cancelled`: a form the user dismissed.
 pub fn form_cancelled(sequencer: &Sequencer, session: &str, form: &str) -> Value {
-    let mut value = envelope(
-        sequencer,
-        "form.cancelled",
-        session,
-        json!({ "id": form, "sessionID": session }),
-    );
+    let mut value = envelope(sequencer, "form.cancelled", session, json!({ "id": form, "sessionID": session }));
     value.as_object_mut().map(|object| object.remove("durable"));
     value
 }
 
-
 /// `session.skill.activated`: a skill was attached to the session.
-pub fn session_skill_activated(
-    sequencer: &Sequencer,
-    session: &str,
-    id: &str,
-    name: &str,
-    text: &str,
-) -> Value {
+pub fn session_skill_activated(sequencer: &Sequencer, session: &str, id: &str, name: &str, text: &str) -> Value {
     envelope(
         sequencer,
         "session.skill.activated",
@@ -561,7 +519,6 @@ pub fn session_skill_activated(
         json!({ "sessionID": session, "id": id, "name": name, "text": text }),
     )
 }
-
 
 /// `session.inbox.enqueued`: a prompt waited behind the running turn.
 pub fn inbox_enqueued(sequencer: &Sequencer, session: &str, inbox: &str, item: &Value) -> Value {
@@ -575,22 +532,12 @@ pub fn inbox_enqueued(sequencer: &Sequencer, session: &str, inbox: &str, item: &
 
 /// `session.inbox.delivered`: a queued prompt started its turn.
 pub fn inbox_delivered(sequencer: &Sequencer, session: &str, inbox: &str) -> Value {
-    envelope(
-        sequencer,
-        "session.inbox.delivered",
-        session,
-        json!({ "sessionID": session, "inboxID": inbox }),
-    )
+    envelope(sequencer, "session.inbox.delivered", session, json!({ "sessionID": session, "inboxID": inbox }))
 }
 
 /// `session.inbox.cancelled`: a queued prompt was withdrawn.
 pub fn inbox_cancelled(sequencer: &Sequencer, session: &str, inbox: &str) -> Value {
-    envelope(
-        sequencer,
-        "session.inbox.cancelled",
-        session,
-        json!({ "sessionID": session, "inboxID": inbox }),
-    )
+    envelope(sequencer, "session.inbox.cancelled", session, json!({ "sessionID": session, "inboxID": inbox }))
 }
 
 /// `session.inbox.delivery.changed`: a queued prompt's delivery changed.
@@ -629,7 +576,6 @@ pub fn session_created(sequencer: &Sequencer, session: &Value) -> Value {
         "data": data,
     })
 }
-
 
 /// `session.renamed`: the session's title changed. The client's tab and session list take the new one from this event.
 pub fn session_renamed(sequencer: &Sequencer, session: &str, title: &str) -> Value {

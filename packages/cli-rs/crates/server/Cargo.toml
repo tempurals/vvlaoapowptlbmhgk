@@ -10,6 +10,7 @@ name = "opencode-server"
 path = "src/main.rs"
 
 [dependencies]
+opencode-api = { workspace = true }
 opencode-api-types = { path = "../api-types" }
 opencode-core = { path = "../core" }
 opencode-local = { path = "../local" }

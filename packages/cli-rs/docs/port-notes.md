@@ -424,11 +424,15 @@ in `scripts/image_protocol_parity.py`, which compares the provider request and p
 
 ## Bundled model catalog
 
-`crates/core/assets/models.json` is the models.dev v2 snapshot the TypeScript client ships; `catalog::Catalog::bundled`
-decodes it at startup with no network. `Config::merge_catalog` adds the `opencode` provider with its free, non-deprecated
+`crates/core/assets/models.json` is the models.dev v2 snapshot the TypeScript client ships. `catalog::Catalog::load`
+fetches the live catalog (chat, decision, image, video, realtime, embedding and transcription), caches it under
+`<data>/opencode/catalog.json` with its ETag, reuses a cache younger than an hour, and falls back to the cache then the
+bundled snapshot. `/api/model` orders entries by newest release, as the client's available list does. `Config::merge_catalog`
+adds the `opencode` provider with its free, non-deprecated
 models and a `public` key when `OPENCODE_API_KEY` is absent, and adds any other provider only when one of its environment
 keys is set. Catalog models carry their recommended API's package and base URL, modalities, limits, cost, release time,
-compatibility and reasoning-effort variants. Configured providers keep their explicit package and base URL; their model entries are
+compatibility and reasoning variants (Responses variants add an automatic summary and encrypted reasoning). Configured
+providers keep their explicit package and base URL; their model entries are
 enriched from the catalog only where the config left defaults (name, family, release, cost, compatibility, reasoning
 variants, limits and capabilities), and a provider entry with no models inherits the catalog's model list. Explicit
 config fields always win. Pinned by `catalog::tests` and `config::tests::the_catalog_adds_public_free_models_and_credentialed_providers_only`.

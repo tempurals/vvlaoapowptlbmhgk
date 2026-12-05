@@ -2,7 +2,7 @@
 //! Ark / BytePlus). Each is a queued job: submit returns a token, and polling returns running, completed (a URL or
 //! inline bytes) or a failure reason. The server owns job storage and blob materialization.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{Model, Provider};
 
@@ -220,11 +220,15 @@ pub fn body(protocol: Protocol, model: &Model, input: &Value) -> Result<Value, S
             }
             for file in references(input) {
                 let kind = reference_kind(&file);
-                content.push(media_item(&file, kind, match kind {
-                    "video" => "reference_video",
-                    "audio" => "reference_audio",
-                    _ => "reference_image",
-                }));
+                content.push(media_item(
+                    &file,
+                    kind,
+                    match kind {
+                        "video" => "reference_video",
+                        "audio" => "reference_audio",
+                        _ => "reference_image",
+                    },
+                ));
             }
             let ratio = if content.len() == 1 {
                 Some(aspect(input).unwrap_or_else(|| "16:9".to_string()))
@@ -365,10 +369,10 @@ pub fn body(protocol: Protocol, model: &Model, input: &Value) -> Result<Value, S
     if let Some(object) = body.as_object_mut() {
         *object = crate::config::merge_records(object, &model.body);
     }
-    if let Some(variant) = &model.variant {
-        if let Some(object) = body.as_object_mut() {
-            object.extend(variant.body.clone());
-        }
+    if let Some(variant) = &model.variant
+        && let Some(object) = body.as_object_mut()
+    {
+        object.extend(variant.body.clone());
     }
     Ok(body)
 }
@@ -417,14 +421,21 @@ pub fn decode(protocol: Protocol, document: &Value) -> Poll {
                 reason: if document["status"] == json!("expired") { "expired" } else { "failed" },
                 message: document["error"]["message"].as_str().unwrap_or("Video generation failed").to_string(),
             },
-            other => Poll::Failed { reason: "failed", message: format!("Video provider returned unknown status: {other}") },
+            other => {
+                Poll::Failed { reason: "failed", message: format!("Video provider returned unknown status: {other}") }
+            }
         },
         Protocol::OpenRouter => match document["status"].as_str().unwrap_or_default() {
             "pending" | "in_progress" => Poll::Running,
-            "completed" => match document["unsigned_urls"].as_array().and_then(|urls| urls.first()).and_then(Value::as_str) {
-                Some(url) => Poll::Completed { url: Some(url.to_string()), data: None },
-                None => Poll::Failed { reason: "failed", message: "OpenRouter completed without a video URL".to_string() },
-            },
+            "completed" => {
+                match document["unsigned_urls"].as_array().and_then(|urls| urls.first()).and_then(Value::as_str) {
+                    Some(url) => Poll::Completed { url: Some(url.to_string()), data: None },
+                    None => Poll::Failed {
+                        reason: "failed",
+                        message: "OpenRouter completed without a video URL".to_string(),
+                    },
+                }
+            }
             "failed" => Poll::Failed {
                 reason: "failed",
                 message: match document["error"].as_str() {
@@ -441,7 +452,9 @@ pub fn decode(protocol: Protocol, document: &Value) -> Poll {
                 "queued" | "running" => Poll::Running,
                 "succeeded" => match task["content"]["url"].as_str() {
                     Some(url) => Poll::Completed { url: Some(url.to_string()), data: None },
-                    None => Poll::Failed { reason: "failed", message: "MiniMax completed without a video URL".to_string() },
+                    None => {
+                        Poll::Failed { reason: "failed", message: "MiniMax completed without a video URL".to_string() }
+                    }
                 },
                 "failed" => Poll::Failed {
                     reason: "failed",
@@ -451,14 +464,19 @@ pub fn decode(protocol: Protocol, document: &Value) -> Poll {
                     },
                 },
                 "cancelled" => Poll::Cancelled,
-                other => Poll::Failed { reason: "failed", message: format!("MiniMax returned unknown status: {other}") },
+                other => {
+                    Poll::Failed { reason: "failed", message: format!("MiniMax returned unknown status: {other}") }
+                }
             }
         }
         Protocol::MinimaxHailuo => match document["status"].as_str().unwrap_or_default() {
             "Preparing" | "Queueing" | "Processing" => Poll::Running,
             "Fail" => Poll::Failed {
                 reason: "failed",
-                message: document["base_resp"]["status_msg"].as_str().unwrap_or("MiniMax Hailuo generation failed").to_string(),
+                message: document["base_resp"]["status_msg"]
+                    .as_str()
+                    .unwrap_or("MiniMax Hailuo generation failed")
+                    .to_string(),
             },
             _ => Poll::Running,
         },
@@ -496,10 +514,9 @@ pub fn decode(protocol: Protocol, document: &Value) -> Poll {
             "failed" => Poll::Failed {
                 reason: "failed",
                 message: match document["errors"].as_array().and_then(|errors| errors.first()) {
-                    Some(error) => format!(
-                        "Google generation failed: {}",
-                        error["message"].as_str().unwrap_or("provider error")
-                    ),
+                    Some(error) => {
+                        format!("Google generation failed: {}", error["message"].as_str().unwrap_or("provider error"))
+                    }
                     None => "Google generation failed".to_string(),
                 },
             },
@@ -510,7 +527,9 @@ pub fn decode(protocol: Protocol, document: &Value) -> Poll {
             "queued" | "running" => Poll::Running,
             "succeeded" => match document["content"]["video_url"].as_str() {
                 Some(url) => Poll::Completed { url: Some(url.to_string()), data: None },
-                None => Poll::Failed { reason: "failed", message: "Seedance completed without a video URL".to_string() },
+                None => {
+                    Poll::Failed { reason: "failed", message: "Seedance completed without a video URL".to_string() }
+                }
             },
             "failed" => Poll::Failed {
                 reason: "failed",
@@ -584,13 +603,49 @@ mod tests {
 
     #[test]
     fn providers_are_routed_to_their_protocols() {
-        assert_eq!(protocol(&provider("@opencode/ai/providers/xai", "https://api.x.ai/v1"), &model("grok-video")), Some(Protocol::Xai));
-        assert_eq!(protocol(&provider("@opencode/ai/providers/openrouter/videos", "https://openrouter.ai/api/v1"), &model("google/veo")), Some(Protocol::OpenRouter));
-        assert_eq!(protocol(&provider("@opencode/ai/providers/minimax/videos", "https://api.minimax.io"), &model("minimax-h3")), Some(Protocol::MinimaxH3));
-        assert_eq!(protocol(&provider("@opencode/ai/providers/minimax/videos", "https://api.minimax.io"), &model("minimax-hailuo-02")), Some(Protocol::MinimaxHailuo));
-        assert_eq!(protocol(&provider("@opencode/ai/providers/volcengine/videos", "https://ark.cn-beijing.volces.com/api/v3"), &model("seedance-1")), Some(Protocol::Seedance));
-        assert_eq!(protocol(&provider("@opencode/ai/providers/google/videos", "https://generativelanguage.googleapis.com/v1beta"), &model("omni")), Some(Protocol::GoogleInteractions));
-        assert_eq!(protocol(&provider("@opencode/ai/providers/openai", "https://api.openai.com/v1"), &model("sora")), None);
+        assert_eq!(
+            protocol(&provider("@opencode/ai/providers/xai", "https://api.x.ai/v1"), &model("grok-video")),
+            Some(Protocol::Xai)
+        );
+        assert_eq!(
+            protocol(
+                &provider("@opencode/ai/providers/openrouter/videos", "https://openrouter.ai/api/v1"),
+                &model("google/veo")
+            ),
+            Some(Protocol::OpenRouter)
+        );
+        assert_eq!(
+            protocol(
+                &provider("@opencode/ai/providers/minimax/videos", "https://api.minimax.io"),
+                &model("minimax-h3")
+            ),
+            Some(Protocol::MinimaxH3)
+        );
+        assert_eq!(
+            protocol(
+                &provider("@opencode/ai/providers/minimax/videos", "https://api.minimax.io"),
+                &model("minimax-hailuo-02")
+            ),
+            Some(Protocol::MinimaxHailuo)
+        );
+        assert_eq!(
+            protocol(
+                &provider("@opencode/ai/providers/volcengine/videos", "https://ark.cn-beijing.volces.com/api/v3"),
+                &model("seedance-1")
+            ),
+            Some(Protocol::Seedance)
+        );
+        assert_eq!(
+            protocol(
+                &provider("@opencode/ai/providers/google/videos", "https://generativelanguage.googleapis.com/v1beta"),
+                &model("omni")
+            ),
+            Some(Protocol::GoogleInteractions)
+        );
+        assert_eq!(
+            protocol(&provider("@opencode/ai/providers/openai", "https://api.openai.com/v1"), &model("sora")),
+            None
+        );
     }
 
     #[test]
@@ -636,7 +691,8 @@ mod tests {
 
     #[test]
     fn hailuo_rejects_what_its_api_cannot_express() {
-        let error = body(Protocol::MinimaxHailuo, &model("minimax-hailuo-02"), &json!({ "prompt": "x", "aspect": "16:9" }));
+        let error =
+            body(Protocol::MinimaxHailuo, &model("minimax-hailuo-02"), &json!({ "prompt": "x", "aspect": "16:9" }));
         assert!(matches!(error, Err(message) if message.contains("aspect")));
         let error = body(
             Protocol::MinimaxHailuo,
@@ -704,8 +760,14 @@ mod tests {
         assert_eq!(token(Protocol::Xai, &json!({ "request_id": "r1" })).unwrap(), "r1");
         assert_eq!(token(Protocol::OpenRouter, &json!({ "id": "o1" })).unwrap(), "o1");
         assert_eq!(token(Protocol::MinimaxH3, &json!({ "task_id": "m1" })).unwrap(), "m1");
-        assert_eq!(token(Protocol::MinimaxHailuo, &json!({ "task_id": "h1", "base_resp": { "status_code": 0 } })).unwrap(), "h1");
-        assert!(token(Protocol::MinimaxHailuo, &json!({ "base_resp": { "status_code": 1004, "status_msg": "denied" } })).is_err());
+        assert_eq!(
+            token(Protocol::MinimaxHailuo, &json!({ "task_id": "h1", "base_resp": { "status_code": 0 } })).unwrap(),
+            "h1"
+        );
+        assert!(
+            token(Protocol::MinimaxHailuo, &json!({ "base_resp": { "status_code": 1004, "status_msg": "denied" } }))
+                .is_err()
+        );
         assert!(token(Protocol::Seedance, &json!({})).is_err());
     }
 
