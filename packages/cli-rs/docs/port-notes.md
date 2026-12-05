@@ -1261,10 +1261,10 @@ Durable verification logs are under `/data/verification` on the instabox. Full-w
   `GOAL_MAX_ROUNDS` (10), pausing with `Reached the round limit`. Interrupting the turn pauses the
   goal with `Interrupted`. `POST /api/rpc/opencode.goal/get` returns `{objective,status,reason?}`.
   The test covers create, 10 rounds, pause/resume/clear, and the no-goal error.
-- Real rust-analyzer verification: `rustup component add rust-analyzer` installs the binary; the
-  ignored test `lsp::tests::real_rust_analyzer_reports_a_type_error_and_hover` starts it against a
-  temp Cargo project and asserts a `mismatched types` diagnostic plus an `i32` hover. It passes
-  explicitly with the toolchain bin on `PATH`; mock LSP tests remain the default suite.
+- Real rust-analyzer verification: `rustup component add rust-analyzer` installs the binary;
+  `lsp::tests::real_rust_analyzer_reports_a_type_error_and_hover` runs as part of the suite, starts it
+  against a temp Cargo project, and asserts a `mismatched types` diagnostic plus an `i32` hover. It
+  skips cleanly when no analyzer is installed, so a toolchain without the component still passes.
 Tests: `builtins_tests::builtin_skills_commands_and_references_are_served`,
 `builtins_tests::embedded_builtins_keep_the_typescript_text_and_api_switch`, and the extended
 `active_and_tunnel_and_rpc::active_sessions_reports_running_turns_and_clears_on_idle` (queued

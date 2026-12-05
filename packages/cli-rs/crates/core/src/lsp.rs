@@ -1000,8 +1000,9 @@ while True:
         assert!(for_path(Path::new("a.unknown")).is_none());
     }
 
+    /// A real rust-analyzer over a tiny crate: it must report the type error and answer a hover. The test skips when
+    /// no analyzer is installed, so a toolchain without the component does not fail the suite.
     #[tokio::test]
-    #[ignore = "requires a real rust-analyzer binary"]
     async fn real_rust_analyzer_reports_a_type_error_and_hover() {
         let Ok(output) = std::process::Command::new("rustup").args(["which", "rust-analyzer"]).output() else {
             return;
