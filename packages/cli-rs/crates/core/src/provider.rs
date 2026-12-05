@@ -43,6 +43,8 @@ pub enum Kind {
     AzureResponses,
     /// Anthropic Messages on Azure Foundry: `x-api-key` auth and the `services.ai.azure.com` host.
     AzureAnthropic,
+    /// Google Vertex: the Gemini shape on a project/location host, with OAuth or an Express-mode key.
+    Vertex,
 }
 
 /// Routes by package, name, or endpoint, in that order of confidence.
@@ -57,6 +59,9 @@ pub fn kind_for(provider: &Provider, model: &Model) -> Kind {
 
 fn kind_of(package: &str, provider: &Provider) -> Kind {
     let haystack = format!("{package} {} {}", provider.name, provider.base_url).to_lowercase();
+    if crate::vertex::is_vertex(provider) {
+        return Kind::Vertex;
+    }
     if crate::transport::is_azure(provider) {
         let anthropic = haystack.contains("anthropic") || haystack.contains("claude");
         return if anthropic {
@@ -754,8 +759,14 @@ fn gemini_system_and_contents(messages: &[Value]) -> (Option<String>, Vec<Value>
 
 /// How a request authenticates: a key in the provider's header, or AWS SigV4 over the exact body bytes.
 enum Auth<'a> {
-    Key(&'a str, Kind),
-    Aws { credentials: crate::transport::AwsCredentials, region: String, service: &'static str },
+    Key(std::borrow::Cow<'a, str>, Kind),
+    /// An OAuth bearer token minted for this request.
+    Bearer(String),
+    Aws {
+        credentials: crate::transport::AwsCredentials,
+        region: String,
+        service: &'static str,
+    },
 }
 
 /// Sends one request, then fails on a non-success status so the caller only ever sees a live stream.
@@ -772,12 +783,14 @@ async fn send(
     }
     match auth {
         Auth::Key(key, Kind::Anthropic) => {
-            request = request.header("x-api-key", key).header("anthropic-version", "2023-06-01");
+            request = request.header("x-api-key", key.as_ref()).header("anthropic-version", "2023-06-01");
         }
-        Auth::Key(key, Kind::AzureAnthropic) => request = request.header("x-api-key", key),
-        Auth::Key(key, Kind::Azure | Kind::AzureResponses) => request = request.header("api-key", key),
+        Auth::Key(key, Kind::AzureAnthropic) => request = request.header("x-api-key", key.as_ref()),
+        Auth::Key(key, Kind::Azure | Kind::AzureResponses) => request = request.header("api-key", key.as_ref()),
         Auth::Key(_, Kind::Gemini) => {}
-        Auth::Key(key, Kind::OpenAi | Kind::Responses) => request = request.bearer_auth(key),
+        Auth::Key(key, Kind::Vertex) => request = request.header("x-goog-api-key", key.as_ref()),
+        Auth::Key(key, Kind::OpenAi | Kind::Responses) => request = request.bearer_auth(key.as_ref()),
+        Auth::Bearer(token) => request = request.bearer_auth(token),
         Auth::Aws { credentials, region, service } => {
             let signed = crate::transport::sigv4_headers(
                 "POST",
@@ -822,7 +835,7 @@ pub async fn stream(
     let style = kind_for(provider, model);
     let settings = provider.merged_settings(model);
     let key = provider.api_key.as_deref().unwrap_or_default();
-    if provider.api_key.is_none() && !matches!(style, Kind::Gemini) {
+    if provider.api_key.is_none() && !matches!(style, Kind::Gemini | Kind::Vertex) {
         return Err(Error::MissingKey);
     }
     let azure_base = match style {
@@ -833,6 +846,9 @@ pub async fn stream(
     if matches!(style, Kind::Azure | Kind::AzureResponses | Kind::AzureAnthropic) && azure_base.is_none() {
         return Err(Error::Transport("Azure needs a resourceName or baseURL".into()));
     }
+    let vertex_base = (style == Kind::Vertex)
+        .then(|| crate::vertex::endpoint(&settings, &model.id, crate::vertex::api_key(&settings).is_some()))
+        .flatten();
 
     let (url, mut body, parse): ProviderRequest = match style {
         Kind::OpenAi | Kind::Azure => {
@@ -886,6 +902,28 @@ pub async fn stream(
             let url = format!("{}/models/{}:streamGenerateContent?alt=sse&key={key}", provider.base_url, model.id);
             (url, body, gemini_chunks)
         }
+        Kind::Vertex => {
+            let (system, contents) = gemini_system_and_contents(messages);
+            let mut body = json!({ "contents": contents });
+            if let Some(system) = system {
+                body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+            }
+            if let Some(declarations) = tools.and_then(gemini_tools) {
+                body["tools"] = declarations;
+            }
+            if let Some(labels) = settings.get("labels").and_then(Value::as_object) {
+                body["labels"] = Value::Object(labels.clone());
+            }
+            let base = vertex_base.as_deref().ok_or_else(|| {
+                Error::Transport("Google Vertex needs a project (or baseURL), or an Express-mode apiKey".into())
+            })?;
+            let path = if crate::vertex::is_endpoint_model(&model.id) {
+                format!("/{}:streamGenerateContent?alt=sse", model.id)
+            } else {
+                format!("/models/{}:streamGenerateContent?alt=sse", model.id)
+            };
+            (crate::transport::with_path(base, &path), body, gemini_chunks)
+        }
     };
 
     apply_body(&mut body, &model.body);
@@ -908,7 +946,11 @@ pub async fn stream(
     let region = bedrock.then(|| crate::transport::bedrock_region(&settings));
     let auth = match (credentials, region) {
         (Some(credentials), Some(region)) => Auth::Aws { credentials, region, service: "bedrock" },
-        _ => Auth::Key(key, style),
+        _ if style == Kind::Vertex => match crate::vertex::api_key(&settings) {
+            Some(key) => Auth::Key(std::borrow::Cow::Owned(key), Kind::Vertex),
+            None => Auth::Bearer(crate::vertex::access_token(http, &settings).await.map_err(Error::Transport)?),
+        },
+        _ => Auth::Key(std::borrow::Cow::Borrowed(key), style),
     };
     let timeouts = crate::transport::Timeouts::resolve(&settings, model.family.as_deref());
     let response = match timeouts.headers {
@@ -1086,6 +1128,105 @@ mod tests {
         assert_eq!(key, "secret");
         assert_eq!(bearer, "");
         assert_eq!(query, "api-version=2024-10-21");
+        task.abort();
+    }
+
+    /// Vertex builds a project/location URL, sends the OAuth token as a bearer, and puts labels in the body.
+    #[tokio::test]
+    async fn vertex_requests_use_the_project_host_bearer_and_labels() {
+        use axum::routing::post;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String, Value)>));
+        let record = seen.clone();
+        let (base, task) = serve(axum::Router::new().route(
+            "/v1beta1/projects/p1/locations/europe-west4/publishers/google/models/m:streamGenerateContent",
+            post(move |headers: axum::http::HeaderMap, uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| {
+                let record = record.clone();
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    *record.lock().unwrap() = Some((authorization, uri.query().unwrap_or_default().to_string(), body));
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from("data: [DONE]\n\n"))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+        let provider = provider_with(
+            json!({
+                "baseURL": format!("{base}/v1beta1/projects/p1/locations/europe-west4/publishers/google"),
+                "accessToken": "oauth-token",
+                "labels": { "team": "core" }
+            }),
+            "@opencode/ai/providers/google-vertex",
+            &base,
+        );
+        let model = provider.models[0].clone();
+        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+        stream(
+            &crate::provider::client(),
+            &provider,
+            &model,
+            &[json!({ "role": "user", "content": "hi" })],
+            None,
+            &mut cancel,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let (authorization, query, body) = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(authorization, "Bearer oauth-token");
+        assert_eq!(query, "alt=sse");
+        assert_eq!(body["labels"], json!({ "team": "core" }));
+        assert_eq!(body["contents"][0]["role"], "user");
+        task.abort();
+    }
+
+    /// The Express-mode key goes in `x-goog-api-key` against the publisher host, with no bearer token.
+    #[tokio::test]
+    async fn vertex_express_mode_sends_the_api_key_header() {
+        use axum::routing::post;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String)>));
+        let record = seen.clone();
+        let (base, task) = serve(axum::Router::new().route(
+            "/v1/publishers/google/models/m:streamGenerateContent",
+            post(move |headers: axum::http::HeaderMap| {
+                let record = record.clone();
+                async move {
+                    let key = headers
+                        .get("x-goog-api-key")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let bearer = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    *record.lock().unwrap() = Some((key, bearer));
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from("data: [DONE]\n\n"))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+        let provider = provider_with(
+            json!({ "baseURL": format!("{base}/v1/publishers/google"), "apiKey": "express" }),
+            "@opencode/ai/providers/google-vertex",
+            &base,
+        );
+        let model = provider.models[0].clone();
+        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+        stream(&crate::provider::client(), &provider, &model, &[], None, &mut cancel, |_| {}).await.unwrap();
+        let (key, bearer) = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(key, "express");
+        assert_eq!(bearer, "");
         task.abort();
     }
 

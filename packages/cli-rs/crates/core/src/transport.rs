@@ -97,12 +97,21 @@ pub fn with_query(url: &str, pairs: &[(String, String)]) -> String {
     parsed.to_string()
 }
 
-/// Appends a route path to a URL that may already carry a query (`…?api-version=v1`), inserting it before the query.
+/// Appends a route path to a URL that may already carry a query (`…?api-version=v1`), inserting the path before the
+/// query. A `?query` inside `path` replaces the URL's own query, which is how the Gemini routes spell `alt=sse`.
 pub fn with_path(url: &str, path: &str) -> String {
+    let (path, query) = match path.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path, None),
+    };
     let Ok(mut parsed) = opencode_api_types::js::parse_url(url) else {
         return format!("{}{path}", url.trim_end_matches('/'));
     };
     parsed.set_path(&format!("{}{path}", parsed.path().trim_end_matches('/')));
+    parsed.set_fragment(None);
+    if let Some(query) = query {
+        parsed.set_query(Some(query));
+    }
     parsed.to_string()
 }
 

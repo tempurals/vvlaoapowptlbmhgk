@@ -14,6 +14,7 @@ pub mod session;
 pub mod store;
 pub mod tool;
 pub mod transport;
+pub mod vertex;
 pub mod video;
 
 pub use config::{Config, Model, Provider};

@@ -448,6 +448,26 @@ pins the signature of three signed requests against its output. Credentials come
 `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`, the region from `region`/`AWS_REGION`/
 `AWS_DEFAULT_REGION`, and `baseURL` overrides the regional runtime host.
 
+## Google Vertex
+
+Vertex speaks the Gemini shape on a URL that carries the project and location, so the endpoint is built rather than
+configured:
+
+```
+location "global"          -> https://aiplatform.googleapis.com/v1beta1/projects/{p}/locations/global/publishers/google
+location "eu" | "us"       -> https://aiplatform.{location}.rep.googleapis.com/…
+location "europe-west4"    -> https://europe-west4-aiplatform.googleapis.com/…
+model "endpoints/123"      -> …/locations/{location}            (no /publishers/google)
+```
+
+Credentials resolve in this order: `settings.accessToken`, Express-mode `apiKey` (explicit, or `GOOGLE_VERTEX_API_KEY`
+when neither `project` nor `location` is configured), then Application Default Credentials. ADC reads
+`GOOGLE_APPLICATION_CREDENTIALS`, `settings.credentialsFile`, or `application_default_credentials.json` under
+`CLOUDSDK_CONFIG`/`~/.config/gcloud`; a `service_account` document is signed into an RS256 JWT and exchanged at its
+`token_uri`, and an `authorized_user` document is refreshed there. The token is cached per credential file until a
+minute before it expires. The JWT signature is pinned against `node:crypto`'s RS256 over the same claims, and the
+refresh path is pinned by a mock token endpoint that must be called once across two requests.
+
 ## Bundled model catalog
 
 `crates/core/assets/models.json` is the models.dev v2 snapshot the TypeScript client ships. `catalog::Catalog::load`
