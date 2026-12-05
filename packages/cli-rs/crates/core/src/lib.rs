@@ -13,6 +13,7 @@ pub mod provider;
 pub mod session;
 pub mod store;
 pub mod tool;
+pub mod transport;
 pub mod video;
 
 pub use config::{Config, Model, Provider};

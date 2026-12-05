@@ -348,11 +348,19 @@ async fn image_openai(
     fields.insert("model".into(), json!(model.id));
     fields.insert("prompt".into(), json!(prompt));
     let images = image_sources(input)?.into_iter().map(|source| (source.mime, source.bytes)).collect::<Vec<_>>();
-    let mut request = client
-        .post(endpoint(&provider.base_url, if images.is_empty() { "/images/generations" } else { "/images/edits" })?)
-        .timeout(std::time::Duration::from_secs(180));
+    let settings = provider.merged_settings(model);
+    let path = if images.is_empty() { "/images/generations" } else { "/images/edits" };
+    let base =
+        crate::transport::azure_endpoint(provider, model, &settings).unwrap_or_else(|| provider.base_url.clone());
+    let mut request = client.post(endpoint(&base, path)?).timeout(std::time::Duration::from_millis(
+        crate::transport::Timeouts::resolve(&settings, model.family.as_deref()).total.unwrap_or(180_000),
+    ));
     if let Some(key) = &provider.api_key {
-        request = request.bearer_auth(key);
+        request = if crate::transport::is_azure(provider) {
+            request.header(crate::transport::azure_auth_header(false), key)
+        } else {
+            request.bearer_auth(key)
+        };
     }
     for (name, value) in &model.headers {
         request = request.header(name, value);

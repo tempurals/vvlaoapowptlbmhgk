@@ -59,12 +59,25 @@ pub struct Provider {
     pub body: Map<String, Value>,
     pub base_url: String,
     pub api_key: Option<String>,
+    /// The provider's own `settings` block, which carries its transport policy (timeouts, query, encoding).
+    pub settings: Value,
     pub models: Vec<Model>,
 }
 
 impl Provider {
     pub fn model(&self, model: &str) -> Option<&Model> {
         self.models.iter().find(|entry| entry.id == model)
+    }
+
+    /// The `settings` a request uses: the provider's, with the model's own settings overlaid.
+    pub fn merged_settings(&self, model: &Model) -> Value {
+        let mut merged = self.settings.as_object().cloned().unwrap_or_default();
+        if let Some(settings) = model.settings.as_ref().and_then(Value::as_object) {
+            for (key, value) in settings {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        Value::Object(merged)
     }
 }
 
@@ -133,6 +146,7 @@ impl Config {
                 body,
                 base_url: base_url.trim_end_matches('/').to_string(),
                 api_key: settings.get("apiKey").and_then(Value::as_str).map(str::to_string),
+                settings,
                 models,
             });
         }
@@ -211,6 +225,7 @@ impl Config {
                 body: Map::new(),
                 base_url: base_url.trim_end_matches('/').to_string(),
                 api_key: configured_key.or_else(|| public.then(|| "public".to_string())),
+                settings: json!({ "baseURL": base_url }),
                 models,
             });
         }

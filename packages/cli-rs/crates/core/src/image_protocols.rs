@@ -230,6 +230,9 @@ fn nearest(aspect: &Shape, sizes: &[(u64, u64)]) -> (u64, u64) {
 fn auth(request: reqwest::RequestBuilder, provider: &Provider, google: bool) -> reqwest::RequestBuilder {
     match &provider.api_key {
         Some(key) if google => request.header("x-goog-api-key", key),
+        Some(key) if crate::transport::is_azure(provider) => {
+            request.header(crate::transport::azure_auth_header(false), key)
+        }
         Some(key) => request.bearer_auth(key),
         None => request,
     }
@@ -263,7 +266,10 @@ async fn post_json(
     body: &Value,
     google: bool,
 ) -> Result<(u16, Value), Error> {
-    let request = client.post(media::endpoint(&provider.base_url, path)?).timeout(std::time::Duration::from_secs(180));
+    let settings = provider.merged_settings(model);
+    let total = crate::transport::Timeouts::resolve(&settings, model.family.as_deref()).total.unwrap_or(180_000);
+    let request =
+        client.post(media::endpoint(&provider.base_url, path)?).timeout(std::time::Duration::from_millis(total));
     let request = variant_headers(auth(request, provider, google), model);
     let response = opencode_api::transport::fetch(request.json(body))
         .await

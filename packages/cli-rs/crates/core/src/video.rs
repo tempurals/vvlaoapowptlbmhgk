@@ -597,6 +597,7 @@ mod tests {
             body: Default::default(),
             base_url: base_url.to_string(),
             api_key: None,
+            settings: serde_json::Value::Null,
             models: Vec::new(),
         }
     }

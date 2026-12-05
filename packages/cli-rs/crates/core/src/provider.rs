@@ -29,13 +29,20 @@ pub enum Error {
     Status { status: u16, body: String },
 }
 
-/// Which wire shape a provider speaks.
+/// Which wire shape a provider speaks. Azure speaks the OpenAI shapes with a different auth header and URL, and
+/// Anthropic Messages on Azure Foundry takes the resource key as `x-api-key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     OpenAi,
     Anthropic,
     Gemini,
     Responses,
+    /// Azure's chat-completions deployment: `api-key` auth and a resource-derived URL.
+    Azure,
+    /// Azure's Responses deployment.
+    AzureResponses,
+    /// Anthropic Messages on Azure Foundry: `x-api-key` auth and the `services.ai.azure.com` host.
+    AzureAnthropic,
 }
 
 /// Routes by package, name, or endpoint, in that order of confidence.
@@ -50,6 +57,16 @@ pub fn kind_for(provider: &Provider, model: &Model) -> Kind {
 
 fn kind_of(package: &str, provider: &Provider) -> Kind {
     let haystack = format!("{package} {} {}", provider.name, provider.base_url).to_lowercase();
+    if crate::transport::is_azure(provider) {
+        let anthropic = haystack.contains("anthropic") || haystack.contains("claude");
+        return if anthropic {
+            Kind::AzureAnthropic
+        } else if package.trim_end_matches('/').ends_with("/responses") {
+            Kind::AzureResponses
+        } else {
+            Kind::Azure
+        };
+    }
     if haystack.contains("anthropic") || haystack.contains("claude") {
         return Kind::Anthropic;
     }
@@ -428,6 +445,8 @@ struct Reader {
     stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
     cancel: tokio::sync::watch::Receiver<bool>,
     interrupted: bool,
+    /// The longest gap allowed between chunks; a stalled stream fails the turn instead of hanging it.
+    chunk: Option<u64>,
 }
 
 impl Reader {
@@ -439,9 +458,25 @@ impl Reader {
                 self.interrupted = true;
                 return None;
             }
-            let next = tokio::select! {
-                chunk = self.stream.next() => chunk,
-                _ = self.cancel.changed() => continue,
+            let next = match self.chunk {
+                Some(millis) => {
+                    let limit = std::time::Duration::from_millis(millis);
+                    match tokio::time::timeout(limit, async {
+                        tokio::select! {
+                            chunk = self.stream.next() => chunk,
+                            _ = self.cancel.changed() => None,
+                        }
+                    })
+                    .await
+                    {
+                        Ok(next) => next,
+                        Err(_) => return Some(Err(Error::Transport("stream chunk timed out".into()))),
+                    }
+                }
+                None => tokio::select! {
+                    chunk = self.stream.next() => chunk,
+                    _ = self.cancel.changed() => continue,
+                },
             };
             match next {
                 Some(Ok(bytes)) => return Some(Ok(bytes.to_vec())),
@@ -717,12 +752,49 @@ fn gemini_system_and_contents(messages: &[Value]) -> (Option<String>, Vec<Value>
     (system, out)
 }
 
-async fn send(request: reqwest::RequestBuilder, key: &str, style: Kind) -> Result<reqwest::Response, Error> {
-    let request = match style {
-        Kind::Anthropic => request.header("x-api-key", key).header("anthropic-version", "2023-06-01"),
-        Kind::Gemini => request,
-        Kind::OpenAi | Kind::Responses => request.bearer_auth(key),
-    };
+/// How a request authenticates: a key in the provider's header, or AWS SigV4 over the exact body bytes.
+enum Auth<'a> {
+    Key(&'a str, Kind),
+    Aws { credentials: crate::transport::AwsCredentials, region: String, service: &'static str },
+}
+
+/// Sends one request, then fails on a non-success status so the caller only ever sees a live stream.
+async fn send(
+    http: &reqwest::Client,
+    url: &str,
+    body: &[u8],
+    headers: &[(String, String)],
+    auth: Auth<'_>,
+) -> Result<reqwest::Response, Error> {
+    let mut request = http.post(url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body.to_vec());
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    match auth {
+        Auth::Key(key, Kind::Anthropic) => {
+            request = request.header("x-api-key", key).header("anthropic-version", "2023-06-01");
+        }
+        Auth::Key(key, Kind::AzureAnthropic) => request = request.header("x-api-key", key),
+        Auth::Key(key, Kind::Azure | Kind::AzureResponses) => request = request.header("api-key", key),
+        Auth::Key(_, Kind::Gemini) => {}
+        Auth::Key(key, Kind::OpenAi | Kind::Responses) => request = request.bearer_auth(key),
+        Auth::Aws { credentials, region, service } => {
+            let signed = crate::transport::sigv4_headers(
+                "POST",
+                url,
+                body,
+                &region,
+                service,
+                &credentials,
+                headers,
+                std::time::SystemTime::now(),
+            )
+            .ok_or_else(|| Error::Transport("SigV4 signing failed".into()))?;
+            for (name, value) in signed {
+                request = request.header(name, value);
+            }
+        }
+    }
     let response =
         opencode_api::transport::fetch(request).await.map_err(|error| Error::Transport(error.to_string()))?;
     if !response.status().is_success() {
@@ -747,19 +819,32 @@ pub async fn stream(
     cancel: &mut tokio::sync::watch::Receiver<bool>,
     mut on_delta: impl FnMut(&Chunk),
 ) -> Result<Streamed, Error> {
-    let key = provider.api_key.as_deref().ok_or(Error::MissingKey)?;
     let style = kind_for(provider, model);
+    let settings = provider.merged_settings(model);
+    let key = provider.api_key.as_deref().unwrap_or_default();
+    if provider.api_key.is_none() && !matches!(style, Kind::Gemini) {
+        return Err(Error::MissingKey);
+    }
+    let azure_base = match style {
+        Kind::Azure | Kind::AzureResponses => crate::transport::azure_endpoint(provider, model, &settings),
+        Kind::AzureAnthropic => crate::transport::azure_messages_endpoint(provider, &settings),
+        _ => None,
+    };
+    if matches!(style, Kind::Azure | Kind::AzureResponses | Kind::AzureAnthropic) && azure_base.is_none() {
+        return Err(Error::Transport("Azure needs a resourceName or baseURL".into()));
+    }
 
     let (url, mut body, parse): ProviderRequest = match style {
-        Kind::OpenAi => {
+        Kind::OpenAi | Kind::Azure => {
             let mut body = json!({ "model": model.id, "messages": messages, "stream": true, "stream_options": { "include_usage": true } });
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
                 body["tool_choice"] = json!("auto");
             }
-            (format!("{}/chat/completions", provider.base_url), body, openai_chunks)
+            let base = azure_base.as_deref().unwrap_or(&provider.base_url);
+            (crate::transport::with_path(base, "/chat/completions"), body, openai_chunks)
         }
-        Kind::Responses => {
+        Kind::Responses | Kind::AzureResponses => {
             let mut body = json!({
                 "model": model.id,
                 "input": responses_input(messages),
@@ -771,9 +856,10 @@ pub async fn stream(
                 body["tools"] = responses_tools(tools);
                 body["tool_choice"] = json!("auto");
             }
-            (format!("{}/responses", provider.base_url), body, responses_chunks)
+            let base = azure_base.as_deref().unwrap_or(&provider.base_url);
+            (crate::transport::with_path(base, "/responses"), body, responses_chunks)
         }
-        Kind::Anthropic => {
+        Kind::Anthropic | Kind::AzureAnthropic => {
             let (system, conversation) = anthropic_messages(messages);
             let mut body = json!({
                 "model": model.id,
@@ -785,7 +871,8 @@ pub async fn stream(
             if let Some(declarations) = tools.and_then(anthropic_tools) {
                 body["tools"] = declarations;
             }
-            (format!("{}/messages", provider.base_url), body, anthropic_chunks)
+            let base = azure_base.as_deref().unwrap_or(&provider.base_url);
+            (crate::transport::with_path(base, "/messages"), body, anthropic_chunks)
         }
         Kind::Gemini => {
             let (system, contents) = gemini_system_and_contents(messages);
@@ -803,17 +890,41 @@ pub async fn stream(
 
     apply_body(&mut body, &model.body);
     apply_variant(model, style, &mut body);
-    let mut request = http.post(url).json(&body);
-    for (header, value) in &model.headers {
-        request = request.header(header, value);
-    }
+    let mut headers = model.headers.clone();
     if let Some(variant) = &model.variant {
-        for (header, value) in &variant.headers {
-            request = request.header(header, value);
-        }
+        headers.extend(variant.headers.iter().cloned());
     }
-    let response = send(request, key, style).await?;
-    let mut reader = Reader { stream: Box::pin(response.bytes_stream()), cancel: cancel.clone(), interrupted: false };
+    let payload = serde_json::to_vec(&body).map_err(|error| Error::Transport(error.to_string()))?;
+    let bedrock = crate::transport::is_bedrock(provider)
+        && !matches!(style, Kind::Azure | Kind::AzureResponses | Kind::AzureAnthropic);
+    let credentials = if bedrock {
+        Some(
+            crate::transport::AwsCredentials::resolve(&settings)
+                .ok_or_else(|| Error::Transport("Amazon Bedrock needs AWS credentials".into()))?,
+        )
+    } else {
+        None
+    };
+    let region = bedrock.then(|| crate::transport::bedrock_region(&settings));
+    let auth = match (credentials, region) {
+        (Some(credentials), Some(region)) => Auth::Aws { credentials, region, service: "bedrock" },
+        _ => Auth::Key(key, style),
+    };
+    let timeouts = crate::transport::Timeouts::resolve(&settings, model.family.as_deref());
+    let response = match timeouts.headers {
+        Some(millis) => {
+            tokio::time::timeout(std::time::Duration::from_millis(millis), send(http, &url, &payload, &headers, auth))
+                .await
+                .map_err(|_| Error::Transport("request headers timed out".into()))??
+        }
+        None => send(http, &url, &payload, &headers, auth).await?,
+    };
+    let mut reader = Reader {
+        stream: Box::pin(response.bytes_stream()),
+        cancel: cancel.clone(),
+        interrupted: false,
+        chunk: timeouts.chunk,
+    };
     let mut lines = Lines::default();
     let mut turn = Turn::new();
     let mut decoded = Vec::new();
@@ -885,6 +996,152 @@ pub fn client() -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn serve(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (base, task)
+    }
+
+    fn provider_with(settings: Value, package: &str, base_url: &str) -> Provider {
+        let mut provider = Provider {
+            id: "p".into(),
+            name: "Provider".into(),
+            package: package.into(),
+            headers: Vec::new(),
+            body: Default::default(),
+            base_url: base_url.into(),
+            api_key: Some("secret".into()),
+            settings,
+            models: Vec::new(),
+        };
+        provider.models.push(Model {
+            id: "m".into(),
+            name: "m".into(),
+            package: package.into(),
+            headers: Vec::new(),
+            body: Default::default(),
+            settings: None,
+            model_type: "chat".into(),
+            family: None,
+            status: "active".into(),
+            released: 0,
+            cost: json!([]),
+            compatibility: None,
+            context: 128_000,
+            input_limit: None,
+            output: 8_192,
+            tools: true,
+            input: vec!["text".into()],
+            output_modalities: vec!["text".into()],
+            reasoning: false,
+            temperature: true,
+            variants: Vec::new(),
+            variant: None,
+        });
+        provider
+    }
+
+    /// Azure takes the key as `api-key`, appends the `api-version` query and sends the deployment path.
+    #[tokio::test]
+    async fn azure_requests_use_the_resource_url_and_api_key_header() {
+        use axum::routing::post;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String, String)>));
+        let record = seen.clone();
+        let (base, task) = serve(axum::Router::new().route(
+            "/chat/completions",
+            post(move |headers: axum::http::HeaderMap, uri: axum::http::Uri| {
+                let record = record.clone();
+                async move {
+                    let key =
+                        headers.get("api-key").and_then(|value| value.to_str().ok()).unwrap_or_default().to_string();
+                    let bearer = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    *record.lock().unwrap() = Some((key, bearer, uri.query().unwrap_or_default().to_string()));
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(
+                            "data: [DONE]
+
+",
+                        ))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+        let provider = provider_with(
+            json!({ "baseURL": base, "apiKey": "secret", "apiVersion": "2024-10-21" }),
+            "@opencode/ai/providers/azure",
+            &base,
+        );
+        let model = provider.models[0].clone();
+        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+        stream(&crate::provider::client(), &provider, &model, &[], None, &mut cancel, |_| {}).await.unwrap();
+        let (key, bearer, query) = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(key, "secret");
+        assert_eq!(bearer, "");
+        assert_eq!(query, "api-version=2024-10-21");
+        task.abort();
+    }
+
+    /// Bedrock signs with SigV4: no bearer token, an `authorization` over the body hash, and the session token header.
+    #[tokio::test]
+    async fn bedrock_requests_are_signed_with_sigv4() {
+        use axum::routing::post;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String, String)>));
+        let record = seen.clone();
+        let (base, task) = serve(axum::Router::new().route(
+            "/chat/completions",
+            post(move |headers: axum::http::HeaderMap, body: String| {
+                let record = record.clone();
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let token = headers
+                        .get("x-amz-security-token")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    *record.lock().unwrap() = Some((authorization, token, body));
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(
+                            "data: [DONE]
+
+",
+                        ))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+        let provider = provider_with(
+            json!({
+                "baseURL": base,
+                "region": "eu-west-1",
+                "credentials": { "accessKeyId": "AKIDEXAMPLE", "secretAccessKey": "SECRET", "sessionToken": "TOKEN" }
+            }),
+            "@opencode/ai/providers/amazon-bedrock",
+            &base,
+        );
+        let model = provider.models[0].clone();
+        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+        stream(&crate::provider::client(), &provider, &model, &[], None, &mut cancel, |_| {}).await.unwrap();
+        let (authorization, token, _body) = seen.lock().unwrap().clone().unwrap();
+        assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"), "{authorization}");
+        assert!(authorization.contains("/eu-west-1/bedrock/aws4_request"), "{authorization}");
+        assert!(authorization.contains("SignedHeaders=host;x-amz-date;x-amz-security-token"), "{authorization}");
+        assert_eq!(token, "TOKEN");
+        task.abort();
+    }
 
     #[test]
     fn decodes_gemini_tools_thought_signatures_and_usage_in_one_event() {
@@ -1195,6 +1452,7 @@ mod tests {
             body: Default::default(),
             base_url: "https://api.example.com/v1".into(),
             api_key: None,
+            settings: serde_json::Value::Null,
             models: Vec::new(),
         };
         assert_eq!(kind(&provider), Kind::OpenAi);

@@ -422,6 +422,32 @@ API. `provider::stream` builds `input` items from the transcript (developer mess
 completed event's usage. Pinned by `responses_events_carry_text_reasoning_tool_calls_and_usage` and the `responses` case
 in `scripts/image_protocol_parity.py`, which compares the provider request and public result with the TypeScript server.
 
+## Transport policy, Azure and Bedrock
+
+Settings that decide how a request travels are read from the provider and model `settings` (the model's overlaid on
+the provider's) rather than from a provider package:
+
+```
+"settings": { "timeout": 60000, "headerTimeout": 120000, "chunkTimeout": 900000,
+              "query": { "trace": "1" }, "apiVersion": "2024-10-21" }
+```
+
+- `timeout` bounds the whole request, `headerTimeout` the wait for response headers, `chunkTimeout` the gap between
+  streamed chunks; `false` disables a phase, and an absent `headerTimeout` defaults to 300 s (600 s for `gemini` and
+  `deepseek` families) while `chunkTimeout` defaults to 900 s.
+- `query` and Azure's flat `queryParams`/`apiVersion` append parameters; the path is inserted before an existing
+  query, so `…/openai/v1?api-version=v1` plus `/chat/completions` becomes `…/openai/v1/chat/completions?api-version=v1`.
+
+Azure is selected by package, name, or endpoint. A `resourceName` becomes `https://{name}.openai.azure.com/openai`
+(`…/v1` unless the caller supplied a custom `baseURL` host or asked for `useDeploymentBasedUrls`), the key travels as
+`api-key`, and Anthropic Messages on Foundry uses `https://{name}.services.ai.azure.com/anthropic/v1` with `x-api-key`.
+
+Amazon Bedrock signs each request with SigV4 over the exact JSON bytes. The canonical request, path encoding, query
+sorting and signed-header set match `aws4fetch` 1.0.20 — the package the TypeScript provider signs with — and a test
+pins the signature of three signed requests against its output. Credentials come from `settings.credentials` or
+`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`, the region from `region`/`AWS_REGION`/
+`AWS_DEFAULT_REGION`, and `baseURL` overrides the regional runtime host.
+
 ## Bundled model catalog
 
 `crates/core/assets/models.json` is the models.dev v2 snapshot the TypeScript client ships. `catalog::Catalog::load`
