@@ -422,6 +422,34 @@ API. `provider::stream` builds `input` items from the transcript (developer mess
 completed event's usage. Pinned by `responses_events_carry_text_reasoning_tool_calls_and_usage` and the `responses` case
 in `scripts/image_protocol_parity.py`, which compares the provider request and public result with the TypeScript server.
 
+## Bedrock Converse framing and stream termination
+
+Bedrock chat requests use `/model/{percent-encoded-id}/converse-stream`, native Converse message/tool blocks,
+SigV4 authentication and binary event-stream responses. Gateway path prefixes and query strings are preserved.
+The decoder checks both CRCs, validates frame/header lengths and JSON, and reports service error/exception frames.
+An incomplete frame or a clean EOF without `messageStop` fails instead of returning a successful partial answer.
+`messageStop` precedes usage metadata on real streams, so the reader consumes through EOF before finishing.
+
+Frame parsing borrows each complete frame and drains the consumed prefix once per network chunk, avoiding a
+frame copy and repeated shifting for coalesced responses. Tests cover arbitrary byte boundaries, malformed
+preludes/headers, checksum failures, truncation, exceptions and delayed post-stop usage. Stream cancellation tests
+cover enabled/disabled chunk timeouts and a closed cancellation sender.
+
+Rich-media lowering, cache hints, structured inference options and reasoning-signature/redaction replay remain
+separate parity work. Bedrock bearer-token authentication and the full AWS profile/default credential chain
+also remain unported; configured static credentials and AWS key environment variables are supported.
+`scripts/port_status.py` now owns these capability statements and the corrected LSP/transport statements;
+regenerating the report must not resurrect previously fixed limitations.
+
+Verification logs on the instabox: `/data/verification/bedrock-resume/verified-results.json` and sibling logs.
+The release workspace run passed 2,498 tests across 58 suites (31 ignored); the core library passed 106 tests,
+and its three ignored performance checks also passed when explicitly selected. Clippy with `-D warnings`, fmt,
+the dependency graph gate and the server build exited zero. Controlled media cases passed 12/12, image/chat
+protocol cases 20/20 (including signed Bedrock Converse on both servers), and video cases 7/7. GET shape parity
+passed 37/37 on retry after the initial catalog race (35/37); these shape checks do not prove semantic parity.
+Performance measurements: 100,000 provider deltas in 38.8 ms; 10,000 transcript appends in 204.7 ms; a 500-row
+page in 0.82 ms; glob/grep over 1,000 files in 0.89/2.40 ms. These are single-run measurements, not speedup claims.
+
 ## Transport policy, Azure and Bedrock
 
 Settings that decide how a request travels are read from the provider and model `settings` (the model's overlaid on

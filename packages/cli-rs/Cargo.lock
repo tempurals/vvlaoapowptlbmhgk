@@ -1488,6 +1488,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
+ "crc32fast",
  "flate2",
  "futures-util",
  "opencode-api",

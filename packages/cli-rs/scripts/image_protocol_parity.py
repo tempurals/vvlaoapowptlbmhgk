@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -15,10 +16,22 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 PNG = b"\x89PNG\r\n\x1a\nimage-parity"
 REQUESTS = []
 LOCK = threading.Lock()
+
+
+def bedrock_frame(kind, payload):
+    headers = bytearray()
+    for name, value in [(":message-type", "event"), (":event-type", kind), (":content-type", "application/json")]:
+        name, value = name.encode(), value.encode()
+        headers.extend(bytes([len(name)]) + name + b"\x07" + struct.pack(">H", len(value)) + value)
+    payload = json.dumps(payload).encode()
+    prelude = struct.pack(">II", 16 + len(headers) + len(payload), len(headers))
+    message = prelude + struct.pack(">I", zlib.crc32(prelude)) + headers + payload
+    return message + struct.pack(">I", zlib.crc32(message))
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -56,6 +69,15 @@ class Provider(http.server.BaseHTTPRequestHandler):
         host = self.headers.get("host")
         address = f"http://{host}/asset/result"
         path = self.path
+        if path == "/bedrock/model/fixture-model/converse-stream":
+            frames = [
+                bedrock_frame("messageStart", {"role": "assistant"}),
+                bedrock_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hello"}}),
+                bedrock_frame("contentBlockStop", {"contentBlockIndex": 0}),
+                bedrock_frame("messageStop", {"stopReason": "end_turn"}),
+                bedrock_frame("metadata", {"usage": {"inputTokens": 3, "outputTokens": 1, "totalTokens": 4}}),
+            ]
+            return self.reply(200, None, b"".join(frames), "application/vnd.amazon.eventstream")
         if path == "/resp/v1/responses":
             return self.reply(200, None, b'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"in_progress","content":[]}}\n\ndata: {"type":"response.content_part.added","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}\n\ndata: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello"}\n\ndata: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]}}\n\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":3,"output_tokens":1},"output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]}]}}\n\n', "text/event-stream")
         if path == "/chat/v1/chat/completions":
@@ -121,7 +143,7 @@ def request(base, password, path, body=None):
 def ready(base, password, process, config_dir):
     deadline = time.monotonic() + 120
     expected = {(case["provider"], case["model"]) for case in CASES} | {("xai-overlay", "overlay-image")}
-    chat_expected = {("chat-overlay", "chat-model"), ("responses-overlay", "responses-model")}
+    chat_expected = {("chat-overlay", "chat-model"), ("responses-overlay", "responses-model"), ("bedrock-fixture", "fixture-model")}
     query = urllib.parse.urlencode({"types": "image", "location[directory]": str(config_dir)})
     chat_query = urllib.parse.urlencode({"types": "chat", "location[directory]": str(config_dir)})
     while time.monotonic() < deadline:
@@ -219,6 +241,14 @@ def main():
                 "type": "chat", "name": "chat-model", "package": "@opencode/ai/providers/openai/chat",
                 "headers": {"x-shared": "model"}, "body": {"nested": {"model": True}},
             }},
+        }
+        providers["bedrock-fixture"] = {
+            "package": "@opencode/ai/providers/amazon-bedrock",
+            "settings": {
+                "baseURL": base_url + "/bedrock", "region": "us-east-1",
+                "credentials": {"accessKeyId": "fixture-access", "secretAccessKey": "fixture-secret"},
+            },
+            "models": {"fixture-model": {"type": "chat", "name": "fixture-model"}},
         }
         (config_dir / "opencode.json").write_text(json.dumps({"providers": providers}))
         ports = {name: free_port() for name in ["rust", "ts"]}
@@ -319,6 +349,24 @@ def main():
             if not ok:
                 failures += 1
                 print(json.dumps(responses, sort_keys=True, default=str)[:3000])
+            bedrock = {}
+            for name in ["rust", "ts"]:
+                with LOCK:
+                    offset = len(REQUESTS)
+                status, response = request(bases[name], passwords[name], "/api/experimental/generate/text", {
+                    "model": {"providerID": "bedrock-fixture", "id": "fixture-model"}, "prompt": "hello",
+                })
+                with LOCK:
+                    wire = REQUESTS[offset:].copy()
+                submitted = len(wire) == 1 and wire[0]["path"] == "/bedrock/model/fixture-model/converse-stream"
+                signed = submitted and (wire[0]["authorization"] or "").startswith("AWS4-HMAC-SHA256 Credential=fixture-access/")
+                converse = submitted and wire[0]["body"].get("messages") == [{"role": "user", "content": [{"text": "hello"}]}]
+                bedrock[name] = {"status": status, "body": response, "signed": signed, "converse": converse}
+            ok = all(value == {"status": 200, "body": {"data": {"text": "hello"}}, "signed": True, "converse": True} for value in bedrock.values())
+            print(f"{'bedrock':12} rust={bedrock['rust']['status']} ts={bedrock['ts']['status']} signed-converse={'PASS' if ok else 'FAIL'}")
+            if not ok:
+                failures += 1
+                print(json.dumps(bedrock, sort_keys=True, default=str)[:3000])
             error_cases = [
                 ("google-n", "google", "gemini-image", {"prompt": "x", "n": 2}),
                 ("zai-n", "zai", "glm-image", {"prompt": "x", "n": 1}),

@@ -33,8 +33,13 @@ TypeScript server does, so `opencode-native` discovers it unchanged.
 
 ## Status
 
-- 186 endpoints in the client's API; 29 implemented
+- 195/195 generated endpoints have registered routes; route coverage does not prove functional parity.
 - streaming (`session.text.delta`, `session.reasoning.delta`), interrupt, tools (`read`, `list`, `glob`, `grep`,
   `write`, `edit`, `bash`, `webfetch`), `permission.asked` / `permission.replied`
 - sqlite store with keyset-paged transcripts
-- 19 tests
+- Release workspace tests, clippy and parity harnesses cover the Rust implementation; exact commands and logs
+  for each published verification run are recorded separately.
+- Capability coverage and known remaining gaps: [port status](packages/cli-rs/docs/port-status.md).
+- Bedrock Converse supports SigV4, text/tool streams, binary CRC validation, post-stop usage and cancellation.
+  Rich media, cache hints, structured inference options, reasoning replay, bearer auth and the full AWS credential
+  chain remain incomplete.

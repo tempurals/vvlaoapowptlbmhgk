@@ -1,4 +1,5 @@
 //! The Rust port of `packages/core`: configuration, sessions, transcripts, providers, tools, and the event model.
+pub mod bedrock;
 pub mod catalog;
 pub mod config;
 pub mod encoding;

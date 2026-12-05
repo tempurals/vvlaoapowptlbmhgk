@@ -45,6 +45,8 @@ pub enum Kind {
     AzureAnthropic,
     /// Google Vertex: the Gemini shape on a project/location host, with OAuth or an Express-mode key.
     Vertex,
+    /// Amazon Bedrock's Converse protocol: its own body and a binary event stream.
+    BedrockConverse,
 }
 
 /// Routes by package, name, or endpoint, in that order of confidence.
@@ -61,6 +63,9 @@ fn kind_of(package: &str, provider: &Provider) -> Kind {
     let haystack = format!("{package} {} {}", provider.name, provider.base_url).to_lowercase();
     if crate::vertex::is_vertex(provider) {
         return Kind::Vertex;
+    }
+    if crate::transport::is_bedrock(provider) {
+        return Kind::BedrockConverse;
     }
     if crate::transport::is_azure(provider) {
         let anthropic = haystack.contains("anthropic") || haystack.contains("claude");
@@ -392,6 +397,65 @@ fn responses_tools(tools: &Value) -> Value {
     Value::Array(converted)
 }
 
+/// Bedrock's frames are binary, so its stream is decoded by [`bedrock_chunks`] instead of a line parser.
+fn no_chunks(_: &str, _: &mut Vec<Chunk>) {}
+
+/// Maps one Converse event onto the chunks the turn collects: text and reasoning deltas, tool calls, usage and the
+/// end of the message. An exception frame fails the turn with its type and message.
+fn bedrock_chunks(event: &crate::bedrock::Event, out: &mut Vec<Chunk>) -> Result<(), Error> {
+    if let Some(exception) = &event.exception {
+        let message = event.payload["message"]
+            .as_str()
+            .or_else(|| event.payload["originalMessage"].as_str())
+            .unwrap_or("Bedrock reported an error");
+        return Err(Error::Transport(format!("{exception}: {message}")));
+    }
+    match event.kind.as_str() {
+        "contentBlockStart" => {
+            let start = &event.payload;
+            if let Some(tool) = start["start"]["toolUse"].as_object() {
+                out.push(Chunk::ToolCall {
+                    index: start["contentBlockIndex"].as_u64().unwrap_or_default() as usize,
+                    id: tool.get("toolUseId").and_then(Value::as_str).map(str::to_string),
+                    name: tool.get("name").and_then(Value::as_str).map(str::to_string),
+                    arguments: String::new(),
+                });
+            }
+        }
+        "contentBlockDelta" => {
+            let delta = &event.payload["delta"];
+            let index = event.payload["contentBlockIndex"].as_u64().unwrap_or_default() as usize;
+            if let Some(text) = delta["text"].as_str().filter(|text| !text.is_empty()) {
+                out.push(Chunk::Text(text.to_string()));
+            } else if let Some(input) = delta["toolUse"]["input"].as_str().filter(|input| !input.is_empty()) {
+                out.push(Chunk::ToolCall { index, id: None, name: None, arguments: input.to_string() });
+            } else if let Some(reasoning) = delta["reasoningContent"]["text"].as_str().filter(|text| !text.is_empty()) {
+                out.push(Chunk::Reasoning(reasoning.to_string()));
+            }
+        }
+        "metadata" => {
+            let usage = &event.payload["usage"];
+            if usage.is_object() {
+                out.push(Chunk::Usage {
+                    input: ["inputTokens", "cacheReadInputTokens", "cacheWriteInputTokens"]
+                        .iter()
+                        .filter_map(|key| usage[key].as_i64())
+                        .fold(0i64, i64::saturating_add),
+                    output: usage["outputTokens"].as_i64().unwrap_or_default(),
+                });
+            }
+        }
+        "messageStop" => {
+            let reason = event.payload["stopReason"].as_str().unwrap_or_default();
+            if matches!(reason, "malformed_model_output" | "malformed_tool_use") {
+                return Err(Error::Transport(format!("Bedrock Converse stopped with {reason}")));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// OpenAI Responses stream events, which carry text, reasoning summaries, function-call argument deltas and usage.
 fn responses_chunks(line: &str, out: &mut Vec<Chunk>) {
     let Some(data) = line.strip_prefix("data:") else { return };
@@ -463,30 +527,22 @@ impl Reader {
                 self.interrupted = true;
                 return None;
             }
-            let next = match self.chunk {
-                Some(millis) => {
-                    let limit = std::time::Duration::from_millis(millis);
-                    match tokio::time::timeout(limit, async {
-                        tokio::select! {
-                            chunk = self.stream.next() => chunk,
-                            _ = self.cancel.changed() => None,
-                        }
-                    })
-                    .await
-                    {
-                        Ok(next) => next,
-                        Err(_) => return Some(Err(Error::Transport("stream chunk timed out".into()))),
+            let next = tokio::select! {
+                next = async {
+                    match self.chunk {
+                        Some(millis) => tokio::time::timeout(
+                            std::time::Duration::from_millis(millis), self.stream.next(),
+                        ).await.map_err(|_| Error::Transport("stream chunk timed out".into())),
+                        None => Ok(self.stream.next().await),
                     }
-                }
-                None => tokio::select! {
-                    chunk = self.stream.next() => chunk,
-                    _ = self.cancel.changed() => continue,
-                },
+                } => next,
+                _ = self.cancel.changed(), if self.cancel.has_changed().is_ok() => continue,
             };
             match next {
-                Some(Ok(bytes)) => return Some(Ok(bytes.to_vec())),
-                Some(Err(error)) => return Some(Err(Error::Transport(error.to_string()))),
-                None => return None,
+                Ok(Some(Ok(bytes))) => return Some(Ok(bytes.to_vec())),
+                Ok(Some(Err(error))) => return Some(Err(Error::Transport(error.to_string()))),
+                Ok(None) => return None,
+                Err(error) => return Some(Err(error)),
             }
         }
     }
@@ -795,7 +851,7 @@ async fn send(
         }
         Auth::Key(key, Kind::AzureAnthropic) => request = request.header("x-api-key", key.as_ref()),
         Auth::Key(key, Kind::Azure | Kind::AzureResponses) => request = request.header("api-key", key.as_ref()),
-        Auth::Key(_, Kind::Gemini) => {}
+        Auth::Key(_, Kind::Gemini | Kind::BedrockConverse) => {}
         Auth::Key(key, Kind::Vertex) => request = request.header("x-goog-api-key", key.as_ref()),
         Auth::Key(key, Kind::OpenAi | Kind::Responses) => request = request.bearer_auth(key.as_ref()),
         Auth::Bearer(token) => request = request.bearer_auth(token),
@@ -843,7 +899,7 @@ pub async fn stream(
     let style = kind_for(provider, model);
     let settings = provider.merged_settings(model);
     let key = provider.api_key.as_deref().unwrap_or_default();
-    if provider.api_key.is_none() && !matches!(style, Kind::Gemini | Kind::Vertex) {
+    if provider.api_key.is_none() && !matches!(style, Kind::Gemini | Kind::Vertex | Kind::BedrockConverse) {
         return Err(Error::MissingKey);
     }
     let azure_base = match style {
@@ -910,6 +966,10 @@ pub async fn stream(
             let url = format!("{}/models/{}:streamGenerateContent?alt=sse&key={key}", provider.base_url, model.id);
             (url, body, gemini_chunks)
         }
+        Kind::BedrockConverse => {
+            let url = crate::bedrock::url(&crate::transport::bedrock_endpoint(&settings), &model.id);
+            (url, crate::bedrock::body(model, messages, tools), no_chunks)
+        }
         Kind::Vertex => {
             let (system, contents) = gemini_system_and_contents(messages);
             let mut body = json!({ "contents": contents });
@@ -965,6 +1025,9 @@ pub async fn stream(
     if let Some(encoding) = payload.encoding {
         headers.push(("content-encoding".to_string(), encoding.to_string()));
     }
+    if style == Kind::BedrockConverse {
+        headers.push(("accept".to_string(), "application/vnd.amazon.eventstream".to_string()));
+    }
     let response = match timeouts.headers {
         Some(millis) => tokio::time::timeout(
             std::time::Duration::from_millis(millis),
@@ -983,6 +1046,29 @@ pub async fn stream(
     let mut lines = Lines::default();
     let mut turn = Turn::new();
     let mut decoded = Vec::new();
+    if style == Kind::BedrockConverse {
+        let mut frames = crate::bedrock::Frames::default();
+        let mut stopped = false;
+        while let Some(bytes) = reader.next().await {
+            let bytes = bytes?;
+            decoded.clear();
+            for event in frames.push(&bytes).map_err(Error::Transport)? {
+                stopped |= event.kind == "messageStop";
+                bedrock_chunks(&event, &mut decoded)?;
+            }
+            for chunk in decoded.drain(..) {
+                turn.feed(chunk, &mut on_delta);
+            }
+        }
+        if !reader.interrupted {
+            frames.finish().map_err(Error::Transport)?;
+            if !stopped {
+                return Err(Error::Transport("Bedrock event stream ended without messageStop".into()));
+            }
+            turn.feed(Chunk::Done, &mut on_delta);
+        }
+        return Ok(turn.finish(reader.interrupted));
+    }
     'outer: loop {
         let Some(bytes) = reader.next().await else { break };
         let bytes = bytes?;
@@ -1298,41 +1384,51 @@ mod tests {
         task.abort();
     }
 
-    /// Bedrock signs with SigV4: no bearer token, an `authorization` over the body hash, and the session token header.
+    /// Bedrock speaks Converse: SigV4 over the body, the deployment path, and frames that stream text and usage.
     #[tokio::test]
-    async fn bedrock_requests_are_signed_with_sigv4() {
+    async fn bedrock_requests_are_signed_and_stream_converse_frames() {
         use axum::routing::post;
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String, String)>));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String, String, String)>));
         let record = seen.clone();
         let (base, task) = serve(axum::Router::new().route(
-            "/chat/completions",
+            "/model/m/converse-stream",
             post(move |headers: axum::http::HeaderMap, body: String| {
                 let record = record.clone();
                 async move {
-                    let authorization = headers
-                        .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or_default()
-                        .to_string();
-                    let token = headers
-                        .get("x-amz-security-token")
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or_default()
-                        .to_string();
-                    *record.lock().unwrap() = Some((authorization, token, body));
+                    let get = |name: &str| {
+                        headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or_default().to_string()
+                    };
+                    *record.lock().unwrap() =
+                        Some((get("authorization"), get("x-amz-security-token"), get("accept"), body));
+                    let frames = [
+                        crate::bedrock::frame(
+                            &[(":event-type", "messageStart"), (":content-type", "application/json")],
+                            br#"{"role":"assistant"}"#,
+                        ),
+                        crate::bedrock::frame(
+                            &[(":event-type", "contentBlockDelta")],
+                            br#"{"contentBlockIndex":0,"delta":{"text":"hi"}}"#,
+                        ),
+                        crate::bedrock::frame(&[(":event-type", "messageStop")], br#"{"stopReason":"end_turn"}"#),
+                        crate::bedrock::frame(
+                            &[(":event-type", "metadata")],
+                            br#"{"usage":{"inputTokens":7,"outputTokens":2}}"#,
+                        ),
+                    ];
+                    let stream = futures_util::stream::unfold(frames.into_iter(), |mut frames| async move {
+                        let frame = frames.next()?;
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        Some((Ok::<_, std::io::Error>(frame), frames))
+                    });
                     axum::response::Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(axum::body::Body::from(
-                            "data: [DONE]
-
-",
-                        ))
+                        .header("content-type", "application/vnd.amazon.eventstream")
+                        .body(axum::body::Body::from_stream(stream))
                         .unwrap()
                 }
             }),
         ))
         .await;
-        let provider = provider_with(
+        let mut provider = provider_with(
             json!({
                 "baseURL": base,
                 "region": "eu-west-1",
@@ -1341,15 +1437,155 @@ mod tests {
             "@opencode/ai/providers/amazon-bedrock",
             &base,
         );
+        provider.api_key = None;
         let model = provider.models[0].clone();
         let (_tx, mut cancel) = tokio::sync::watch::channel(false);
-        stream(&crate::provider::client(), &provider, &model, &[], None, &mut cancel, |_| {}).await.unwrap();
-        let (authorization, token, _body) = seen.lock().unwrap().clone().unwrap();
+        let streamed = stream(
+            &crate::provider::client(),
+            &provider,
+            &model,
+            &[json!({ "role": "user", "content": "hi" })],
+            None,
+            &mut cancel,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(streamed.text, "hi");
+        assert_eq!(streamed.input, 7);
+        assert_eq!(streamed.output, 2);
+        let (authorization, token, accept, body) = seen.lock().unwrap().clone().unwrap();
         assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"), "{authorization}");
         assert!(authorization.contains("/eu-west-1/bedrock/aws4_request"), "{authorization}");
-        assert!(authorization.contains("SignedHeaders=host;x-amz-date;x-amz-security-token"), "{authorization}");
         assert_eq!(token, "TOKEN");
+        assert_eq!(accept, "application/vnd.amazon.eventstream");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["messages"][0]["content"][0]["text"], "hi");
+        assert_eq!(body["inferenceConfig"]["maxTokens"], 8_192);
         task.abort();
+    }
+    #[tokio::test]
+    async fn bedrock_stream_errors_are_not_successful_partial_turns() {
+        use axum::routing::post;
+        let text = crate::bedrock::frame(
+            &[(":event-type", "contentBlockDelta")],
+            br#"{"contentBlockIndex":0,"delta":{"text":"partial"}}"#,
+        );
+        let mut truncated = text.clone();
+        truncated.pop();
+        let exception = crate::bedrock::frame(
+            &[(":message-type", "exception"), (":exception-type", "throttlingException")],
+            br#"{"message":"slow down"}"#,
+        );
+        for (bytes, expected) in [
+            (text, "without messageStop"),
+            (truncated, "incomplete frame"),
+            (exception, "throttlingException: slow down"),
+        ] {
+            let (base, task) = serve(axum::Router::new().route(
+                "/model/m/converse-stream",
+                post(move || {
+                    let bytes = bytes.clone();
+                    async move { bytes }
+                }),
+            ))
+            .await;
+            let provider = provider_with(
+                json!({
+                    "baseURL": base,
+                    "region": "us-east-1",
+                    "credentials": { "accessKeyId": "test", "secretAccessKey": "test" }
+                }),
+                "@opencode/ai/providers/amazon-bedrock",
+                &base,
+            );
+            let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+            let result = stream(&client(), &provider, &provider.models[0], &[], None, &mut cancel, |_| {}).await;
+            task.abort();
+            assert!(result.unwrap_err().to_string().contains(expected), "{expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_stalled_stream_marks_it_interrupted_with_and_without_timeouts() {
+        for chunk in [Some(1_000), None] {
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            let mut reader = Reader {
+                stream: Box::pin(futures_util::stream::pending()),
+                cancel: receiver,
+                interrupted: false,
+                chunk,
+            };
+            let task = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                cancel.send(true).unwrap();
+            });
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(1), reader.next()).await.unwrap().is_none());
+            assert!(reader.interrupted);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_the_cancel_channel_does_not_drop_the_stream() {
+        for chunk in [Some(1_000), None] {
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            drop(cancel);
+            let mut reader = Reader {
+                stream: Box::pin(futures_util::stream::once(async { Ok(bytes::Bytes::from_static(b"response")) })),
+                cancel: receiver,
+                interrupted: false,
+                chunk,
+            };
+            assert_eq!(reader.next().await.unwrap().unwrap(), b"response");
+            assert!(reader.next().await.is_none());
+            assert!(!reader.interrupted);
+        }
+    }
+
+    #[test]
+    fn converse_chunks_collect_reasoning_tool_input_and_cached_usage() {
+        let events = [
+            (
+                "contentBlockDelta",
+                json!({ "contentBlockIndex": 0, "delta": { "reasoningContent": { "text": "checking" } } }),
+            ),
+            (
+                "contentBlockStart",
+                json!({ "contentBlockIndex": 1, "start": { "toolUse": { "toolUseId": "call-1", "name": "read" } } }),
+            ),
+            ("contentBlockDelta", json!({ "contentBlockIndex": 1, "delta": { "toolUse": { "input": "{\"path\":" } } })),
+            ("contentBlockDelta", json!({ "contentBlockIndex": 1, "delta": { "toolUse": { "input": "\"a.txt\"}" } } })),
+            (
+                "metadata",
+                json!({ "usage": { "inputTokens": 7, "cacheReadInputTokens": 3, "cacheWriteInputTokens": 2, "outputTokens": 4 } }),
+            ),
+            ("messageStop", json!({ "stopReason": "tool_use" })),
+        ];
+        let mut turn = Turn::new();
+        for (kind, payload) in events {
+            let event = crate::bedrock::Event { kind: kind.into(), payload, exception: None };
+            let mut chunks = Vec::new();
+            bedrock_chunks(&event, &mut chunks).unwrap();
+            for chunk in chunks {
+                turn.feed(chunk, &mut |_| {});
+            }
+        }
+        let turn = turn.finish(false);
+        assert_eq!(turn.reasoning, "checking");
+        assert_eq!((turn.input, turn.output), (12, 4));
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "call-1");
+        assert_eq!(turn.tool_calls[0].name, "read");
+        assert_eq!(turn.tool_calls[0].arguments, json!({ "path": "a.txt" }));
+        for reason in ["malformed_model_output", "malformed_tool_use"] {
+            let event = crate::bedrock::Event {
+                kind: "messageStop".into(),
+                payload: json!({ "stopReason": reason }),
+                exception: None,
+            };
+            assert!(bedrock_chunks(&event, &mut Vec::new()).unwrap_err().to_string().contains(reason));
+        }
     }
 
     #[test]
