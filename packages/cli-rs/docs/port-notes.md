@@ -760,9 +760,12 @@ Pinned by `wire::usage_flag_and_artifact_shapes_match_the_generated_types`.
             "cost":0.0,"tokens":{"input":0.0,"output":1.0}}}
 ```
 
-- Image generation now supports configured OpenAI/compatible image models, including multipart edits and URL results
-  materialized to base64. Other image protocols remain unsupported. Video generation remains unsupported and video job
-  lookup is 404. Voice reports no engines (`{"models":[],"default":null}`) and a voice session is 400, since no voice transport exists.
+- Image generation supports configured OpenAI/compatible image models, including multipart edits and URL results
+  materialized to base64, plus the xAI, Google, Z.ai, Alibaba, MiniMax, Meta and Cloudflare protocols in
+  `crates/core/src/image_protocols.rs`. Video generation covers xAI, OpenRouter, MiniMax H3/Hailuo, Google Interactions
+  and Seedance/Ark, with jobs stored server-side and finished videos materialized as blobs. Voice lists the models.dev
+  voice catalog (configured realtime models when credentialed, the rest marked unavailable) and starts WebRTC or
+  WebSocket sessions for the OpenAI, xAI and Gemini live engines.
 - Command-based integration auth (`POST/GET/DELETE /api/integration/{id}/connect/command` and `.well-known/opencode`
   `auth.command` discovery) spawns the configured command, captures stdout as an active key credential, reports
   stderr on non-zero exit, and kills pending child processes on cancellation or expiration.
@@ -1157,7 +1160,7 @@ Durable verification logs are under `/data/verification` on the instabox. Full-w
 - xAI-compatible video generation is implemented: `POST /api/experimental/generate/video` submits
   `request_id`-based jobs, `GET .../video/{id}` polls once per request, downloads a finished video
   without forwarding the API key, stores it as a blob, and caches the completed blobs on the job.
-  Other video protocols and voice transports remain unsupported.
+  Later sections cover the rest of the protocols.
 - Browser attachment registration/ticket issuance: `GET /api/experimental/browser/attachment`
   accepts an authenticated WebSocket (`x-opencode-browser-attach: 1`, `sessionID`,
   `connectionID`, `generation`), and `POST /api/rpc/experimental.browser/tunnel.ticket` mints a
