@@ -1,5 +1,5 @@
 //! Resolves installed plugins without fetching anything. The package cache keys a registry spec by its requested
-//! version or tag, and a git spec by its slug and a hash of the literal spec. Use the highest numbered generation.
+//! version or tag, and a git spec by its slug and a hash of the literal spec. Use the highest accepted generation.
 //! Unclassified specs can have cache keys but must never be joined to the cache path.
 
 use std::path::{Path, PathBuf};
@@ -552,13 +552,17 @@ fn sanitize(key: &str) -> String {
     }
 }
 
-/// The newest generation under `root`: its numbered directory with the largest number.
+/// The newest accepted generation under `root`.
 fn generation(root: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(root).ok()?;
+    let entries: std::collections::HashSet<_> = std::fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
     let newest = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
+        .iter()
+        .filter(|name| !entries.contains(&format!("{name}.rejected")))
+        .filter_map(|name| {
             let number = (!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
                 .then(|| name.parse::<u128>().ok())??;
             Some((number, name))
@@ -605,6 +609,24 @@ mod tests {
         std::fs::create_dir_all(cache.join("npm").join("bar@latest").join("3")).unwrap();
         assert_eq!(resolve("bar", &cache), None);
         assert_eq!(resolve("baz", &cache), None);
+    }
+
+    #[test]
+    fn rejected_generations_are_never_resolved() {
+        let temp = opencode_util::temp::tempdir().unwrap();
+        let cache = std::fs::canonicalize(temp.path()).unwrap();
+        let root = cache.join("npm/fixture-plugin@latest");
+        for generation in ["100", "200", "300"] {
+            std::fs::create_dir_all(root.join(generation).join("node_modules/fixture-plugin")).unwrap();
+        }
+        std::fs::write(root.join("999.rejected"), "").unwrap();
+        for (rejected, expected) in [("300", Some("200")), ("200", Some("100")), ("100", None)] {
+            std::fs::write(root.join(format!("{rejected}.rejected")), "").unwrap();
+            assert_eq!(
+                resolve("fixture-plugin", &cache).map(|package| package.directory),
+                expected.map(|generation| root.join(generation).join("node_modules/fixture-plugin"))
+            );
+        }
     }
 
     #[cfg(unix)]
