@@ -56,7 +56,6 @@ impl Fake {
 fn every_delegated_command_gets_the_arguments_as_typed() {
     let fake = Fake::new();
     let cases: &[&[&str]] = &[
-        &["uninstall", "--dry-run", "-f"],
         &["serve", "--port", "4096", "--cors", "a", "--cors", "b", "--service"],
         &["plugin", "add", "@scope/pkg@1"],
         &["plugin", "check", "pkg", "--server", "http://127.0.0.1:1"],
@@ -260,7 +259,7 @@ impl Drop for Install {
 fn a_missing_binary_says_how_to_fix_it() {
     let data = opencode_util::temp::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_opencode-native"))
-        .args(["uninstall", "--dry-run"])
+        .args(["plugin", "update"])
         .env("OPENCODE_TS_BIN", "/nonexistent/opencode")
         .env("XDG_DATA_HOME", data.path())
         .output()

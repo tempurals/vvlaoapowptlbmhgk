@@ -1,0 +1,563 @@
+{
+  "upstream": "fc18f0a280e3dc94f1d183a05154d8f54cf2cd4f",
+  "environment": {
+    "host": "instabox",
+    "platform": "linux",
+    "profile": "release",
+    "CARGO_PROFILE_RELEASE_DEBUG": "0",
+    "CARGO_PROFILE_RELEASE_STRIP": "debuginfo",
+    "OPENCODE_RS_REQUIRE_TS": "1",
+    "OPENCODE_RS_REQUIRE_NATIVE_SERVER": "1"
+  },
+  "gates": {
+    "fmt": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "clippy": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "clippy",
+        "--release",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "deps": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-cli",
+        "--test",
+        "deps"
+      ],
+      "exit": 0,
+      "suites": 1,
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0
+    },
+    "workspace": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--workspace",
+        "--no-fail-fast"
+      ],
+      "exit": 0,
+      "suites": 61,
+      "passed": 2554,
+      "failed": 0,
+      "ignored": 29
+    },
+    "build": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-server",
+        "-p",
+        "opencode-cli",
+        "--bin",
+        "opencode-server",
+        "--bin",
+        "opencode-native"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "opencode-server": {
+      "sha256": "16c387b6a07632214b65e13f523bff10d05b52b6ca1d77167fa2da6db2a22d1e",
+      "bytes": 32923440
+    },
+    "opencode-native": {
+      "sha256": "93932d7e2e9b4d1bd4053e32569a5b2b3896d324256931e3f85f1018a9587481",
+      "bytes": 145825544
+    }
+  },
+  "parity": {
+    "parity": {
+      "command": [
+        "python3",
+        "scripts/parity.py"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "session.message                      200   200  ok",
+        "session.context                      200   200  ok",
+        "session.diff                         200   200  ok",
+        "session.form                         200   200  ok",
+        "session.inbox                        200   200  ok",
+        "session.permission                   200   200  ok"
+      ]
+    },
+    "media-parity": {
+      "command": [
+        "python3",
+        "scripts/media_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/native-uninstall"
+      ],
+      "exit": 0,
+      "passes": 12,
+      "tail": [
+        "unknown-variant              rust=400 ts=400 PASS",
+        "zero-count                   rust=400 ts=400 PASS",
+        "invalid-aspect               rust=400 ts=400 PASS",
+        "rate-limit                   rust=502 ts=502 PASS",
+        "empty-provider-result        rust=502 ts=502 PASS",
+        "12/12 controlled image cases passed; success bodies and provider requests compared exactly"
+      ]
+    },
+    "image-protocol-parity": {
+      "command": [
+        "python3",
+        "scripts/image_protocol_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/native-uninstall"
+      ],
+      "exit": 0,
+      "passes": 22,
+      "tail": [
+        "minimax-images       rust=400 ts=400 fields=same PASS",
+        "minimax-aspect       rust=400 ts=400 fields=same PASS",
+        "cloudflare-n         rust=400 ts=400 fields=same PASS",
+        "google-filtered      rust=502 ts=502 fields=same PASS",
+        "minimax-filtered     rust=502 ts=502 fields=same PASS",
+        "alibaba-empty        rust=502 ts=502 fields=same PASS"
+      ]
+    },
+    "video-parity": {
+      "command": [
+        "python3",
+        "scripts/video_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/native-uninstall"
+      ],
+      "exit": 0,
+      "passes": 7,
+      "tail": [
+        "xai              rust=200 ts=200 submit=same polls=same PASS",
+        "openrouter       rust=200 ts=200 submit=same polls=same PASS",
+        "minimax-h3       rust=200 ts=200 submit=same polls=same PASS",
+        "minimax-hailuo   rust=200 ts=200 submit=same polls=same PASS",
+        "google           rust=200 ts=200 submit=same polls=same PASS",
+        "seedance         rust=200 ts=200 submit=same polls=same PASS"
+      ]
+    },
+    "http-policy-parity": {
+      "command": [
+        "python3",
+        "/data/verification/native-uninstall/http_policy_parity.py"
+      ],
+      "exit": 0,
+      "passes": 14,
+      "tail": [
+        "preflight                    rust=204 ts=204 PASS",
+        "foreign-preflight            rust=204 ts=204 PASS",
+        "terminal-token-preflight     rust=204 ts=204 PASS",
+        "terminal-token-header        rust=403 ts=403 PASS",
+        "terminal-token-origin        rust=403 ts=403 PASS",
+        "mcp-token-origin             rust=403 ts=403 PASS"
+      ]
+    },
+    "custom-cors": {
+      "command": [
+        "python3",
+        "/data/verification/native-uninstall/custom_cors_check.py"
+      ],
+      "exit": 0,
+      "passes": 2,
+      "tail": [
+        "stdio custom origin allowed, reflected, and authenticated PASS",
+        "service custom origin allowed, reflected, and authenticated PASS"
+      ]
+    },
+    "python-tests": {
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts",
+        "-p",
+        "test_*.py"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "....",
+        "----------------------------------------------------------------------",
+        "Ran 4 tests in 0.000s",
+        "",
+        "OK"
+      ]
+    },
+    "core-benchmarks": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-core",
+        "--",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "   Doc-tests opencode_core",
+        "",
+        "running 0 tests",
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        ""
+      ]
+    }
+  },
+  "regression": {
+    "test_binary": "uninstall",
+    "delegation_before_exit": 101,
+    "after_exit": 0,
+    "global_initialization_matches_typescript": true,
+    "process_tree_tests": 3,
+    "parallel_regression_runs": 5,
+    "typescript_oracle": [
+      {
+        "case": "dry-run-empty",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: unknown\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25b2  Could not detect the installation method. Remove the installation manually after cleanup.\n\u2502\n\u25b2  Dry run - no changes made\n\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": null,
+          "directories": {
+            "home/.cache/opencode/bin": true,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "dry-run-populated",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: unknown\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Stop background service and persistent terminals: <root>/home/.local/state/opencode/service-beta.json\n\u2502\n\u25cf    Stop background service and persistent terminals: <root>/home/.local/state/opencode/service.json\n\u2502\n\u25b2  Could not detect the installation method. Remove the installation manually after cleanup.\n\u2502\n\u25b2  Dry run - no changes made\n\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": null,
+          "directories": {
+            "home/.cache/opencode/bin": true,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "dry-run-force",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: unknown\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25b2  Could not detect the installation method. Remove the installation manually after cleanup.\n\u2502\n\u25b2  Dry run - no changes made\n\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": null,
+          "directories": {
+            "home/.cache/opencode/bin": true,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "noninteractive-refusal",
+        "exit": 0,
+        "record": {
+          "exit": 1,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: unknown\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25b2  Could not detect the installation method. Remove the installation manually after cleanup.\n\u2502\n\u25a0  Use --force to uninstall without an interactive terminal, or --dry-run to preview.\n\u2502\n\u2514  Failed\n\n",
+          "stderr": "",
+          "removal": null,
+          "directories": {
+            "home/.cache/opencode/bin": true,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "force-removes-only-cache",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: unknown\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25b2  Could not detect the installation method. Remove the installation manually after cleanup.\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": null,
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "force-missing-cache",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: unknown\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25b2  Could not detect the installation method. Remove the installation manually after cleanup.\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": null,
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "curl-dry-run",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: curl\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Shell PATH: <root>/home/.bashrc\n\u2502\n\u25cf    Binary (manual removal): <root>/home/.opencode/bin/opencode\n\u2502\n\u25b2  Dry run - no changes made\n\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": null,
+          "directories": {
+            "home/.cache/opencode/bin": true,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "curl-force-cleans-shell",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: curl\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Shell PATH: <root>/home/.bashrc\n\u2502\n\u25cf    Binary (manual removal): <root>/home/.opencode/bin/opencode\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u2502\n\u2502  To finish removing the binary, run:\n\u2502\n\u25cf    rm '<root>/home/.opencode/bin/opencode'\n\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": null,
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "curl-shared-bin-keeps-shell",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: curl\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Binary (manual removal): <root>/home/.opencode/bin/opencode\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u2502\n\u2502  To finish removing the binary, run:\n\u2502\n\u25cf    rm '<root>/home/.opencode/bin/opencode'\n\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": null,
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "npm-force",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: npm\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Package: npm uninstall --global @opencode-ai/cli\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u001b[?25l\u2502\n\u25c7  Package removed\n\u001b[?25h\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": "uninstall\n--global\n@opencode-ai/cli\n",
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "pnpm-force",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: pnpm\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Package: pnpm remove --global @opencode-ai/cli\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u001b[?25l\u2502\n\u25c7  Package removed\n\u001b[?25h\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": "remove\n--global\n@opencode-ai/cli\n",
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "bun-force",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: bun\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Package: bun remove --global @opencode-ai/cli\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u001b[?25l\u2502\n\u25c7  Package removed\n\u001b[?25h\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": "remove\n--global\n@opencode-ai/cli\n",
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "yarn-force",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: yarn\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Package: yarn global remove @opencode-ai/cli\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u001b[?25l\u2502\n\u25c7  Package removed\n\u001b[?25h\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": "global\nremove\n@opencode-ai/cli\n",
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "vp-force",
+        "exit": 0,
+        "record": {
+          "exit": 0,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: vp\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Package: vp uninstall -g @opencode-ai/cli\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u001b[?25l\u2502\n\u25c7  Package removed\n\u001b[?25h\u2502\n\u2514  Done\n\n",
+          "stderr": "",
+          "removal": "uninstall\n-g\n@opencode-ai/cli\n",
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      },
+      {
+        "case": "npm-failure-after-cache-cleanup",
+        "exit": 0,
+        "record": {
+          "exit": 1,
+          "stdout": "\u250c  Uninstall OpenCode\n\u2502\n\u25cf  Installation method: npm\n\u2502\n\u2502  The following global files will be removed (shared by OpenCode versions and channels):\n\u2502\n\u25cf    Cache: <root>/home/.cache/opencode\n\u2502\n\u25cf    Package: npm uninstall --global @opencode-ai/cli\n\u001b[?25l\u2502\n\u25c7  Removed Cache\n\u001b[?25h\u001b[?25l\u2502\n\u25a0  Package manager uninstall failed\n\u001b[?25h\u2502\n\u25b2  Run manually: npm uninstall --global @opencode-ai/cli\n\u2502\n\u25a0  fixture uninstall failure\n\u2502\n\u2514  Failed\n\n",
+          "stderr": "",
+          "removal": "uninstall\n--global\n@opencode-ai/cli\n",
+          "directories": {
+            "home/.cache/opencode/bin": false,
+            "home/.config/opencode": true,
+            "home/.local/state/opencode": true,
+            "home/.local/share/opencode/log": true,
+            "home/.local/share/opencode/repos": true,
+            "tmp/opencode": true
+          }
+        }
+      }
+    ]
+  },
+  "logs": "/data/verification/native-uninstall",
+  "investigation": {
+    "fence_comparison": "An earlier parallel workspace run failed a TUI full-cell comparison. The failure was not reproduced; only lazy failure diagnostics were added, and no root-cause fix is claimed.",
+    "original_failed_workspace": "/data/verification/native-uninstall/workspace-before-fence-fix.log",
+    "diagnostic_logs": "/data/verification/fence-comparison",
+    "executable_fixture_race": "Cross-filesystem executable copies now run in a child process so write descriptors cannot leak into parallel test forks; five parallel uninstall suite runs passed."
+  },
+  "limits": "Full Rust parity remains incomplete; see packages/cli-rs/docs/port-status.md."
+}

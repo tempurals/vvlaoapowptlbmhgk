@@ -1,6 +1,6 @@
 # Architecture
 
-`opencode-native` is a client of the OpenCode server. It finds or starts the TypeScript `opencode` server and talks
+`opencode-native` is a client of the OpenCode server. It finds or starts the Rust `opencode-server` and talks
 to it over HTTP. It is held to the behavior of the TypeScript client (`packages/cli`, `packages/tui`): most modules
 port a TypeScript module and name it in their documentation, a deliberate difference is a file in
 `parity/deviations/`, and [`testing.md`](testing.md) describes how the two are compared. Paths are relative to
@@ -25,6 +25,8 @@ Crate `opencode-<name>` is in `crates/<name>`. A crate depends only on crates ab
 - `acp`: the ACP agent.
 - `drive`: the simulation UI endpoint, which drives a headless TUI.
 - `parity`: cell fixtures and comparison, for tests only.
+- `core`: session storage, provider requests and streaming, agent turns and tools.
+- `server`: the native HTTP server, service lifetime and API handlers.
 - `cli`: the `opencode-native` binary.
 
 Third-party crates are declared once, in `[workspace.dependencies]`. The [README](../README.md#build-and-run)
@@ -39,9 +41,10 @@ Two tests hold the table to the TypeScript tree: `src/tests/tree.rs` against the
 dumps, and `src/tests/output.rs` byte for byte against the help and usage errors that `script/gen/cli-output.ts`
 records.
 
-`uninstall` and `plugin add/update` and package `plugin check` still delegate to TypeScript
-(`crates/service/src/delegate.rs`). Server startup, `plugin list`, `plugin remove`, `plugin types`, and local script
-`plugin check` run natively ([`plugins.md`](plugins.md#types)).
+`plugin add/update`, package `plugin check` and remote tunnel setup still delegate to TypeScript
+(`crates/service/src/delegate.rs`). Server startup, uninstall, `plugin list`, `plugin remove`, `plugin types`, and
+local script `plugin check` run natively ([`plugins.md`](plugins.md#types)). Uninstall previews its plan, stops all
+registered channels before cache removal, preserves data/config/state and runs supported package removals.
 
 ## Talking to the server
 
@@ -76,13 +79,13 @@ on which the client serves MCP tools to the server.
 
 1. `--server <url>`.
 2. `--standalone`, or a service config with `disabled: true`: a private server for this client, with a random
-   password, run as `<opencode> serve --stdio --port 0`. Its standard input is the lease: it exits when the client
+   password, run as `<opencode-server> serve --stdio --port 0`. Its standard input is the lease: it exits when the client
    does.
 3. The first ready, compatible service among the registrations in the state directory (`discover.rs`, `probe.rs`).
-4. Otherwise `ensure` starts the background service, `<opencode> serve --service`, and waits for it.
+4. Otherwise `ensure` starts the background service, `<opencode-server> serve --service`, and waits for it.
 
-`<opencode>` is `OPENCODE_TS_BIN`, else the `opencode` beside the client, else `opencode` on `PATH`
-(`ts_command.rs`). The rules of `ensure.rs`:
+`<opencode-server>` is `OPENCODE_SERVER_BIN`, else the `opencode-server` beside the client, else `opencode-server`
+on `PATH` (`server_command.rs`). The rules of `ensure.rs`:
 
 - **It starts a service only when none runs,** and waits for one that is starting.
 - **It never stops a service it did not start,** with one exception: the TUI and `mini` restart a service of another

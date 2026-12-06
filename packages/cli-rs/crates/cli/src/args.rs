@@ -670,7 +670,10 @@ pub enum Command {
 pub struct UpgradeArgs;
 
 #[derive(Debug)]
-pub struct UninstallArgs;
+pub struct UninstallArgs {
+    pub dry_run: bool,
+    pub force: bool,
+}
 
 #[derive(Debug)]
 pub struct AcpArgs {
@@ -1010,7 +1013,7 @@ fn command(path: &[&str], v: &mut Values) -> Option<Command> {
     Some(match path {
         [] => return None,
         ["upgrade"] => Command::Upgrade(UpgradeArgs),
-        ["uninstall"] => Command::Uninstall(UninstallArgs),
+        ["uninstall"] => Command::Uninstall(UninstallArgs { dry_run: v.flag("dry-run"), force: v.flag("force") }),
         ["acp"] => Command::Acp(AcpArgs { login: v.flag("login") }),
         ["api"] => Command::Api(ApiArgs {
             request: v.list("operation | method path"),

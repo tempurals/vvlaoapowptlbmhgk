@@ -1976,7 +1976,20 @@ fn a_fence_node_alone_draws_as_the_host_code_view() {
     let (_world, alone) = fenced(Fenced::Alone, text);
     assert!(alone.text().contains("let b = 2;"), "{}", alone.text());
     assert_eq!(mounted().iter().filter(|shown| shown.shows).count(), 1, "{:?}", mounted());
-    assert!(alone.cells == declined.cells, "the fence node is not the host's view:\n{}", alone.text());
+    assert!(
+        alone.cells == declined.cells,
+        "the fence node is not the host's view:\n{}\nfirst differing cells (x, y, (alone, declined)): {:#?}",
+        alone.text(),
+        alone
+            .cells
+            .iter()
+            .zip(&declined.cells)
+            .enumerate()
+            .filter(|(_, (alone, declined))| alone != declined)
+            .take(12)
+            .map(|(index, cells)| (index % WIDTH as usize, index / WIDTH as usize, cells))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
