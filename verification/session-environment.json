@@ -1,0 +1,658 @@
+{
+  "upstream": "fc18f0a280e3dc94f1d183a05154d8f54cf2cd4f",
+  "baseline": {
+    "commit": "c6b4f22e08fa5a23f3bff1e252b14d0d5533b58f",
+    "files_verified": 900
+  },
+  "environment": {
+    "host": "instabox",
+    "platform": "linux",
+    "profile": "release",
+    "CARGO_PROFILE_RELEASE_DEBUG": "0",
+    "CARGO_PROFILE_RELEASE_STRIP": "debuginfo",
+    "OPENCODE_RS_REQUIRE_TS": "1",
+    "OPENCODE_RS_REQUIRE_NATIVE_SERVER": "1"
+  },
+  "gates": {
+    "fmt": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "clippy": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "clippy",
+        "--release",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "deps": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-cli",
+        "--test",
+        "deps"
+      ],
+      "exit": 0,
+      "suites": 1,
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0
+    },
+    "workspace": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--workspace",
+        "--no-fail-fast"
+      ],
+      "exit": 0,
+      "suites": 61,
+      "passed": 2556,
+      "failed": 0,
+      "ignored": 29
+    },
+    "build": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-server",
+        "-p",
+        "opencode-cli",
+        "--bin",
+        "opencode-server",
+        "--bin",
+        "opencode-native"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "opencode-server": {
+      "sha256": "0f8d1199f1f63609c97191707625ce649e217bebdc3a15e8d65c498dd5819361",
+      "bytes": 33043608
+    },
+    "opencode-native": {
+      "sha256": "93932d7e2e9b4d1bd4053e32569a5b2b3896d324256931e3f85f1018a9587481",
+      "bytes": 145825544
+    }
+  },
+  "parity": {
+    "parity": {
+      "command": [
+        "python3",
+        "scripts/parity.py"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "session.message                      200   200  ok",
+        "session.context                      200   200  ok",
+        "session.diff                         200   200  ok",
+        "session.form                         200   200  ok",
+        "session.inbox                        200   200  ok",
+        "session.permission                   200   200  ok"
+      ]
+    },
+    "media-parity": {
+      "command": [
+        "python3",
+        "scripts/media_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/session-environment"
+      ],
+      "exit": 0,
+      "passes": 12,
+      "tail": [
+        "unknown-variant              rust=400 ts=400 PASS",
+        "zero-count                   rust=400 ts=400 PASS",
+        "invalid-aspect               rust=400 ts=400 PASS",
+        "rate-limit                   rust=502 ts=502 PASS",
+        "empty-provider-result        rust=502 ts=502 PASS",
+        "12/12 controlled image cases passed; success bodies and provider requests compared exactly"
+      ]
+    },
+    "image-protocol-parity": {
+      "command": [
+        "python3",
+        "scripts/image_protocol_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/session-environment"
+      ],
+      "exit": 0,
+      "passes": 22,
+      "tail": [
+        "minimax-images       rust=400 ts=400 fields=same PASS",
+        "minimax-aspect       rust=400 ts=400 fields=same PASS",
+        "cloudflare-n         rust=400 ts=400 fields=same PASS",
+        "google-filtered      rust=502 ts=502 fields=same PASS",
+        "minimax-filtered     rust=502 ts=502 fields=same PASS",
+        "alibaba-empty        rust=502 ts=502 fields=same PASS"
+      ]
+    },
+    "video-parity": {
+      "command": [
+        "python3",
+        "scripts/video_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/session-environment"
+      ],
+      "exit": 0,
+      "passes": 7,
+      "tail": [
+        "xai              rust=200 ts=200 submit=same polls=same PASS",
+        "openrouter       rust=200 ts=200 submit=same polls=same PASS",
+        "minimax-h3       rust=200 ts=200 submit=same polls=same PASS",
+        "minimax-hailuo   rust=200 ts=200 submit=same polls=same PASS",
+        "google           rust=200 ts=200 submit=same polls=same PASS",
+        "seedance         rust=200 ts=200 submit=same polls=same PASS"
+      ]
+    },
+    "http-policy-parity": {
+      "command": [
+        "python3",
+        "/data/verification/session-environment/http_policy_parity.py"
+      ],
+      "exit": 0,
+      "passes": 14,
+      "tail": [
+        "preflight                    rust=204 ts=204 PASS",
+        "foreign-preflight            rust=204 ts=204 PASS",
+        "terminal-token-preflight     rust=204 ts=204 PASS",
+        "terminal-token-header        rust=403 ts=403 PASS",
+        "terminal-token-origin        rust=403 ts=403 PASS",
+        "mcp-token-origin             rust=403 ts=403 PASS"
+      ]
+    },
+    "custom-cors": {
+      "command": [
+        "python3",
+        "/data/verification/session-environment/custom_cors_check.py"
+      ],
+      "exit": 0,
+      "passes": 2,
+      "tail": [
+        "stdio custom origin allowed, reflected, and authenticated PASS",
+        "service custom origin allowed, reflected, and authenticated PASS"
+      ]
+    },
+    "python-tests": {
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts",
+        "-p",
+        "test_*.py"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "....",
+        "----------------------------------------------------------------------",
+        "Ran 4 tests in 0.000s",
+        "",
+        "OK"
+      ]
+    },
+    "core-benchmarks": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-core",
+        "--",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "   Doc-tests opencode_core",
+        "",
+        "running 0 tests",
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        ""
+      ]
+    }
+  },
+  "regression": {
+    "shell_environment_before_exit": 101,
+    "shell_environment_after_exit": 0,
+    "agent_environment_before_exit": 101,
+    "agent_environment_after_exit": 0,
+    "upstream_agent_tests": {
+      "command": [
+        "bun",
+        "test",
+        "./test/tool-shell.test.ts",
+        "--test-name-pattern",
+        "uses the session environment instead|identifies agent shell commands|preserves an outer AI_AGENT"
+      ],
+      "exit": 0,
+      "passed": 3,
+      "failed": 0
+    },
+    "typescript_oracle": {
+      "comparison": "exact outputs, statuses, schema error tag/kind, and missing-session error; schema diagnostic wording excluded",
+      "results": {
+        "ts": [
+          {
+            "name": "concurrent first session",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "concurrent second session",
+            "value": "second|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "deletion clears the snapshot before ID reuse",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          },
+          {
+            "name": "deletion leaves other sessions isolated",
+            "value": "second|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "empty map does not fall back to server environment",
+            "value": "unset|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "empty string is a present value",
+            "value": "|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "fork does not inherit the uploaded snapshot",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          },
+          {
+            "name": "generic shells preserve uploaded agent markers",
+            "value": "0|0||stale"
+          },
+          {
+            "name": "invalid payload 0",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 1",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 2",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 3",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 4",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 5",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 6",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 7",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 8",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 9",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid session ID",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Params"
+            }
+          },
+          {
+            "name": "location reload retains the snapshot",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "malformed JSON \"\"",
+            "value": {
+              "status": 400
+            }
+          },
+          {
+            "name": "malformed JSON \"{\"",
+            "value": {
+              "status": 400
+            }
+          },
+          {
+            "name": "missing session",
+            "value": {
+              "status": 404,
+              "body": {
+                "_tag": "SessionNotFoundError",
+                "sessionID": "ses_environment_missing",
+                "message": "Session not found: ses_environment_missing"
+              }
+            }
+          },
+          {
+            "name": "process restart does not persist uploaded environments",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          },
+          {
+            "name": "rejected uploads leave the previous snapshot intact",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "second upload replaces the previous snapshot",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "session shell uses the same snapshot",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "submitted variables affect the child and remove omitted inherited variables",
+            "value": "first|old|unset|xterm-256color|1"
+          },
+          {
+            "name": "unscoped shell still inherits server environment",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          },
+          {
+            "name": "unset session inherits server environment",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          }
+        ],
+        "rs": [
+          {
+            "name": "concurrent first session",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "concurrent second session",
+            "value": "second|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "deletion clears the snapshot before ID reuse",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          },
+          {
+            "name": "deletion leaves other sessions isolated",
+            "value": "second|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "empty map does not fall back to server environment",
+            "value": "unset|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "empty string is a present value",
+            "value": "|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "fork does not inherit the uploaded snapshot",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          },
+          {
+            "name": "generic shells preserve uploaded agent markers",
+            "value": "0|0||stale"
+          },
+          {
+            "name": "invalid payload 0",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 1",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 2",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 3",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 4",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 5",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 6",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 7",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 8",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid payload 9",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Payload"
+            }
+          },
+          {
+            "name": "invalid session ID",
+            "value": {
+              "status": 400,
+              "tag": "InvalidRequestError",
+              "kind": "Params"
+            }
+          },
+          {
+            "name": "location reload retains the snapshot",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "malformed JSON \"\"",
+            "value": {
+              "status": 400
+            }
+          },
+          {
+            "name": "malformed JSON \"{\"",
+            "value": {
+              "status": 400
+            }
+          },
+          {
+            "name": "missing session",
+            "value": {
+              "status": 404,
+              "body": {
+                "_tag": "SessionNotFoundError",
+                "sessionID": "ses_environment_missing",
+                "message": "Session not found: ses_environment_missing"
+              }
+            }
+          },
+          {
+            "name": "process restart does not persist uploaded environments",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          },
+          {
+            "name": "rejected uploads leave the previous snapshot intact",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "second upload replaces the previous snapshot",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "session shell uses the same snapshot",
+            "value": "replacement|unset|unset|xterm-256color|1"
+          },
+          {
+            "name": "submitted variables affect the child and remove omitted inherited variables",
+            "value": "first|old|unset|xterm-256color|1"
+          },
+          {
+            "name": "unscoped shell still inherits server environment",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          },
+          {
+            "name": "unset session inherits server environment",
+            "value": "unset|unset|server-only|xterm-256color|1"
+          }
+        ]
+      }
+    }
+  },
+  "logs": "/data/verification/session-environment",
+  "limits": "POSIX runtime verification. Schema diagnostic wording is not compared. Recursive session deletion remains unported. Full Rust parity remains incomplete; see packages/cli-rs/docs/port-status.md."
+}

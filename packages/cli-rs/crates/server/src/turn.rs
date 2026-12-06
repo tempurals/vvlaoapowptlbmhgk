@@ -315,6 +315,53 @@ mod tests {
     use super::*;
     use axum::response::IntoResponse;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_uses_the_uploaded_session_environment() {
+        let directory = std::env::temp_dir().join(opencode_core::session::id("bash-environment-test"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let app = crate::fixtures::test_app(&directory);
+        *app.shell_override.lock().unwrap() = Some("/bin/sh".to_string());
+        let session = opencode_core::Session::new(directory.to_string_lossy());
+        let session_id = session.id.clone();
+        app.store.create(session).await.unwrap();
+        let assistant = opencode_core::Message::assistant(json!({ "providerID": "test", "id": "test" }));
+        let message_id = assistant.id().to_string();
+        app.store.append(&session_id, assistant).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/api/session/{session_id}/environment", listener.local_addr().unwrap());
+        let router = crate::router(app.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let http = opencode_api::transport::client_builder().timeout(Duration::from_secs(10)).build().unwrap();
+        for (index, (variables, value, agent)) in [
+            (json!({ "OPENCODE_PARITY_ENV_VALUE": "agent-bash" }), "agent-bash", "opencode"),
+            (json!({ "OPENCODE_PARITY_ENV_VALUE": "agent-bash", "AGENT": "0", "OPENCODE": "0", "AI_AGENT": "", "OPENCODE_SESSION_ID": "stale" }), "agent-bash", "opencode"),
+            (json!({ "OPENCODE_PARITY_ENV_VALUE": "custom", "AI_AGENT": "custom-agent" }), "custom", "custom-agent"),
+            (json!({}), "unset", "opencode"),
+        ].into_iter().enumerate() {
+            let request = http.put(&endpoint).json(&json!({ "variables": variables }));
+            let response = opencode_api::transport::fetch(request).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+            let call = Call {
+                id: format!("environment-call-{index}"),
+                name: "bash".to_string(),
+                arguments: json!({ "command": "printf '%s|%s|%s|%s|%s' \"${OPENCODE_PARITY_ENV_VALUE-unset}\" \"${AGENT-unset}\" \"${OPENCODE-unset}\" \"${AI_AGENT-unset}\" \"${OPENCODE_SESSION_ID-unset}\"" }),
+            };
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_bash(&app, &session_id, &message_id, &call),
+            ).await.unwrap();
+            assert_eq!(outcome.error, None);
+            assert_eq!(outcome.output, format!("{value}|1|1|{agent}|{session_id}"));
+        }
+        server.abort();
+        for record in app.shells.lock().unwrap().values() {
+            let _ = std::fs::remove_file(&record.file);
+        }
+        drop(app);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[tokio::test]
     async fn failed_and_successful_tools_keep_their_status_in_provider_requests() {
         for protocol in ["anthropic", "bedrock"] {
@@ -429,6 +476,7 @@ async fn run_bash(app: &Arc<App>, session: &str, message: &str, call: &Call) -> 
         &app.directory,
         Some((seconds * 1000) as i64),
         json!({ "sessionID": session }),
+        true,
     )
     .await;
     let (id, info, done) = match started {

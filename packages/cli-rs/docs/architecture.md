@@ -65,6 +65,10 @@ In `crates/api/src`, `client.rs` holds the base URL, authentication, headers and
 `Transport` trait and its `reqwest` implementation; and `memory.rs` a transport that serves recorded responses and
 events, which tests use in place of a server.
 
+The server keeps uploaded session environments in memory. Shell children use a replacement snapshot, including
+an explicitly empty map, while sessions without an upload inherit the server environment. Agent bash adds the
+upstream agent markers. Deletion clears a session's snapshot; forks and server restarts do not inherit it.
+
 ### Events and sockets
 
 `events.rs` subscribes to `/api/event`. The stream must start with `server.connected`. A silent stream is replaced,

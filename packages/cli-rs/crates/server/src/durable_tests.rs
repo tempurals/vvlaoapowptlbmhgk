@@ -20,7 +20,9 @@ async fn finished_shells_and_their_output_survive_a_restart() {
     let app = crate::fixtures::test_app(&root);
     let cwd = root.to_string_lossy().into_owned();
     let (id, _, done) =
-        start_shell(&app, "printf durable-shell", &cwd, None, json!({ "sessionID": "ses_durable" })).await.unwrap();
+        start_shell(&app, "printf durable-shell", &cwd, None, json!({ "sessionID": "ses_durable" }), false)
+            .await
+            .unwrap();
     let exit = done.await.unwrap().expect("exit");
     assert_eq!(exit.status, "exited");
 
@@ -69,7 +71,8 @@ async fn a_running_shell_keeps_its_pid_across_a_restart_and_is_marked_killed_whe
     let root = directory("durable-running-shell-test");
     let app = crate::fixtures::test_app(&root);
     let cwd = root.to_string_lossy().into_owned();
-    let (id, _, _done) = start_shell(&app, "sleep 30", &cwd, None, json!({ "sessionID": "ses_live" })).await.unwrap();
+    let (id, _, _done) =
+        start_shell(&app, "sleep 30", &cwd, None, json!({ "sessionID": "ses_live" }), false).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
 
     let restarted = crate::fixtures::test_app(&root);

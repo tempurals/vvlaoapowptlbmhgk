@@ -111,6 +111,8 @@ type PendingPermission = (tokio::sync::oneshot::Sender<String>, String, Vec<Stri
 
 pub(crate) struct App {
     pub(crate) store: Store,
+    /// Replacement process environments, kept in memory independently of persisted session records.
+    pub(crate) session_environments: std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
     /// Reloadable: `POST /api/location/reload` replaces it from disk.
     pub(crate) config: std::sync::RwLock<opencode_core::Config>,
     /// Where the config is read from, for the reload.
@@ -493,6 +495,7 @@ fn main() -> std::io::Result<()> {
     let vault_socket = paths.data.join("pty-vault.sock");
     let app = Arc::new(App {
         store,
+        session_environments: std::sync::Mutex::new(HashMap::new()),
         config: std::sync::RwLock::new(config),
         config_directory: paths.config.clone(),
         project: std::sync::Mutex::new(None),
@@ -2184,6 +2187,7 @@ async fn session_update(State(app): State<Shared>, Path(id): Path<String>, body:
 async fn session_delete(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     match app.store.delete(&id).await {
         Ok(true) => {
+            app.session_environments.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&id);
             let _ = app.bus.send(opencode_core::event::session_deleted(&app.sequencer, &id));
             StatusCode::NO_CONTENT.into_response()
         }
@@ -2518,11 +2522,35 @@ async fn session_inbox(State(app): State<Shared>, Path(id): Path<String>) -> Jso
     Json(json!({ "data": data }))
 }
 
-/// A list endpoint whose reply is `{data: …}` only.
-/// `PUT /api/session/{id}/environment`: the client uploads the environment a prompt runs in before sending it. The
-/// port runs tools with the server's own environment, so the upload is accepted and dropped.
-async fn environment() -> StatusCode {
-    StatusCode::NO_CONTENT
+/// `PUT /api/session/{id}/environment`: replace the local shell environment for an existing session.
+async fn environment(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let invalid = |message: &str, kind: &str| {
+        (StatusCode::BAD_REQUEST, Json(json!({ "_tag": "InvalidRequestError", "kind": kind, "message": message })))
+            .into_response()
+    };
+    // Session.ID accepts strings starting with `ses`, including IDs supplied by clients.
+    if !id.starts_with("ses") {
+        return invalid("Expected a session ID starting with ses", "Params");
+    }
+    let variables = body.ok().and_then(|Json(input)| {
+        serde_json::from_value::<HashMap<String, String>>(input.get("variables")?.clone()).ok()
+    });
+    let Some(variables) = variables else {
+        return invalid("Expected variables to be a record of strings", "Payload");
+    };
+    if app.store.get(&id).await.is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "_tag": "SessionNotFoundError", "sessionID": id, "message": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    }
+    app.session_environments.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id, variables);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// `POST /api/session/{id}/interrupt`.
@@ -2786,7 +2814,7 @@ async fn shell_create(State(app): State<Shared>, body: Option<Json<Value>>) -> R
     let timeout = input.get("timeout").and_then(Value::as_i64).filter(|ms| *ms > 0);
     let metadata = input.get("metadata").cloned().unwrap_or_else(|| json!({}));
 
-    match start_shell(&app, command, &cwd, timeout, metadata).await {
+    match start_shell(&app, command, &cwd, timeout, metadata, false).await {
         Ok((_, info, _)) => Json(json!({ "location": { "directory": app.directory }, "data": info })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
     }
@@ -2806,6 +2834,7 @@ pub(crate) async fn start_shell(
     cwd: &str,
     timeout: Option<i64>,
     metadata: Value,
+    agent: bool,
 ) -> Result<(String, Value, tokio::task::JoinHandle<Option<ShellExit>>), String> {
     let id = opencode_core::session::id("sh");
     let directory = std::env::temp_dir().join("opencode").join("shells");
@@ -2814,7 +2843,26 @@ pub(crate) async fn start_shell(
     let log = std::fs::File::create(&file).map_err(|error| error.to_string())?;
     let errors = log.try_clone().map_err(|error| error.to_string())?;
     let shell = default_shell(app);
-    let child = tokio::process::Command::new(&shell)
+    let session = metadata.get("sessionID").and_then(Value::as_str).filter(|session| session.starts_with("ses"));
+    let mut variables = session.and_then(|session| {
+        app.session_environments.lock().unwrap_or_else(|poison| poison.into_inner()).get(session).cloned()
+    });
+    if agent {
+        let variables = variables.get_or_insert_with(|| std::env::vars().collect());
+        variables.insert("AGENT".into(), "1".into());
+        variables.insert("OPENCODE".into(), "1".into());
+        variables.insert("OPENCODE_SESSION_ID".into(), session.unwrap_or_default().into());
+        if variables.get("AI_AGENT").is_none_or(String::is_empty) {
+            variables.insert("AI_AGENT".into(), "opencode".into());
+        }
+    }
+    let mut process = tokio::process::Command::new(&shell);
+    if let Some(variables) = variables {
+        process.env_clear().envs(variables);
+    }
+    let child = process
+        .env("TERM", "xterm-256color")
+        .env("OPENCODE_TERMINAL", "1")
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
@@ -5472,7 +5520,7 @@ async fn session_shell(State(app): State<Shared>, Path(id): Path<String>, body: 
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "command is required" }))).into_response();
     };
     let directory = session_directory(&app, &id).await.unwrap_or_else(|| app.directory.clone());
-    let started = crate::start_shell(&app, command, &directory, None, json!({ "sessionID": id })).await;
+    let started = crate::start_shell(&app, command, &directory, None, json!({ "sessionID": id }), false).await;
     let (shell_id, info, done) = match started {
         Ok(started) => started,
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
@@ -9762,6 +9810,7 @@ pub(crate) mod fixtures {
         let (bus, _) = tokio::sync::broadcast::channel(512);
         Arc::new(App {
             store: Store::open(directory.join("sessions.db")).expect("store"),
+            session_environments: std::sync::Mutex::new(HashMap::new()),
             config: std::sync::RwLock::new(config),
             config_directory: directory.to_path_buf(),
             project: std::sync::Mutex::new(None),
@@ -9853,6 +9902,9 @@ mod pty_restart_tests;
 
 #[cfg(test)]
 mod durable_tests;
+
+#[cfg(test)]
+mod session_environment_tests;
 
 #[cfg(test)]
 mod workspace_snapshot_tests;
