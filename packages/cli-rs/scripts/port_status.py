@@ -61,7 +61,7 @@ lines = [
     f"**{done} / {len(endpoints)} generated endpoints have registered routes.**",
     "",
     "Checkboxes below measure route registration only, not functional or semantic completeness.",
-    "The server and agent core run in Rust and embed static skill/command text. A complete Rust-only CLI/TUI claim is not yet supported: optional TypeScript plugin hosts and delegated package-management, uninstall and remote-tunnel commands still depend on TypeScript. The TypeScript server is also used as a comparison oracle.",
+    "The server and agent core run in Rust and embed static skill/command text. Plugin removal edits server and TUI configuration natively. A complete Rust-only CLI/TUI claim is not yet supported: optional TypeScript plugin hosts and delegated plugin list/add/update/package-check, uninstall and remote-tunnel commands still depend on TypeScript. The TypeScript server is also used as a comparison oracle.",
     "The legacy `scripts/parity.py` compares filtered shapes, now rejects one-sided empty collections and labels empty fixtures; its counts are not proof of parity.",
     "`scripts/media_parity.py` uses identical isolated configuration and a mock provider, compares successful image responses and requests exactly, and checks structured error fields without requiring identical diagnostic wording.",
     "",

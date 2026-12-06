@@ -1,15 +1,15 @@
-//! Plugin subcommands: `types` and local script `check` run natively; package commands delegate to `opencode`.
-
 use std::path::Path;
 #[cfg(script)]
 use std::path::{Component, PathBuf};
 
 use opencode_local::cli_config::{self, CliConfig, Plugin};
+use opencode_local::jsonc::{self, Segment};
 use opencode_local::paths::Paths;
 use opencode_plugin::source::is_plugin;
 use opencode_service::delegate;
 use opencode_service::ts_command::TsCommand;
 use opencode_util::error;
+use serde_json::Value;
 
 use super::Context;
 use crate::args::{PluginArgs, PluginCommand};
@@ -25,6 +25,7 @@ pub fn run(_context: &Context, args: &PluginArgs) -> error::Result<()> {
             crate::telemetry::flush();
             add()
         }
+        Some(PluginCommand::Remove { package }) => remove(package),
         Some(_) => {
             crate::telemetry::flush();
             Err(delegate::forward().into())
@@ -200,6 +201,76 @@ fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn remove(spec: &str) -> error::Result<()> {
+    let paths = Paths::from_env()?;
+    let config_path = super::mcp::config_path(&paths.config);
+    let server = remove_plugin_config(&config_path, spec)?;
+
+    let config = CliConfig::new(&paths);
+    let info = config.get()?;
+    let tui = info.plugins.as_ref().is_some_and(|plugins| plugins.iter().any(|plugin| matches(plugin, spec)));
+    if tui {
+        config.update(|draft| {
+            if let Some(plugins) = draft.plugins.as_mut() {
+                plugins.retain(|plugin| !matches(plugin, spec));
+            }
+        })?;
+    }
+
+    let removed: Vec<String> =
+        [server.then(|| config_path.display().to_string()), tui.then(|| config.path().display().to_string())]
+            .into_iter()
+            .flatten()
+            .collect();
+    crate::output::print(&if removed.is_empty() {
+        format!("Plugin \"{spec}\" is not configured\n")
+    } else {
+        format!("Plugin \"{spec}\" removed from {}\n", removed.join(", "))
+    })
+}
+
+fn remove_plugin_config(config_path: &Path, spec: &str) -> error::Result<bool> {
+    let text = match std::fs::read_to_string(config_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let invalid = || error::Error::msg(format!("Invalid global configuration: {}", config_path.display()));
+    let value = jsonc::parse(&text).ok_or_else(invalid)?;
+    let object = value.as_object().ok_or_else(invalid)?;
+    let plugins = object.get("plugins");
+    if plugins.is_some_and(|plugins| !plugins.is_array()) {
+        return Err(error::Error::msg(format!("Invalid plugins configuration: {}", config_path.display())));
+    }
+    let Some(plugins) = plugins.and_then(Value::as_array) else { return Ok(false) };
+    if !plugins.iter().any(|entry| matches_value(entry, spec)) {
+        return Ok(false);
+    }
+    let kept = Value::Array(plugins.iter().filter(|entry| !matches_value(entry, spec)).cloned().collect());
+    let updated = jsonc::modify(&text, &[Segment::Key("plugins".into())], Some(&kept))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let body = if updated.ends_with('\n') { updated } else { updated + "\n" };
+    let mut temp = config_path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = std::path::PathBuf::from(temp);
+    opencode_util::busy::replace(config_path, &temp, &options, body.as_bytes())?;
+    Ok(true)
+}
+
+fn matches(plugin: &Plugin, spec: &str) -> bool {
+    match plugin {
+        Plugin::Name(name) => name == spec,
+        Plugin::Package { package, .. } => package == spec,
+    }
+}
+
+fn matches_value(entry: &Value, spec: &str) -> bool {
+    entry.as_str() == Some(spec) || entry.get("package").and_then(Value::as_str) == Some(spec)
 }
 
 /// Reports newly installed TUI plugins that this client cannot load.

@@ -1,0 +1,318 @@
+{
+  "upstream": "fc18f0a280e3dc94f1d183a05154d8f54cf2cd4f",
+  "environment": {
+    "host": "instabox",
+    "profile": "release",
+    "OPENCODE_RS_REQUIRE_TS": "1",
+    "OPENCODE_RS_REQUIRE_NATIVE_SERVER": "1"
+  },
+  "gates": {
+    "fmt": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "clippy": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "clippy",
+        "--release",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "deps": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-cli",
+        "--test",
+        "deps"
+      ],
+      "exit": 0,
+      "suites": 1,
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0
+    },
+    "workspace": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--workspace",
+        "--no-fail-fast"
+      ],
+      "exit": 0,
+      "suites": 59,
+      "passed": 2516,
+      "failed": 0,
+      "ignored": 29
+    },
+    "build": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-server",
+        "-p",
+        "opencode-cli",
+        "--bin",
+        "opencode-server",
+        "--bin",
+        "opencode-native"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "opencode-server": {
+      "sha256": "16c387b6a07632214b65e13f523bff10d05b52b6ca1d77167fa2da6db2a22d1e",
+      "bytes": 32923440
+    },
+    "opencode-native": {
+      "sha256": "0d831d65aa76558748aa4718a50263c7f2bcc894b4b725eb5254920a30c949b6",
+      "bytes": 145523216
+    }
+  },
+  "parity": {
+    "parity": {
+      "command": [
+        "python3",
+        "scripts/parity.py"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "session.message                      200   200  ok",
+        "session.context                      200   200  ok",
+        "session.diff                         200   200  ok",
+        "session.form                         200   200  ok",
+        "session.inbox                        200   200  ok",
+        "session.permission                   200   200  ok"
+      ]
+    },
+    "media-parity": {
+      "command": [
+        "python3",
+        "scripts/media_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/plugin-remove"
+      ],
+      "exit": 0,
+      "passes": 12,
+      "tail": [
+        "unknown-variant              rust=400 ts=400 PASS",
+        "zero-count                   rust=400 ts=400 PASS",
+        "invalid-aspect               rust=400 ts=400 PASS",
+        "rate-limit                   rust=502 ts=502 PASS",
+        "empty-provider-result        rust=502 ts=502 PASS",
+        "12/12 controlled image cases passed; success bodies and provider requests compared exactly"
+      ]
+    },
+    "image-protocol-parity": {
+      "command": [
+        "python3",
+        "scripts/image_protocol_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/plugin-remove"
+      ],
+      "exit": 0,
+      "passes": 22,
+      "tail": [
+        "minimax-images       rust=400 ts=400 fields=same PASS",
+        "minimax-aspect       rust=400 ts=400 fields=same PASS",
+        "cloudflare-n         rust=400 ts=400 fields=same PASS",
+        "google-filtered      rust=502 ts=502 fields=same PASS",
+        "minimax-filtered     rust=502 ts=502 fields=same PASS",
+        "alibaba-empty        rust=502 ts=502 fields=same PASS"
+      ]
+    },
+    "video-parity": {
+      "command": [
+        "python3",
+        "scripts/video_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/plugin-remove"
+      ],
+      "exit": 0,
+      "passes": 7,
+      "tail": [
+        "xai              rust=200 ts=200 submit=same polls=same PASS",
+        "openrouter       rust=200 ts=200 submit=same polls=same PASS",
+        "minimax-h3       rust=200 ts=200 submit=same polls=same PASS",
+        "minimax-hailuo   rust=200 ts=200 submit=same polls=same PASS",
+        "google           rust=200 ts=200 submit=same polls=same PASS",
+        "seedance         rust=200 ts=200 submit=same polls=same PASS"
+      ]
+    },
+    "http-policy-parity": {
+      "command": [
+        "python3",
+        "/data/verification/plugin-remove/http_policy_parity.py"
+      ],
+      "exit": 0,
+      "passes": 14,
+      "tail": [
+        "preflight                    rust=204 ts=204 PASS",
+        "foreign-preflight            rust=204 ts=204 PASS",
+        "terminal-token-preflight     rust=204 ts=204 PASS",
+        "terminal-token-header        rust=403 ts=403 PASS",
+        "terminal-token-origin        rust=403 ts=403 PASS",
+        "mcp-token-origin             rust=403 ts=403 PASS"
+      ]
+    },
+    "custom-cors": {
+      "command": [
+        "python3",
+        "/data/verification/plugin-remove/custom_cors_check.py"
+      ],
+      "exit": 0,
+      "passes": 2,
+      "tail": [
+        "stdio custom origin allowed, reflected, and authenticated PASS",
+        "service custom origin allowed, reflected, and authenticated PASS"
+      ]
+    },
+    "python-tests": {
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts",
+        "-p",
+        "test_*.py"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "....",
+        "----------------------------------------------------------------------",
+        "Ran 4 tests in 0.000s",
+        "",
+        "OK"
+      ]
+    },
+    "core-benchmarks": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-core",
+        "--",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "   Doc-tests opencode_core",
+        "",
+        "running 0 tests",
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        ""
+      ]
+    }
+  },
+  "regression": {
+    "test": "opencode-cli --test plugin_config",
+    "before_exit": 101,
+    "after_exit": 0,
+    "typescript_binary": "nonexistent"
+  },
+  "cli_oracle": [
+    {
+      "case": "missing",
+      "exit": 0
+    },
+    {
+      "case": "unconfigured",
+      "exit": 0
+    },
+    {
+      "case": "both",
+      "exit": 0
+    },
+    {
+      "case": "jsonc",
+      "exit": 0
+    },
+    {
+      "case": "nested-jsonc",
+      "exit": 0
+    },
+    {
+      "case": "precedence",
+      "exit": 0
+    },
+    {
+      "case": "tui-only",
+      "exit": 0
+    },
+    {
+      "case": "overlay",
+      "exit": 0
+    },
+    {
+      "case": "invalid-cli",
+      "exit": 0
+    }
+  ],
+  "logs": "/data/verification/plugin-remove",
+  "limits": "Full Rust parity remains incomplete; see packages/cli-rs/docs/port-status.md."
+}

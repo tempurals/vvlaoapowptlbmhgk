@@ -666,8 +666,6 @@ pub enum Command {
     Serve(ServeArgs),
 }
 
-// `upgrade`, `uninstall`, `plugin`, and `serve` run the TypeScript CLI with the process arguments, which parses
-// them again.
 #[derive(Debug)]
 pub struct UpgradeArgs;
 
@@ -798,7 +796,7 @@ pub enum PluginCommand {
     Add,
     Check { target: Option<String> },
     Update,
-    Remove,
+    Remove { package: String },
     Types { dir: Option<String> },
 }
 
@@ -1069,7 +1067,7 @@ fn command(path: &[&str], v: &mut Values) -> Option<Command> {
                 ["check"] => Some(PluginCommand::Check { target: v.string("target") }),
                 ["update"] => Some(PluginCommand::Update),
                 ["types"] => Some(PluginCommand::Types { dir: v.string("dir") }),
-                _ => Some(PluginCommand::Remove),
+                _ => Some(PluginCommand::Remove { package: v.text("package") }),
             },
         }),
         ["models"] => Command::Models,

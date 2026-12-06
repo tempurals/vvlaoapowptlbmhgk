@@ -119,7 +119,7 @@ fn add(args: &McpAddArgs) -> error::Result<()> {
 }
 
 /// `resolveConfigPath`: the first config file that exists, else `opencode.json` in `directory`.
-fn config_path(directory: &Path) -> PathBuf {
+pub(super) fn config_path(directory: &Path) -> PathBuf {
     let candidates = [
         directory.join("opencode.json"),
         directory.join("opencode.jsonc"),
