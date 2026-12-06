@@ -864,7 +864,7 @@ fn router(app: Shared) -> Router {
         .route("/api/worktree", get(worktree_list).post(worktree_create).delete(worktree_remove))
         .route("/api/worktree/refresh", axum::routing::post(worktree_refresh))
         .route("/api/command", get(command_list))
-        .route("/api/form", get(located_list))
+        .route("/api/form", get(form_list))
         .route("/api/mcp", get(mcp_list))
         .route("/api/mcp/resource", get(mcp_resources))
         .route("/api/experimental/mcp/{server}", axum::routing::put(mcp_add).delete(mcp_remove))
@@ -5867,11 +5867,39 @@ async fn session_context(State(app): State<Shared>, Path(id): Path<String>) -> R
     Json(json!({ "data": data })).into_response()
 }
 
-/// The `FormInfo` of a stored form document (its `state` stays inside).
+/// The public `FormInfo` of a stored form document.
 fn form_info(doc: &Value) -> Value {
     let mut info = doc.clone();
-    info.as_object_mut().map(|object| object.remove("state"));
+    if let Some(object) = info.as_object_mut() {
+        object.remove("state");
+        object.remove("_directory");
+    }
     info
+}
+
+/// `GET /api/form`: all pending forms at the requested location, including global forms.
+async fn form_list(State(app): State<Shared>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let directory = query_directory(&query).unwrap_or_else(|| app.directory.clone());
+    let forms: Vec<Value> = app
+        .forms
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .filter(|doc| doc["state"]["status"] == json!("pending"))
+        .cloned()
+        .collect();
+    let mut data = Vec::new();
+    for doc in forms {
+        let owner_directory = match doc["sessionID"].as_str() {
+            Some("global") => Some(doc["_directory"].as_str().unwrap_or(&app.directory).to_string()),
+            Some(session) => session_directory(&app, session).await,
+            None => None,
+        };
+        if owner_directory.as_deref() == Some(directory.as_str()) {
+            data.push(form_info(&doc));
+        }
+    }
+    Json(json!({ "location": { "directory": directory }, "data": data }))
 }
 
 /// `SessionFormListOutput`: the forms of one session.
@@ -5882,6 +5910,7 @@ async fn session_forms(State(app): State<Shared>, Path(session): Path<String>) -
         .unwrap_or_else(|poison| poison.into_inner())
         .values()
         .filter(|doc| doc["sessionID"] == json!(session))
+        .filter(|doc| doc["state"]["status"] == json!("pending"))
         .map(form_info)
         .collect();
     Json(json!({ "data": data }))
@@ -5891,6 +5920,7 @@ async fn session_forms(State(app): State<Shared>, Path(session): Path<String>) -
 async fn session_form_create(
     State(app): State<Shared>,
     Path(session): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     body: Option<Json<Value>>,
 ) -> Response {
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
@@ -5914,6 +5944,11 @@ async fn session_form_create(
     });
     let mut doc = info.clone();
     doc["state"] = json!({ "status": "pending" });
+    if session == "global"
+        && let Some(directory) = query_directory(&query)
+    {
+        doc["_directory"] = json!(directory);
+    }
     app.forms.lock().unwrap_or_else(|poison| poison.into_inner()).insert(id, doc);
     let _ = app.bus.send(opencode_core::event::form_created(&app.sequencer, &session, &info));
     Json(json!({ "data": info })).into_response()
@@ -5923,7 +5958,10 @@ async fn session_form_create(
 async fn session_form_get(State(app): State<Shared>, Path((_session, form)): Path<(String, String)>) -> Response {
     let doc = app.forms.lock().unwrap_or_else(|poison| poison.into_inner()).get(&form).cloned();
     match doc {
-        Some(doc) => Json(json!({ "data": doc })).into_response(),
+        Some(mut doc) => {
+            doc.as_object_mut().map(|object| object.remove("_directory"));
+            Json(json!({ "data": doc })).into_response()
+        }
         None => not_found("form"),
     }
 }
@@ -5950,12 +5988,15 @@ async fn session_form_reply(
 async fn session_form_cancel(
     State(app): State<Shared>,
     Path((session, form)): Path<(String, String)>,
-    body: Option<Json<Value>>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let mut forms = app.forms.lock().unwrap_or_else(|poison| poison.into_inner());
     let Some(doc) = forms.get_mut(&form) else { return not_found("form") };
-    doc["state"] = json!({ "status": "cancelled", "message": input.get("message") });
+    let mut state = json!({ "status": "cancelled" });
+    if let Some(message) = query.get("message") {
+        state["message"] = json!(message);
+    }
+    doc["state"] = state;
     drop(forms);
     let _ = app.bus.send(opencode_core::event::form_cancelled(&app.sequencer, &session, &form));
     StatusCode::NO_CONTENT.into_response()
@@ -11223,6 +11264,195 @@ mod semantic_parity {
     use super::*;
     use crate::fixtures::test_app_with;
     use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_forms_are_location_scoped_and_settled_details_survive() {
+        let root = std::env::temp_dir().join(format!("opencode-pending-forms-{}", opencode_core::session::id("p")));
+        let directory = root.join("here");
+        let other = root.join("other");
+        let empty = root.join("empty");
+        for path in [&directory, &other, &empty] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let app = test_app_with(&directory, opencode_core::Config::default());
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::router(app)).await;
+        });
+        let http =
+            opencode_api::transport::client_builder().timeout(std::time::Duration::from_secs(10)).build().unwrap();
+        let directory = directory.to_str().unwrap();
+        let other = other.to_str().unwrap();
+        let empty = empty.to_str().unwrap();
+
+        for (id, location) in [("ses_forms_here", directory), ("ses_forms_other", other)] {
+            let created: Value = opencode_api::transport::fetch(
+                http.post(format!("{base}/api/session"))
+                    .json(&json!({ "id": id, "location": { "directory": location } })),
+            )
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            assert_eq!(created["data"]["id"], json!(id));
+        }
+
+        for (id, owner) in [
+            ("frm_here", "ses_forms_here"),
+            ("frm_other", "ses_forms_other"),
+            ("frm_global", "global"),
+            ("frm_global_other", "global"),
+            ("frm_answered", "ses_forms_here"),
+            ("frm_cancelled", "ses_forms_here"),
+            ("frm_global_answered", "global"),
+            ("frm_global_cancelled", "global"),
+        ] {
+            let mut url = opencode_api_types::js::parse_url(&format!("{base}/api/session/{owner}/form")).unwrap();
+            if id == "frm_global_other" {
+                url.query_pairs_mut().append_pair("location[directory]", other);
+            }
+            let created: Value = opencode_api::transport::fetch(http.post(url).json(&json!({
+                "id": id,
+                "title": id,
+                "metadata": { "kind": "question" },
+                "fields": [{ "key": "answer", "type": "string", "required": true }],
+            })))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            assert_eq!(created["data"]["id"], json!(id));
+            assert!(created["data"].get("state").is_none());
+            assert!(created["data"].get("_directory").is_none());
+        }
+
+        for (owner, id, status) in [
+            ("ses_forms_here", "frm_answered", "answered"),
+            ("ses_forms_here", "frm_cancelled", "cancelled"),
+            ("global", "frm_global_answered", "answered"),
+            ("global", "frm_global_cancelled", "cancelled"),
+        ] {
+            let request = if status == "answered" {
+                http.post(format!("{base}/api/session/{owner}/form/{id}/reply"))
+                    .json(&json!({ "answer": { "answer": "yes" } }))
+            } else {
+                let mut url =
+                    opencode_api_types::js::parse_url(&format!("{base}/api/session/{owner}/form/{id}")).unwrap();
+                if owner == "global" {
+                    url.query_pairs_mut().append_pair("message", "not needed");
+                }
+                http.delete(url).header("content-type", "application/json")
+            };
+            assert_eq!(
+                opencode_api::transport::fetch(request).await.unwrap().status(),
+                reqwest::StatusCode::NO_CONTENT
+            );
+            let detail: Value =
+                opencode_api::transport::fetch(http.get(format!("{base}/api/session/{owner}/form/{id}")))
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+            assert_eq!(detail["data"]["state"]["status"], json!(status));
+            if status == "answered" {
+                assert_eq!(detail["data"]["state"]["answer"], json!({ "answer": "yes" }));
+            } else if owner == "global" {
+                assert_eq!(detail["data"]["state"], json!({ "status": "cancelled", "message": "not needed" }));
+            } else {
+                assert_eq!(detail["data"]["state"], json!({ "status": "cancelled" }));
+            }
+            assert!(detail["data"].get("_directory").is_none());
+        }
+
+        for (query, location, mut expected) in [
+            (None, directory, vec!["frm_global", "frm_here"]),
+            (Some(("location[directory]", directory)), directory, vec!["frm_global", "frm_here"]),
+            (Some(("location[directory]", other)), other, vec!["frm_global_other", "frm_other"]),
+            (Some(("location", other)), other, vec!["frm_global_other", "frm_other"]),
+            (Some(("location[directory]", empty)), empty, vec![]),
+        ] {
+            let mut url = opencode_api_types::js::parse_url(&format!("{base}/api/form")).unwrap();
+            if let Some((key, value)) = query {
+                url.query_pairs_mut().append_pair(key, value);
+            }
+            let listed: Value = opencode_api::transport::fetch(http.get(url))
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(listed["location"]["directory"], json!(location));
+            let mut ids: Vec<_> = listed["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|form| {
+                    assert!(form.get("state").is_none());
+                    assert!(form.get("_directory").is_none());
+                    assert_eq!(form["metadata"], json!({ "kind": "question" }));
+                    assert_eq!(form["fields"], json!([{ "key": "answer", "type": "string", "required": true }]));
+                    form["id"].as_str().unwrap()
+                })
+                .collect();
+            ids.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(ids, expected, "pending forms at {location}");
+        }
+
+        for (owner, mut expected) in [("ses_forms_here", vec!["frm_here"]), ("ses_forms_other", vec!["frm_other"])] {
+            let listed: Value = opencode_api::transport::fetch(http.get(format!("{base}/api/session/{owner}/form")))
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut ids: Vec<_> = listed["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|form| {
+                    assert!(form.get("state").is_none());
+                    assert!(form.get("_directory").is_none());
+                    form["id"].as_str().unwrap()
+                })
+                .collect();
+            ids.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(ids, expected, "pending forms for {owner}");
+        }
+
+        let mut url =
+            opencode_api_types::js::parse_url(&format!("{base}/api/session/global/form/frm_global_other")).unwrap();
+        url.query_pairs_mut().append_pair("location[directory]", other);
+        let detail: Value = opencode_api::transport::fetch(http.get(url))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["data"]["state"]["status"], json!("pending"));
+        assert!(detail["data"].get("_directory").is_none());
+
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn semantic_parity_across_sessions_fs_permissions_forms_credentials_artifacts_and_spaces() {
