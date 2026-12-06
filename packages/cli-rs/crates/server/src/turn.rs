@@ -260,11 +260,18 @@ pub async fn run(
                 }
             }
 
-            messages.push(json!({
+            let mut result = json!({
                 "role": "tool",
                 "tool_call_id": call.id,
                 "content": if outcome.output.is_empty() { outcome.error.clone().unwrap_or_default() } else { outcome.output },
-            }));
+            });
+            if matches!(
+                provider::kind_for(&provider, &model),
+                provider::Kind::Anthropic | provider::Kind::AzureAnthropic | provider::Kind::BedrockConverse
+            ) {
+                result["is_error"] = json!(outcome.error.is_some());
+            }
+            messages.push(result);
         }
 
         if streamed.interrupted {
@@ -300,6 +307,112 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or_default()
+}
+
+#[allow(clippy::items_after_test_module)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    #[tokio::test]
+    async fn failed_and_successful_tools_keep_their_status_in_provider_requests() {
+        for protocol in ["anthropic", "bedrock"] {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let captured = requests.clone();
+            let endpoint = if protocol == "bedrock" { "/model/test/converse-stream" } else { "/messages" };
+            let router = axum::Router::new().route(endpoint, axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    let first = {
+                        let mut requests = captured.lock().unwrap();
+                        requests.push(request);
+                        requests.len() == 1
+                    };
+                    let calls = [
+                        ("t1", json!({ "path": "missing.txt" })),
+                        ("t2", json!({ "path": "present.txt" })),
+                    ];
+                    if protocol == "bedrock" {
+                        let mut bytes = Vec::new();
+                        let mut frame = |kind: &str, payload: Value| {
+                            bytes.extend(opencode_core::bedrock::frame(
+                                &[(":message-type", "event"), (":event-type", kind)],
+                                &serde_json::to_vec(&payload).unwrap(),
+                            ));
+                        };
+                        if first {
+                            for (index, (id, input)) in calls.iter().enumerate() {
+                                frame("contentBlockStart", json!({ "contentBlockIndex": index, "start": { "toolUse": { "toolUseId": id, "name": "read" } } }));
+                                frame("contentBlockDelta", json!({ "contentBlockIndex": index, "delta": { "toolUse": { "input": input.to_string() } } }));
+                            }
+                        }
+                        frame("messageStop", json!({ "stopReason": if first { "tool_use" } else { "end_turn" } }));
+                        ([(axum::http::header::CONTENT_TYPE, "application/vnd.amazon.eventstream")], bytes).into_response()
+                    } else {
+                        let mut events = Vec::new();
+                        if first {
+                            for (index, (id, input)) in calls.iter().enumerate() {
+                                events.push(json!({ "type": "content_block_start", "index": index, "content_block": { "type": "tool_use", "id": id, "name": "read" } }));
+                                events.push(json!({ "type": "content_block_delta", "index": index, "delta": { "type": "input_json_delta", "partial_json": input.to_string() } }));
+                            }
+                        }
+                        events.push(json!({ "type": "message_stop" }));
+                        let body = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+                        ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+                    }
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let directory = std::env::temp_dir().join(opencode_core::session::id("tool-status-test"));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("present.txt"), "tool success marker").unwrap();
+            let config = opencode_core::Config::from_value(&json!({ "providers": { "test": {
+                "package": format!("@opencode/ai/providers/{protocol}"),
+                "settings": { "baseURL": base, "apiKey": "fixture" },
+                "models": { "test": {} }
+            } } }));
+            let (provider, model) = config.default_model().unwrap();
+            let (provider, model) = (provider.clone(), model.clone());
+            let app = crate::fixtures::test_app_with(&directory, config);
+            let session = opencode_core::Session::new(directory.to_string_lossy());
+            let session_id = session.id.clone();
+            app.store.create(session).await.unwrap();
+            app.store.append(&session_id, opencode_core::Message::user("read both files")).await.unwrap();
+            let assistant = opencode_core::Message::assistant(json!({ "providerID": "test", "id": "test" }));
+            let message_id = assistant.id().to_string();
+            app.store.append(&session_id, assistant).await.unwrap();
+            let (_cancel, receiver) = tokio::sync::watch::channel(false);
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                run(app.clone(), session_id, provider, model, receiver, message_id),
+            )
+            .await
+            .unwrap();
+            {
+                let requests = requests.lock().unwrap();
+                assert_eq!(requests.len(), 2, "{protocol}: {requests:?}");
+                let blocks = &requests[1]["messages"][2]["content"];
+                assert_eq!(blocks.as_array().unwrap().len(), 2, "{protocol}: {blocks}");
+                if protocol == "bedrock" {
+                    assert_eq!(blocks[0]["toolResult"]["status"], "error");
+                    assert_eq!(blocks[1]["toolResult"]["status"], "success");
+                    assert!(
+                        blocks[1]["toolResult"]["content"][0]["text"].as_str().unwrap().contains("tool success marker")
+                    );
+                } else {
+                    assert_eq!(blocks[0]["is_error"], true);
+                    assert!(blocks[1].get("is_error").is_none());
+                    assert!(blocks[1]["content"].as_str().unwrap().contains("tool success marker"));
+                }
+            }
+            server.abort();
+            drop(app);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
 }
 
 /// Runs a `bash` call through the shell manager, so the transcript's shell message and the tool view stream the same

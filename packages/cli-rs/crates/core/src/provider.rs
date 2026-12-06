@@ -737,11 +737,14 @@ fn anthropic_messages(messages: &[Value]) -> (Option<Value>, Vec<Value>) {
                 }
             }
             "tool" => {
-                let block = json!({
+                let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": message["tool_call_id"].as_str().unwrap_or_default(),
                     "content": message["content"].as_str().unwrap_or_default(),
                 });
+                if message["is_error"] == true {
+                    block["is_error"] = json!(true);
+                }
                 let merge = matches!(out.last(), Some(last)
                     if last["role"] == "user"
                         && last["content"].as_array().map(|blocks| blocks.iter().all(|block| block["type"] == "tool_result")).unwrap_or(false));

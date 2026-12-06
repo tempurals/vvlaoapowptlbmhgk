@@ -78,7 +78,7 @@ pub fn body(model: &Model, messages: &[Value], tools: Option<&Value>) -> Value {
                         "toolResult": {
                             "toolUseId": message["tool_call_id"].as_str().unwrap_or_default(),
                             "content": [{ "text": text }],
-                            "status": "success",
+                            "status": if message["is_error"] == true { "error" } else { "success" },
                         }
                     })
                 };
