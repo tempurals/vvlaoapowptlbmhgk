@@ -133,12 +133,16 @@ async fn a_running_terminal_survives_a_server_restart() {
             .unwrap();
     assert!(snapshot["data"]["text"].as_str().unwrap().contains("before"));
 
-    let token: Value = opencode_api::transport::fetch(http.post(format!("{base}/api/pty/{id}/connect-token")))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let token: Value = opencode_api::transport::fetch(
+        http.post(format!("{base}/api/pty/{id}/connect-token")).header("x-opencode-ticket", "1"),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
     let ticket = token["data"]["ticket"].as_str().unwrap();
     let (mut socket, _) =
         tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/api/pty/{id}/connect?ticket={ticket}"))

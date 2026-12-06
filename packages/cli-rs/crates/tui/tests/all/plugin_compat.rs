@@ -1962,11 +1962,7 @@ fn keys_typed_as_a_dialog_opens_go_to_its_field() {
     let ahead = || calls(&log).into_iter().filter_map(|call| call.get("ahead").cloned()).collect::<Vec<_>>();
     pipe.harness.app.press("f2");
     pipe.harness.app.type_text("ab");
-    // The probe plugin opens its dialog from Bun; a loaded workspace run can keep it past five seconds.
-    pipe.harness.app.wait_until(Duration::from_secs(15), || {
-        pipe.settle();
-        ahead().last() == Some(&json!("ab"))
-    });
+    pipe.until("the opening dialog heard ab", || ahead().last() == Some(&json!("ab")));
     assert_eq!(ahead().last(), Some(&json!("ab")), "{:?}", ahead());
     pipe.harness.tui.dialogs.clear();
     pipe.settle();
@@ -1977,10 +1973,7 @@ fn keys_typed_as_a_dialog_opens_go_to_its_field() {
     // turn of a settle is a millisecond of the app's clock).
     pipe.harness.app.press("f3");
     pipe.harness.app.type_text("x");
-    pipe.harness.app.wait_until(Duration::from_secs(15), || {
-        pipe.settle();
-        pipe.harness.app.text().contains("Plain dialog")
-    });
+    pipe.until("the plain dialog drew", || pipe.harness.app.text().contains("Plain dialog"));
     let screen = pipe.harness.app.text();
     assert!(screen.contains("Plain dialog"), "{screen}");
     assert!(!pipe.scripts().holds_input(), "the keys wait for a dialog with nothing to focus");

@@ -45,10 +45,6 @@ pub fn body(model: &Model, messages: &[Value], tools: Option<&Value>) -> Value {
     let mut out: Vec<Value> = Vec::new();
     for message in messages {
         match message["role"].as_str().unwrap_or_default() {
-            "user" => {
-                let text = message["content"].as_str().unwrap_or_default();
-                out.push(json!({ "role": "user", "content": [{ "text": text }] }));
-            }
             "assistant" => {
                 let mut content: Vec<Value> = Vec::new();
                 if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
@@ -72,21 +68,23 @@ pub fn body(model: &Model, messages: &[Value], tools: Option<&Value>) -> Value {
                     out.push(json!({ "role": "assistant", "content": content }));
                 }
             }
-            "tool" => {
-                let block = json!({
-                    "toolResult": {
-                        "toolUseId": message["tool_call_id"].as_str().unwrap_or_default(),
-                        "content": [{ "text": message["content"].as_str().unwrap_or_default() }],
-                        "status": "success",
-                    }
-                });
-                let merge = matches!(out.last(), Some(last)
-                    if last["role"] == "user"
-                        && last["content"].as_array().map(|blocks| blocks.iter().all(|block| block.get("toolResult").is_some())).unwrap_or(false));
-                if merge {
-                    if let Some(blocks) = out.last_mut().and_then(|last| last["content"].as_array_mut()) {
-                        blocks.push(block);
-                    }
+            "user" | "tool" => {
+                let text = message["content"].as_str().unwrap_or_default();
+                let block = if message["role"] == "user" {
+                    json!({ "text": text })
+                } else {
+                    json!({
+                        "toolResult": {
+                            "toolUseId": message["tool_call_id"].as_str().unwrap_or_default(),
+                            "content": [{ "text": text }],
+                            "status": "success",
+                        }
+                    })
+                };
+                if let Some(blocks) =
+                    out.last_mut().filter(|last| last["role"] == "user").and_then(|last| last["content"].as_array_mut())
+                {
+                    blocks.push(block);
                 } else {
                     out.push(json!({ "role": "user", "content": [block] }));
                 }
@@ -373,6 +371,39 @@ mod tests {
         assert_eq!(body["inferenceConfig"]["maxTokens"], 4_096);
         assert_eq!(body["toolConfig"]["tools"][0]["toolSpec"]["name"], "read");
         assert_eq!(body["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]["type"], "object");
+    }
+
+    #[test]
+    fn adjacent_user_and_tool_results_keep_their_order_in_one_message() {
+        let messages = [
+            json!({ "role": "user", "content": "first" }),
+            json!({ "role": "user", "content": "second" }),
+            json!({ "role": "assistant", "content": "checking", "tool_calls": [
+                { "id": "t1", "function": { "name": "read", "arguments": "{}" } },
+                { "id": "t2", "function": { "name": "list", "arguments": "{}" } }
+            ] }),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": "file" }),
+            json!({ "role": "tool", "tool_call_id": "t2", "content": "directory" }),
+            json!({ "role": "user", "content": "also check this" }),
+        ];
+        let request = body(&model(), &messages, None);
+        assert_eq!(request["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            request["messages"][0],
+            json!({
+                "role": "user", "content": [{ "text": "first" }, { "text": "second" }],
+            })
+        );
+        assert_eq!(
+            request["messages"][2],
+            json!({
+                "role": "user", "content": [
+                    { "toolResult": { "toolUseId": "t1", "content": [{ "text": "file" }], "status": "success" } },
+                    { "toolResult": { "toolUseId": "t2", "content": [{ "text": "directory" }], "status": "success" } },
+                    { "text": "also check this" },
+                ],
+            })
+        );
     }
 
     #[test]
