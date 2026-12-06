@@ -52,10 +52,11 @@ pub fn body(model: &Model, messages: &[Value], tools: Option<&Value>) -> Value {
                 }
                 let calls = message.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
                 for call in calls {
-                    let input = call["function"]["arguments"]
+                    let mut input = call["function"]["arguments"]
                         .as_str()
                         .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
                         .unwrap_or_else(|| json!({}));
+                    remove_empty_input_keys(&mut input);
                     content.push(json!({
                         "toolUse": {
                             "toolUseId": call["id"].as_str().unwrap_or_default(),
@@ -103,6 +104,17 @@ pub fn body(model: &Model, messages: &[Value], tools: Option<&Value>) -> Value {
         request["toolConfig"] = declarations;
     }
     request
+}
+
+fn remove_empty_input_keys(input: &mut Value) {
+    match input {
+        Value::Object(fields) => {
+            fields.remove("");
+            fields.values_mut().for_each(remove_empty_input_keys);
+        }
+        Value::Array(items) => items.iter_mut().for_each(remove_empty_input_keys),
+        _ => {}
+    }
 }
 
 /// Converse's `toolConfig`, from the OpenAI-shaped tool definitions this port keeps.
@@ -404,6 +416,42 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[test]
+    fn outbound_tool_inputs_drop_empty_keys_recursively_without_changing_history() {
+        let input = json!({
+            "path": "file.ts",
+            "edits": [
+                { "oldText": "a", "newText": "b", "": "" }, null, true, 7, "text",
+                ["kept", { "": false, "nested": { "": null, "value": "ok" } }]
+            ],
+            "nested": { "": "drop", "empty": {}, "onlyEmpty": { "": 1 } },
+            " ": "preserve whitespace key",
+            "": "drop"
+        });
+        let messages = [json!({ "role": "assistant", "tool_calls": [
+            { "id": "tool_1", "function": { "name": "edit", "arguments": input.to_string() } },
+            { "id": "tool_empty_key", "function": { "name": "first", "arguments": "{\"\":{\"value\":true}}" } },
+            { "id": "tool_empty_object", "function": { "name": "second", "arguments": "{}" } }
+        ] })];
+        let original = messages.clone();
+        let request = body(&model(), &messages, None);
+        assert_eq!(
+            request["messages"][0]["content"][0]["toolUse"]["input"],
+            json!({
+                "path": "file.ts",
+                "edits": [
+                    { "oldText": "a", "newText": "b" }, null, true, 7, "text",
+                    ["kept", { "nested": { "value": "ok" } }]
+                ],
+                "nested": { "empty": {}, "onlyEmpty": {} },
+                " ": "preserve whitespace key"
+            })
+        );
+        assert_eq!(request["messages"][0]["content"][1]["toolUse"]["input"], json!({}));
+        assert_eq!(request["messages"][0]["content"][2]["toolUse"]["input"], json!({}));
+        assert_eq!(messages, original);
     }
 
     #[test]
