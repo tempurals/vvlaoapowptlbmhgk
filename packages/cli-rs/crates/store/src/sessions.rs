@@ -185,6 +185,9 @@ impl Session {
     /// Marks a potential gap at the end of the current transcript: items already here stay anchored, while later
     /// live events sit past the gap until the next head read closes it.
     pub(crate) fn seal_anchor(&mut self) {
+        if let Some(read) = &mut self.head_read {
+            read.invalidate();
+        }
         if self.anchored == Anchor::Live {
             self.anchored = Anchor::Prefix(self.transcript.as_ref().map_or(0, |transcript| transcript.items().len()));
         }
@@ -646,6 +649,11 @@ impl State {
             return;
         }
         let id = from_event(&event.id);
+        if event.durable.aggregate_id == data.session_id.as_str()
+            && !self.accept_message(&data.session_id, id.as_str(), effects)
+        {
+            return;
+        }
         let row = SessionMessageModelSelected {
             id: id.clone(),
             r#type: tag::ModelSwitched,

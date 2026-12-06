@@ -100,7 +100,7 @@ async fn the_event_stream_follows_a_service_that_crashed_and_was_replaced() {
     let file = paths.state.join("service-oc-x.json");
     std::fs::write(&file, format!(r#"{{"url":"http://127.0.0.1:{OLD}","pid":9,"password":"old"}}"#)).unwrap();
     // The contender registers the replacement under its own pid.
-    let program = dir.path().join("opencode-ts");
+    let program = dir.path().join("opencode-server");
     write_script(
         &program,
         &format!(
@@ -114,7 +114,7 @@ async fn the_event_stream_follows_a_service_that_crashed_and_was_replaced() {
         streams: Mutex::new(Vec::new()),
     });
     let env = Env {
-        ts_bin: Some(program.to_string_lossy().into_owned()),
+        server_bin: Some(program.to_string_lossy().into_owned()),
         channel: Some("oc-x".to_owned()),
         ..Env::default()
     };

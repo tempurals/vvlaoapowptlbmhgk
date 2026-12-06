@@ -37,7 +37,7 @@ impl Eq for Server {}
 #[error("{0}")]
 pub struct Error(pub String);
 
-/// Starts `command` (program first, `TsCommand::standalone`) in `cwd` and waits for its ready line.
+/// Starts `command` (program first, `server_command::from_env().standalone()`) in `cwd` and waits for its ready line.
 pub async fn start(command: &[OsString], cwd: &Path, print_logs: bool) -> Result<Server, Error> {
     let (program, args) =
         command.split_first().ok_or_else(|| Error("Failed to resolve standalone server command".to_owned()))?;

@@ -8,6 +8,7 @@ pub mod ensure;
 pub mod follow;
 pub mod handoff;
 pub mod probe;
+pub mod server_command;
 pub mod spawn;
 pub mod standalone;
 pub mod stop;

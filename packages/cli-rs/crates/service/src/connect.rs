@@ -31,7 +31,7 @@ pub struct Options {
     /// Use a standalone server instead of starting the service when none runs (`autostart: false`,
     /// which `run` uses so a one-off run leaves no service behind).
     pub standalone_fallback: bool,
-    /// Restart a mismatched service in the client's own channel using the resolved TypeScript binary. Otherwise
+    /// Restart a mismatched service in the client's own channel using the resolved server binary. Otherwise
     /// accept any version.
     pub replace: bool,
     /// Runs once before the service is started or restarted, for "Starting background server..." and "Restarting
@@ -48,7 +48,9 @@ pub struct Env {
     pub channel: Option<String>,
     /// `OPENCODE_PRINT_LOGS=1`, which `--print-logs` sets.
     pub print_logs: bool,
-    /// `OPENCODE_TS_BIN`, the TypeScript binary that serves.
+    /// `OPENCODE_SERVER_BIN`, the native server executable.
+    pub server_bin: Option<String>,
+    /// Legacy helper override retained for callers; never selects the native server.
     pub ts_bin: Option<String>,
 }
 
@@ -58,6 +60,7 @@ impl std::fmt::Debug for Env {
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("channel", &self.channel)
             .field("print_logs", &self.print_logs)
+            .field("server_bin", &self.server_bin)
             .field("ts_bin", &self.ts_bin)
             .finish()
     }
@@ -74,24 +77,28 @@ impl Env {
             password: var("OPENCODE_PASSWORD").or_else(|| var("OPENCODE_SERVER_PASSWORD")),
             channel: var("OPENCODE_CHANNEL").filter(|channel| !channel.is_empty()),
             print_logs: var("OPENCODE_PRINT_LOGS").as_deref() == Some("1"),
+            server_bin: var(crate::server_command::VAR),
             ts_bin: var(TsCommand::VAR),
         }
     }
 
-    fn ts(&self) -> TsCommand {
-        self.ts_with(|name| std::env::var_os(name), cfg!(windows), opencode_util::bundle::server())
+    fn server(&self) -> TsCommand {
+        self.server_with(|name| std::env::var_os(name), cfg!(windows), crate::server_command::bundled())
     }
 
-    /// `ts_bin` stands in for `OPENCODE_TS_BIN`; `PATH` and `PATHEXT` come from `var`; `bundled` is the binary
+    /// Binary overrides come from this environment; `PATH` and `PATHEXT` come from `var`; `bundled` is the binary
     /// beside this executable.
-    fn ts_with(
+    fn server_with(
         &self,
         var: impl Fn(&str) -> Option<std::ffi::OsString>,
         windows: bool,
         bundled: Option<PathBuf>,
     ) -> TsCommand {
-        TsCommand::resolve(
-            |name| if name == TsCommand::VAR { self.ts_bin.clone().map(Into::into) } else { var(name) },
+        crate::server_command::resolve(
+            |name| match name {
+                crate::server_command::VAR => self.server_bin.clone().map(Into::into),
+                _ => var(name),
+            },
             windows,
             bundled,
         )
@@ -192,7 +199,7 @@ pub async fn resolve(
         transport.as_ref(),
         paths,
         env.channel.as_deref(),
-        &discover::Owner::new(env.ts()),
+        &discover::Owner::new(env.server()),
     )
     .await
     {
@@ -234,8 +241,13 @@ pub async fn resolve(
 
 /// Rediscovers the registered service after disconnecting, starting one quietly if necessary.
 pub async fn reconnect(transport: Arc<dyn Transport>, paths: &Paths, env: &Env) -> Result<discover::Found, Error> {
-    match discover::discover_with(transport.as_ref(), paths, env.channel.as_deref(), &discover::Owner::new(env.ts()))
-        .await
+    match discover::discover_with(
+        transport.as_ref(),
+        paths,
+        env.channel.as_deref(),
+        &discover::Owner::new(env.server()),
+    )
+    .await
     {
         Ok(found) => Ok(found),
         Err(missing) => {
@@ -277,7 +289,7 @@ async fn restarts(env: &Env, found: &discover::Found, client_version: &str) -> b
     if running == Some(client_version) {
         return false;
     }
-    let ts = env.ts();
+    let ts = env.server();
     if discover::runs(&ts, found.service.registration.pid) {
         log::info!(
             "background service version={} differs from this client's {client_version}, but it runs {:?}, which a restart would start again; not restarted",
@@ -308,7 +320,7 @@ async fn run_ensure(
     version: Option<String>,
     on_start: Option<fn(&ensure::Reason)>,
 ) -> Result<discover::Found, Error> {
-    let mut ensure_options = ensure::Options::new(file, paths.state.clone(), &env.ts());
+    let mut ensure_options = ensure::Options::new(file, paths.state.clone(), &env.server());
     ensure_options.env = service_config::process_env(config.env.as_ref()).unwrap_or_default().into_iter().collect();
     ensure_options.version = version;
     let ensured = ensure::ensure(transport, &ensure_options, &mut |reason| {
@@ -357,12 +369,12 @@ fn connect_error(endpoint: &Endpoint, error: &ApiError) -> Error {
 async fn start_standalone(env: &Env) -> Result<Connection, Error> {
     let directory = std::env::current_dir()
         .map_err(|error| Error::new(format!("Failed to read the working directory: {error}")))?;
-    let server = standalone::start(&env.ts().standalone(), &directory, env.print_logs)
+    let server = standalone::start(&env.server().standalone(), &directory, env.print_logs)
         .await
         .map_err(|error| Error::new(error.0))?;
     Ok(Connection {
         endpoint: server.endpoint.clone(),
-        // The child is the TS binary this client runs; its version is not asked for.
+        // The child is the selected server binary; its version is not asked for.
         version: String::new(),
         source: Source::Standalone(Arc::new(server)),
         warning: None,
@@ -497,57 +509,22 @@ mod tests {
         assert_eq!(mismatch(&endpoint, "2.0.0", &same), None);
     }
 
-    // Never the real `opencode`: the child would inherit this process's real state directories.
-    fn missing_ts() -> Env {
-        Env { ts_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() }
+    // Never the real server: the child would inherit this process's real state directories.
+    fn missing_server() -> Env {
+        Env { server_bin: Some("/nonexistent/opencode-server".to_owned()), ..Env::default() }
     }
 
     #[tokio::test]
-    async fn no_service_starts_the_typescript_one() {
-        let (result, _) = run(Server::default(), missing_ts(), options(None)).await;
+    async fn no_service_starts_the_native_one() {
+        let (result, _) = run(Server::default(), missing_server(), options(None)).await;
         let text = message(result);
-        assert!(text.starts_with("Failed to start server: /nonexistent/opencode-ts: "), "{text}");
-        assert!(text.contains("OPENCODE_TS_BIN"), "{text}");
-    }
-
-    // The Windows runner after `npm install -g`: its prefix holds the sh shim `opencode` and `opencode.cmd`, which
-    // runs the package's `.exe`. Without `OPENCODE_TS_BIN` the service and standalone server start that `.exe`, or
-    // the `.cmd` when it names none.
-    #[test]
-    fn without_the_variable_windows_finds_the_npm_shim_on_path() {
-        let dir = opencode_util::temp::tempdir().unwrap();
-        let prefix = dir.path();
-        // The shim's `\` separators become the host's: what `cmd.exe` runs, not a `/` path.
-        let exe = prefix.join(["node_modules", "@opencode", "cli", "bin", "opencode.exe"].iter().collect::<PathBuf>());
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, "MZ").unwrap();
-        std::fs::write(
-            prefix.join("opencode"),
-            "#!/bin/sh\nexec \"$basedir/node_modules/@opencode/cli/bin/opencode.exe\" \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::write(prefix.join("opencode.cmd"), "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\"   %*\r\n").unwrap();
-        let path = format!("C:\\Windows\\system32;{}", prefix.display());
-        let var = |name: &str| match name {
-            "PATH" => Some(path.clone().into()),
-            "PATHEXT" => Some(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.CPL".into()),
-            _ => None,
-        };
-        let ts = |env: &Env| env.ts_with(var, true, None).program;
-        assert_eq!(ts(&Env::default()), exe.as_os_str());
-        std::fs::remove_file(&exe).unwrap();
-        assert_eq!(ts(&Env::default()), prefix.join("opencode.cmd").as_os_str());
-        assert_eq!(ts(&missing_ts()), "/nonexistent/opencode-ts");
-        assert_eq!(Env::default().ts_with(var, false, None).program, "opencode");
-        // Expected (the bundled layout): the binary beside the client wins over the shim on `PATH`, not over the variable.
-        let bundled = || Some(PathBuf::from("C:\\oc\\opencode.exe"));
-        assert_eq!(Env::default().ts_with(var, true, bundled()).program, "C:\\oc\\opencode.exe");
-        assert_eq!(missing_ts().ts_with(var, true, bundled()).program, "/nonexistent/opencode-ts");
+        assert!(text.starts_with("Failed to start server: /nonexistent/opencode-server: "), "{text}");
+        assert!(text.contains("OPENCODE_SERVER_BIN"), "{text}");
     }
 
     const OTHER: &str = "http://127.0.0.1:4097/api/info";
 
-    // A registration of another channel whose service answers `replies` in order. The TS binary is
+    // A registration of another channel whose service answers `replies` in order. The selected server is
     // missing, so starting a service fails with "Failed to start server".
     async fn other_channel(replies: Vec<Reply>) -> Result<Connection, Error> {
         registered(9, replies).await.0
@@ -560,7 +537,7 @@ mod tests {
         let file = paths.state.join("service-oc-x.json");
         std::fs::write(&file, format!(r#"{{"url":"http://127.0.0.1:4097","pid":{pid},"password":"p"}}"#)).unwrap();
         let server: Arc<dyn Transport> = Arc::new(Server::default().replies(OTHER, replies));
-        (resolve(server, &paths, &missing_ts(), &options(None)).await, file.exists())
+        (resolve(server, &paths, &missing_server(), &options(None)).await, file.exists())
     }
 
     #[tokio::test]
@@ -607,17 +584,17 @@ mod tests {
         child.wait().unwrap();
         let (result, kept) = registered(child.id(), vec![Reply::Hang]).await;
         let text = message(result);
-        assert!(text.starts_with("Failed to start server: /nonexistent/opencode-ts: "), "{text}");
+        assert!(text.starts_with("Failed to start server: /nonexistent/opencode-server: "), "{text}");
         assert!(!kept);
     }
 
     #[tokio::test]
-    async fn standalone_runs_the_typescript_binary() {
+    async fn standalone_runs_the_native_binary() {
         let standalone = Options { standalone: true, ..options(None) };
-        let (result, _) = run(Server::default(), missing_ts(), standalone).await;
-        assert!(message(result).starts_with("Failed to start standalone server: /nonexistent/opencode-ts: "));
+        let (result, _) = run(Server::default(), missing_server(), standalone).await;
+        assert!(message(result).starts_with("Failed to start standalone server: /nonexistent/opencode-server: "));
         let fallback = Options { standalone_fallback: true, ..options(None) };
-        let (result, _) = run(Server::default(), missing_ts(), fallback).await;
+        let (result, _) = run(Server::default(), missing_server(), fallback).await;
         assert!(message(result).starts_with("Failed to start standalone server: "));
     }
 
@@ -630,16 +607,16 @@ mod tests {
         std::fs::write(&file, raw).unwrap();
 
         let server: Arc<dyn Transport> = Arc::new(Server::default().reply(INFO, Reply::json(200, HEALTH)));
-        let err = resolve(server.clone(), &paths, &missing_ts(), &options(None)).await.unwrap_err();
+        let err = resolve(server.clone(), &paths, &missing_server(), &options(None)).await.unwrap_err();
         assert_eq!(err.tag, Some(service_config::INVALID_ERROR_TAG));
         assert!(err.message.contains(&format!("Invalid service config at {}", file.display())), "{}", err.message);
         assert!(err.message.contains(r#"["port"]"#), "{}", err.message);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), raw);
 
         // `--server` and `--standalone` do not read `service.json`.
-        resolve(server.clone(), &paths, &missing_ts(), &options(Some(URL))).await.unwrap();
+        resolve(server.clone(), &paths, &missing_server(), &options(Some(URL))).await.unwrap();
         let standalone = Options { standalone: true, ..options(None) };
-        let err = resolve(server, &paths, &missing_ts(), &standalone).await.unwrap_err();
+        let err = resolve(server, &paths, &missing_server(), &standalone).await.unwrap_err();
         assert_eq!(err.tag, None);
         assert!(err.message.starts_with("Failed to start standalone server: "), "{}", err.message);
     }

@@ -57,6 +57,8 @@ pub struct Transcript {
     /// The position of each key's item, by key; `u32::MAX` once it left. The next key is its length.
     positions: Vec<u32>,
     index: HashMap<String, usize>,
+    /// The newest message creation the ordered event stream delivered, also when its row was deferred.
+    last_created: Option<(String, i64)>,
 }
 
 impl Transcript {
@@ -360,6 +362,41 @@ impl State {
     /// The transcript of `session`, created empty when missing (`draft[sessionID] ??= []`).
     pub(crate) fn transcript_mut(&mut self, session: &SessionID) -> &mut Transcript {
         self.sessions.get_or_insert(session).transcript.get_or_insert_default()
+    }
+
+    /// A paged snapshot may be ahead of the stream. Until its newest delivered row has a known sequence,
+    /// a missing row cannot safely be appended: it may belong before the page (model O10).
+    pub(crate) fn accept_message(&mut self, session: &SessionID, id: &str, effects: &mut Vec<Effect>) -> bool {
+        let Some(seq) = self.event_seq else { return true };
+        let Some(record) = self.sessions.get_mut(session) else { return true };
+        let Some(transcript) = &mut record.transcript else { return true };
+        let ordered = transcript.contains(id)
+            || (record.cursor.is_none()
+                && !matches!(record.anchored, Anchor::Prefix(_))
+                && transcript.last_created.as_ref().is_none_or(|(id, _)| transcript.contains(id)))
+            || (!matches!(record.anchored, Anchor::Prefix(_))
+                && transcript
+                    .items()
+                    .iter()
+                    .rev()
+                    .find(|item| {
+                        !self.outbox.contains(item.id())
+                            && !record.pending.iter().any(|pending| pending.id() == item.id())
+                    })
+                    .is_some_and(|last| {
+                        transcript
+                            .last_created
+                            .as_ref()
+                            .is_some_and(|(id, previous)| last.id() == id && seq > *previous)
+                    }));
+        transcript.last_created = Some((id.to_owned(), seq));
+        if ordered {
+            return true;
+        }
+        record.seal_anchor();
+        self.invalidate(crate::reads::Read::Session(session.as_str(), crate::reads::SessionRead::Messages));
+        effects.push(Effect::Messages(session.clone()));
+        false
     }
 
     /// Appends `item` unless present (`message.insert`).
@@ -689,11 +726,14 @@ impl State {
         });
     }
 
-    pub(crate) fn on_step_started(&mut self, event: &SessionStepStarted) {
+    pub(crate) fn on_step_started(&mut self, event: &SessionStepStarted, effects: &mut Vec<Effect>) {
         let data = &event.data;
         let session = &data.session_id;
         let started = data.started as f64;
-        if self.is_missing(session) {
+        if self.is_missing(session)
+            || (event.durable.aggregate_id == session.as_str()
+                && !self.accept_message(session, data.assistant_message_id.as_str(), effects))
+        {
             return;
         }
         let transcript = self.transcript_mut(session);
@@ -1157,6 +1197,13 @@ pub(crate) struct HeadRead {
 }
 
 impl HeadRead {
+    /// A reconnect or deferred row breaks continuity even when the first head read has not published.
+    pub(crate) fn invalidate(&mut self) {
+        self.overflowed = true;
+        self.created.clear();
+        self.edits.clear();
+    }
+
     /// Ends the read `ticket` of `session`: its records, while that read is still the current one.
     fn take(state: &mut State, session: &SessionID, ticket: u64) -> Option<Self> {
         state.sessions.get_mut(session)?.head_read.take_if(|read| read.ticket == ticket)

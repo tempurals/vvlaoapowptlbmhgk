@@ -5,7 +5,7 @@ use super::Context;
 use crate::args::ServeArgs;
 
 pub fn run(_context: &Context, _args: &ServeArgs) -> error::Result<()> {
-    // The TypeScript binary replaces this process, so this process's queued records go first.
+    // The native server replaces this process, so this process's queued records go first.
     crate::telemetry::flush();
-    Err(delegate::forward().into())
+    Err(delegate::forward_server().into())
 }

@@ -143,7 +143,7 @@ def request(base, password, path, body=None):
 def ready(base, password, process, config_dir):
     deadline = time.monotonic() + 120
     expected = {(case["provider"], case["model"]) for case in CASES} | {("xai-overlay", "overlay-image")}
-    chat_expected = {("chat-overlay", "chat-model"), ("responses-overlay", "responses-model"), ("bedrock-fixture", "fixture-model")}
+    chat_expected = {("chat-overlay", "chat-model"), ("responses-overlay", "responses-model"), ("bedrock-fixture", "fixture-model"), ("bedrock-bearer", "fixture-model"), ("bedrock-env", "fixture-model")}
     query = urllib.parse.urlencode({"types": "image", "location[directory]": str(config_dir)})
     chat_query = urllib.parse.urlencode({"types": "chat", "location[directory]": str(config_dir)})
     while time.monotonic() < deadline:
@@ -245,9 +245,19 @@ def main():
         providers["bedrock-fixture"] = {
             "package": "@opencode/ai/providers/amazon-bedrock",
             "settings": {
-                "baseURL": base_url + "/bedrock", "region": "us-east-1",
+                "baseURL": base_url + "/bedrock", "region": "us-east-1", "auth": "sigv4",
                 "credentials": {"accessKeyId": "fixture-access", "secretAccessKey": "fixture-secret"},
             },
+            "models": {"fixture-model": {"type": "chat", "name": "fixture-model"}},
+        }
+        providers["bedrock-bearer"] = {
+            "package": "@opencode/ai/providers/amazon-bedrock",
+            "settings": {"baseURL": base_url + "/bedrock", "apiKey": "fixture-bearer", "auth": "bearer"},
+            "models": {"fixture-model": {"type": "chat", "name": "fixture-model"}},
+        }
+        providers["bedrock-env"] = {
+            "package": "@opencode/ai/providers/amazon-bedrock",
+            "settings": {"baseURL": base_url + "/bedrock"},
             "models": {"fixture-model": {"type": "chat", "name": "fixture-model"}},
         }
         (config_dir / "opencode.json").write_text(json.dumps({"providers": providers}))
@@ -265,6 +275,7 @@ def main():
                     "XDG_STATE_HOME": str(root / name / "state"),
                     "XDG_DATA_HOME": str(root / name / "data"),
                     "XDG_CACHE_HOME": str(root / name / "cache"),
+                    "AWS_BEARER_TOKEN_BEDROCK": "fixture-ambient",
                 })
                 pathlib.Path(environment["HOME"]).mkdir(parents=True)
                 if name == "ts":
@@ -367,6 +378,24 @@ def main():
             if not ok:
                 failures += 1
                 print(json.dumps(bedrock, sort_keys=True, default=str)[:3000])
+            for provider_id, token in [("bedrock-bearer", "fixture-bearer"), ("bedrock-env", "fixture-ambient")]:
+                bearer = {}
+                for name in ["rust", "ts"]:
+                    with LOCK:
+                        offset = len(REQUESTS)
+                    status, response = request(bases[name], passwords[name], "/api/experimental/generate/text", {
+                        "model": {"providerID": provider_id, "id": "fixture-model"}, "prompt": "hello",
+                    })
+                    with LOCK:
+                        wire = REQUESTS[offset:].copy()
+                    authorized = len(wire) == 1 and wire[0]["authorization"] == f"Bearer {token}"
+                    converse = len(wire) == 1 and wire[0]["path"] == "/bedrock/model/fixture-model/converse-stream" and wire[0]["body"].get("messages") == [{"role": "user", "content": [{"text": "hello"}]}]
+                    bearer[name] = {"status": status, "body": response, "authorized": authorized, "converse": converse}
+                ok = all(value == {"status": 200, "body": {"data": {"text": "hello"}}, "authorized": True, "converse": True} for value in bearer.values())
+                print(f"{provider_id:14} rust={bearer['rust']['status']} ts={bearer['ts']['status']} bearer-converse={'PASS' if ok else 'FAIL'}")
+                if not ok:
+                    failures += 1
+                    print(json.dumps(bearer, sort_keys=True, default=str)[:3000])
             error_cases = [
                 ("google-n", "google", "gemini-image", {"prompt": "x", "n": 2}),
                 ("zai-n", "zai", "glm-image", {"prompt": "x", "n": 1}),

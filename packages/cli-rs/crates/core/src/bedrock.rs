@@ -10,14 +10,38 @@ use serde_json::{Map, Value, json};
 use crate::config::Model;
 use crate::provider::SYSTEM;
 
+pub fn bearer_token(
+    settings: &Value,
+    configured: Option<&str>,
+    ambient: Option<String>,
+) -> Result<Option<String>, String> {
+    let configured = settings.get("apiKey").and_then(Value::as_str).or(configured);
+    match settings.get("auth").and_then(Value::as_str) {
+        Some("sigv4") if configured.is_some() => Err("Amazon Bedrock SigV4 auth does not accept apiKey".into()),
+        Some("sigv4") => Ok(None),
+        None | Some("bearer") => {
+            let token = configured.map(str::to_string).or(ambient);
+            if settings["auth"] == "bearer" && token.is_none() {
+                return Err("Amazon Bedrock bearer auth requires apiKey".into());
+            }
+            Ok(token)
+        }
+        Some(_) => Err("Amazon Bedrock auth must be bearer or sigv4".into()),
+    }
+}
+
 /// The Converse request for a transcript, as `packages/ai/src/protocols/bedrock-converse.ts` builds it.
 pub fn body(model: &Model, messages: &[Value], tools: Option<&Value>) -> Value {
-    let system = messages
+    let mut system = messages
         .iter()
-        .find(|message| message["role"] == "system")
-        .and_then(|message| message["content"].as_str())
-        .unwrap_or(SYSTEM)
-        .to_string();
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>();
+    if system.is_empty() {
+        system.push(SYSTEM);
+    }
+    let system =
+        system.into_iter().filter(|text| !text.is_empty()).map(|text| json!({ "text": text })).collect::<Vec<_>>();
     let mut out: Vec<Value> = Vec::new();
     for message in messages {
         match message["role"].as_str().unwrap_or_default() {
@@ -75,7 +99,7 @@ pub fn body(model: &Model, messages: &[Value], tools: Option<&Value>) -> Value {
         "inferenceConfig": { "maxTokens": model.output.min(8_192) },
     });
     if !system.is_empty() {
-        request["system"] = json!([{ "text": system }]);
+        request["system"] = json!(system);
     }
     if let Some(declarations) = tools.and_then(tool_config) {
         request["toolConfig"] = declarations;
@@ -274,6 +298,26 @@ pub fn frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bearer_auth_precedence_and_explicit_modes() {
+        let rows = [
+            (json!({}), None, None, None),
+            (json!({}), None, Some("ambient"), Some("ambient")),
+            (json!({}), Some("stored"), Some("ambient"), Some("stored")),
+            (json!({ "apiKey": "model" }), Some("stored"), Some("ambient"), Some("model")),
+            (json!({ "auth": "sigv4" }), None, Some("ambient"), None),
+            (json!({ "auth": "bearer" }), None, Some("ambient"), Some("ambient")),
+            (json!({ "apiKey": "" }), None, Some("ambient"), Some("")),
+        ];
+        for (settings, configured, ambient, expected) in rows {
+            assert_eq!(bearer_token(&settings, configured, ambient.map(str::to_string)).unwrap().as_deref(), expected);
+        }
+        assert!(bearer_token(&json!({ "auth": "bearer" }), None, None).is_err());
+        assert!(bearer_token(&json!({ "auth": "sigv4", "apiKey": "key" }), None, None).is_err());
+        assert!(bearer_token(&json!({ "auth": "sigv4" }), Some("stored"), None).is_err());
+        assert!(bearer_token(&json!({ "auth": "unknown" }), None, None).is_err());
+    }
     use crate::config::Model;
 
     fn model() -> Model {
@@ -341,6 +385,25 @@ mod tests {
             url("https://example.com/prefix?gateway=1#fragment", "arn:aws:bedrock:us-east-1:123:inference-profile/a"),
             "https://example.com/prefix/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123%3Ainference-profile%2Fa/converse-stream?gateway=1"
         );
+    }
+
+    #[test]
+    fn every_system_instruction_reaches_converse() {
+        let messages = [
+            json!({ "role": "system", "content": SYSTEM }),
+            json!({ "role": "user", "content": "hello" }),
+            json!({ "role": "system", "content": "Session instructions: preserve the source files" }),
+        ];
+        let request = body(&model(), &messages, None);
+        assert_eq!(
+            request["system"],
+            json!([
+                { "text": SYSTEM },
+                { "text": "Session instructions: preserve the source files" },
+            ])
+        );
+        let empty = body(&model(), &[json!({ "role": "system", "content": "" })], None);
+        assert!(empty.get("system").is_none());
     }
 
     #[test]

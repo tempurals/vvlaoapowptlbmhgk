@@ -96,6 +96,7 @@ esac
             .env("OPENCODE_CONFIG_DIR", self.path("config/opencode"))
             .env("OPENCODE_CHANNEL", "local")
             .env("OPENCODE_CLI_NAME", "opencode")
+            .env("OPENCODE_SERVER_BIN", self.path("opencode-ts"))
             .env("OPENCODE_TS_BIN", self.path("opencode-ts"))
             .current_dir(self.path("work"));
         for (name, value) in env {
@@ -390,7 +391,7 @@ fn interop_with_a_typescript_service() {
     };
     let ts_bin = wrapper.to_str().unwrap();
     let rs = |args: &[&str]| {
-        let output = sandbox.run(args, &[("OPENCODE_TS_BIN", ts_bin)]);
+        let output = sandbox.run(args, &[("OPENCODE_SERVER_BIN", ts_bin)]);
         assert!(output.status.success(), "rs {args:?}: {}", text(&output.stderr));
         text(&output.stdout)
     };
@@ -446,4 +447,265 @@ fn free_port() -> u16 {
             return port;
         }
     }
+}
+
+// Real native startup checks need opencode-server built alongside opencode-native. The PATH contains only that
+// Rust server; neither the TypeScript CLI nor Bun/Node can satisfy these launches.
+struct NativeSandbox {
+    root: opencode_util::temp::TempDir,
+    server: PathBuf,
+}
+
+impl NativeSandbox {
+    fn new() -> Option<Self> {
+        let server = std::env::var_os("OPENCODE_TEST_SERVER_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_opencode-native")).with_file_name("opencode-server"));
+        if !server.is_file() {
+            assert!(std::env::var_os("OPENCODE_RS_REQUIRE_NATIVE_SERVER").is_none(), "build opencode-server first");
+            eprintln!("skipped: build opencode-server for native startup checks");
+            return None;
+        }
+        let root = opencode_util::temp::TempDir::new_in(
+            std::path::Path::new(env!("CARGO_BIN_EXE_opencode-native")).parent().unwrap(),
+        )
+        .unwrap();
+        let sandbox = Self { root, server };
+        for dir in ["bin", "client", "home", "state/opencode", "config/opencode", "data", "cache", "work"] {
+            std::fs::create_dir_all(sandbox.path(dir)).unwrap();
+        }
+        std::fs::hard_link(env!("CARGO_BIN_EXE_opencode-native"), sandbox.path("client/opencode-native")).unwrap();
+        std::os::unix::fs::symlink(&sandbox.server, sandbox.path("bin/opencode-server")).unwrap();
+        Some(sandbox)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(self.path("client/opencode-native"));
+        command
+            .args(args)
+            .env_clear()
+            .env("PATH", self.path("bin"))
+            .env("HOME", self.path("home"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("XDG_CACHE_HOME", self.path("cache"))
+            .env("OPENCODE_CHANNEL", "oc-native-startup")
+            .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+            .env("OPENCODE_TS_BIN", "/must-not-launch-typescript")
+            .current_dir(self.path("work"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn registration(&self) -> PathBuf {
+        self.path("state/opencode/service-oc-native-startup.json")
+    }
+
+    fn assert_native(&self, pid: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let actual = std::fs::metadata(format!("/proc/{pid}/exe")).unwrap();
+            let expected = std::fs::metadata(&self.server).unwrap();
+            assert_eq!((actual.dev(), actual.ino()), (expected.dev(), expected.ino()));
+            use std::io::Read;
+            let mut magic = [0; 4];
+            std::fs::File::open(format!("/proc/{pid}/exe")).unwrap().read_exact(&mut magic).unwrap();
+            assert_eq!(&magic, b"\x7fELF");
+            eprintln!("native pid={pid} exe={}", std::fs::read_link(format!("/proc/{pid}/exe")).unwrap().display());
+        }
+    }
+}
+
+impl Drop for NativeSandbox {
+    fn drop(&mut self) {
+        let _ = self.command(&["service", "stop"]).output();
+    }
+}
+
+fn wait_native_child(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("native server did not exit after lease EOF/SIGTERM");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn native_server_cold_autostart_uses_path_and_private_channel_config() {
+    let Some(sandbox) = NativeSandbox::new() else { return };
+    let port = free_port();
+    std::fs::write(
+        sandbox.path("config/opencode/service-oc-native-startup.json"),
+        format!(r#"{{"port":{port},"hostname":"127.0.0.1","password":"native-private"}}"#),
+    )
+    .unwrap();
+    let output = sandbox.run(&["api", "get", "/api/info"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    sandbox.assert_native(info["pid"].as_u64().unwrap());
+    let registration: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sandbox.registration()).unwrap()).unwrap();
+    assert_eq!(registration["pid"], info["pid"]);
+    assert_eq!(registration["url"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(registration["password"], "native-private");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(sandbox.registration()).unwrap().permissions().mode() & 0o777, 0o600);
+    // An explicit unauthenticated connection must not expose even /api/info.
+    let url = registration["url"].as_str().unwrap();
+    let denied = sandbox.run(&["--server", url, "api", "get", "/api/info"]);
+    assert!(!denied.status.success());
+    assert!(text(&denied.stderr).contains("requires a password"), "{}", text(&denied.stderr));
+    let reused = sandbox.run(&["api", "get", "/api/info"]);
+    assert!(reused.status.success(), "{}", text(&reused.stderr));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&reused.stdout).unwrap()["pid"], info["pid"]);
+    let stopped = sandbox.run(&["service", "stop"]);
+    assert!(stopped.status.success(), "{}", text(&stopped.stderr));
+    assert!(!sandbox.registration().exists());
+}
+
+#[test]
+fn native_server_standalone_uses_sibling_and_stdin_eof_lease() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    let Some(sandbox) = NativeSandbox::new() else { return };
+    std::os::unix::fs::symlink(&sandbox.server, sandbox.path("client/opencode-server")).unwrap();
+    let output = sandbox.command(&["--standalone", "api", "get", "/api/info"]).env("PATH", "").output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!sandbox.registration().exists());
+    let mut child = sandbox
+        .command(&["serve", "--stdio", "--port", "0"])
+        .env("PATH", "")
+        .env("OPENCODE_PASSWORD", "lease-secret")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(ready["url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+    sandbox.assert_native(u64::from(child.id()));
+    assert!(!sandbox.registration().exists());
+    drop(child.stdin.take());
+    assert!(wait_native_child(&mut child).success());
+    // Authenticated callers mint a ticket; an unauthenticated WebSocket then redeems it exactly once.
+    let mut lease = sandbox
+        .command(&["serve", "--stdio", "--port", "0"])
+        .env("OPENCODE_PASSWORD", "ticket-secret")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(lease.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let base = ready["url"].as_str().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let http = opencode_api::transport::http_client();
+        let token = opencode_api::transport::fetch(
+            http.post(format!("{base}/api/experimental/client-mcp/token?name=native-startup"))
+                .basic_auth("opencode", Some("ticket-secret"))
+                .header("x-opencode-ticket", "1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(token.status(), reqwest::StatusCode::OK);
+        let value: serde_json::Value = token.json().await.unwrap();
+        let ticket = value["data"]["ticket"].as_str().unwrap();
+        let url = opencode_api::js::parse_url(base).unwrap();
+        let socket =
+            opencode_api::ws::ticket_url(&url, "/api/experimental/client-mcp", ticket, &[("name", "native-startup")]);
+        let first = opencode_api::ws::connect(&socket, &[]).await.expect("ticketed client MCP upgrade");
+        assert!(opencode_api::ws::connect(&socket, &[]).await.is_err(), "ticket was reused");
+        drop(first);
+        let blocked =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/info?ticket={ticket}"))).await.unwrap();
+        assert_eq!(blocked.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(blocked.headers().get("www-authenticate").unwrap(), "Basic realm=\"Secure Area\"");
+        assert_eq!(blocked.json::<serde_json::Value>().await.unwrap()["message"], "Authentication required");
+        let browser =
+            opencode_api::transport::fetch(http.get(format!("{base}/api/info")).header("sec-fetch-mode", "cors"))
+                .await
+                .unwrap();
+        assert!(browser.headers().get("www-authenticate").is_none());
+    });
+    drop(lease.stdin.take());
+    assert!(wait_native_child(&mut lease).success());
+    // Managed service registration is removed by SIGTERM, without needing the CLI to delete it.
+    let port = free_port().to_string();
+    let mut service = sandbox
+        .command(&["serve", "--service", "--port", &port])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !sandbox.registration().exists() {
+        assert!(std::time::Instant::now() < deadline, "managed registration missing");
+        assert!(service.try_wait().unwrap().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    sandbox.assert_native(u64::from(service.id()));
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(service.id() as i32).unwrap(),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(wait_native_child(&mut service).success());
+    assert!(!sandbox.registration().exists());
+}
+
+#[test]
+fn native_server_version_help_invalid_args_and_acp_do_not_launch_typescript() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    let Some(sandbox) = NativeSandbox::new() else { return };
+    for args in [["--version"].as_slice(), ["--help"].as_slice()] {
+        let output = Command::new(&sandbox.server).args(args).env_clear().output().unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert!(!output.stdout.is_empty());
+    }
+    for args in
+        [["--port", "invalid"].as_slice(), ["--unknown"].as_slice(), ["serve", "--service", "--stdio"].as_slice()]
+    {
+        let output = Command::new(&sandbox.server).args(args).output().unwrap();
+        assert!(!output.status.success());
+    }
+    let mut child =
+        sandbox.command(&["acp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n").unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert!(reply.get("result").is_some(), "{reply}");
+    #[cfg(target_os = "linux")]
+    {
+        let children = std::fs::read_to_string(format!("/proc/{}/task/{}/children", child.id(), child.id())).unwrap();
+        let server = children.split_whitespace().next().expect("ACP server child").parse().unwrap();
+        sandbox.assert_native(server);
+    }
+    drop(child.stdin.take());
+    assert!(wait_native_child(&mut child).success());
+    assert!(!sandbox.registration().exists());
 }

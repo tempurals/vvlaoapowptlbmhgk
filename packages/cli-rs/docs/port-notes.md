@@ -429,6 +429,9 @@ SigV4 authentication and binary event-stream responses. Gateway path prefixes an
 The decoder checks both CRCs, validates frame/header lengths and JSON, and reports service error/exception frames.
 An incomplete frame or a clean EOF without `messageStop` fails instead of returning a successful partial answer.
 `messageStop` precedes usage metadata on real streams, so the reader consumes through EOF before finishing.
+All system-message text is retained as ordered blocks in Bedrock and Anthropic requests, including session
+instructions appended after the conversation; empty system blocks are omitted. Cancellation also observes a
+final `true` value when its sender closes while a read is pending.
 
 Frame parsing borrows each complete frame and drains the consumed prefix once per network chunk, avoiding a
 frame copy and repeated shifting for coalesced responses. Tests cover arbitrary byte boundaries, malformed
@@ -436,8 +439,10 @@ preludes/headers, checksum failures, truncation, exceptions and delayed post-sto
 cover enabled/disabled chunk timeouts and a closed cancellation sender.
 
 Rich-media lowering, cache hints, structured inference options and reasoning-signature/redaction replay remain
-separate parity work. Bedrock bearer-token authentication and the full AWS profile/default credential chain
-also remain unported; configured static credentials and AWS key environment variables are supported.
+separate parity work. Bedrock bearer authentication accepts a configured `apiKey`, falling back to
+`AWS_BEARER_TOKEN_BEDROCK`, before SigV4 credentials. Explicit `auth: "sigv4"` ignores the ambient bearer token
+and rejects a configured API key; `auth: "bearer"` requires a token. The full AWS profile/default credential
+chain remains unported; configured static credentials and AWS key environment variables are supported.
 `scripts/port_status.py` now owns these capability statements and the corrected LSP/transport statements;
 regenerating the report must not resurrect previously fixed limitations.
 

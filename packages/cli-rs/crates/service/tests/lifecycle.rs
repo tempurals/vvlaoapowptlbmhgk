@@ -552,7 +552,7 @@ async fn reports_a_missing_typescript_binary_at_once() {
     let fixture = Fixture::new();
     let error = run(&fixture.options(vec!["/nonexistent/opencode".into()])).await.unwrap_err().to_string();
     assert!(error.starts_with("Failed to start server: /nonexistent/opencode: "), "{error}");
-    assert!(error.contains("OPENCODE_TS_BIN"), "{error}");
+    assert!(error.contains("OPENCODE_SERVER_BIN"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -846,7 +846,7 @@ fn restarting(channel: &Channel, binary: &str, mode: &str) -> (Env, PathBuf) {
         ),
     );
     let env = Env {
-        ts_bin: Some(program.to_string_lossy().into_owned()),
+        server_bin: Some(program.to_string_lossy().into_owned()),
         channel: Some("oc-x".to_owned()),
         ..Env::default()
     };
@@ -919,8 +919,11 @@ async fn connect_never_restarts_through_the_binary_the_service_runs() {
     let registration = channel.fixture.registration.clone();
     let old = channel.fixture.start(Command::new(&binary).arg(&registration).arg("incompatible"));
     channel.fixture.wait_for_file(&registration).await;
-    let env =
-        Env { ts_bin: Some(binary.to_string_lossy().into_owned()), channel: Some("oc-x".to_owned()), ..Env::default() };
+    let env = Env {
+        server_bin: Some(binary.to_string_lossy().into_owned()),
+        channel: Some("oc-x".to_owned()),
+        ..Env::default()
+    };
     let connection = resolve_replacing(&channel, &env).await.unwrap();
     assert_eq!(connection.version, "1.9.0");
     assert_eq!(channel.fixture.pid(), old);

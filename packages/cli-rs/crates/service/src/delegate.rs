@@ -10,20 +10,18 @@ use opencode_local::paths::Paths;
 
 use crate::ts_command::TsCommand;
 
-/// The TypeScript binary could not be started.
+/// The selected executable could not be started.
 #[derive(Debug, thiserror::Error)]
-#[error(
-    "Failed to start {program}: {source}. Install opencode or set {var} to the TypeScript opencode binary.",
-    var = TsCommand::VAR
-)]
+#[error("Failed to start {program}: {source}. {hint}")]
 pub struct StartError {
     program: String,
     source: io::Error,
+    hint: &'static str,
 }
 
 /// Runs `command` with `args` in place of this process and returns only when it cannot start.
 ///
-/// On Unix the TypeScript binary replaces this process, so it keeps the pid, the terminal, signal
+/// On Unix the selected executable replaces this process, so it keeps the pid, the terminal, signal
 /// handling, and the exit status (`serve --service` registers the pid it runs as). On Windows this
 /// process waits for the child and exits with its code. Ctrl+C and Ctrl+Break reach the child, which
 /// shares the console, so this process ignores them rather than exit before it.
@@ -50,6 +48,13 @@ pub fn exec(command: &TsCommand, args: impl IntoIterator<Item = OsString>) -> St
 /// a delegated command gets exactly what the user typed, global flags included.
 pub fn forward() -> StartError {
     exec(&TsCommand::from_env(), std::env::args_os().skip(1))
+}
+
+/// Runs the selected native server with this process's arguments.
+pub fn forward_server() -> StartError {
+    let mut error = exec(&crate::server_command::from_env(), std::env::args_os().skip(1));
+    error.hint = "Install opencode-server or set OPENCODE_SERVER_BIN to the native server binary.";
+    error
 }
 
 /// Starts `command` with `args` as a child that shares this process's stdio. The caller waits for it, so
@@ -103,7 +108,11 @@ fn build(command: &TsCommand, args: impl IntoIterator<Item = OsString>) -> Comma
 }
 
 fn start_error(command: &TsCommand, source: io::Error) -> StartError {
-    StartError { program: command.program.to_string_lossy().into_owned(), source }
+    StartError {
+        program: command.program.to_string_lossy().into_owned(),
+        source,
+        hint: "Install opencode or set OPENCODE_TS_BIN to the TypeScript opencode binary.",
+    }
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<String>> {

@@ -32,6 +32,7 @@ impl Fake {
         let mut child = Command::new(env!("CARGO_BIN_EXE_opencode-native"))
             .args(args)
             .env("OPENCODE_TS_BIN", self.dir.path().join("opencode"))
+            .env("OPENCODE_SERVER_BIN", self.dir.path().join("opencode"))
             .env("XDG_DATA_HOME", self.dir.path())
             .env("DELEGATE_DIR", self.dir.path())
             .env("DELEGATE_EXIT", exit.to_string())

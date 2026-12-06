@@ -523,6 +523,7 @@ impl Reader {
     async fn next(&mut self) -> Option<Result<Vec<u8>, Error>> {
         use futures_util::StreamExt;
         loop {
+            let watching_cancel = self.cancel.has_changed().is_ok();
             if *self.cancel.borrow() {
                 self.interrupted = true;
                 return None;
@@ -536,7 +537,7 @@ impl Reader {
                         None => Ok(self.stream.next().await),
                     }
                 } => next,
-                _ = self.cancel.changed(), if self.cancel.has_changed().is_ok() => continue,
+                _ = self.cancel.changed(), if watching_cancel => continue,
             };
             match next {
                 Ok(Some(Ok(bytes))) => return Some(Ok(bytes.to_vec())),
@@ -689,15 +690,22 @@ fn tool_names(messages: &[Value]) -> std::collections::HashMap<String, String> {
     names
 }
 
-/// The transcript in Anthropic's shape: a `system` string, and `messages` whose assistant turns carry `tool_use`
+/// The transcript in Anthropic's shape: `system` text blocks, and `messages` whose assistant turns carry `tool_use`
 /// blocks and whose tool results are `tool_result` blocks merged into one user turn.
-fn anthropic_messages(messages: &[Value]) -> (String, Vec<Value>) {
-    let system = messages
+fn anthropic_messages(messages: &[Value]) -> (Option<Value>, Vec<Value>) {
+    let mut system = messages
         .iter()
-        .find(|message| message["role"] == "system")
-        .and_then(|message| message["content"].as_str())
-        .unwrap_or(SYSTEM)
-        .to_string();
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>();
+    if system.is_empty() {
+        system.push(SYSTEM);
+    }
+    let system = system
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .map(|text| json!({ "type": "text", "text": text }))
+        .collect::<Vec<_>>();
 
     let mut out: Vec<Value> = Vec::new();
     for message in messages {
@@ -748,7 +756,7 @@ fn anthropic_messages(messages: &[Value]) -> (String, Vec<Value>) {
             _ => {}
         }
     }
-    (system, out)
+    ((!system.is_empty()).then(|| json!(system)), out)
 }
 
 /// The transcript in Gemini's shape: optional `systemInstruction` plus `contents` of `parts`, with
@@ -944,10 +952,12 @@ pub async fn stream(
             let mut body = json!({
                 "model": model.id,
                 "max_tokens": model.output.min(8_192),
-                "system": system,
                 "messages": conversation,
                 "stream": true,
             });
+            if let Some(system) = system {
+                body["system"] = system;
+            }
             if let Some(declarations) = tools.and_then(anthropic_tools) {
                 body["tools"] = declarations;
             }
@@ -1004,7 +1014,17 @@ pub async fn stream(
     let payload = crate::encoding::encode(&settings, payload);
     let bedrock = crate::transport::is_bedrock(provider)
         && !matches!(style, Kind::Azure | Kind::AzureResponses | Kind::AzureAnthropic);
-    let credentials = if bedrock {
+    let bearer = if bedrock {
+        crate::bedrock::bearer_token(
+            &settings,
+            provider.api_key.as_deref(),
+            std::env::var("AWS_BEARER_TOKEN_BEDROCK").ok(),
+        )
+        .map_err(Error::Transport)?
+    } else {
+        None
+    };
+    let credentials = if bedrock && bearer.is_none() {
         Some(
             crate::transport::AwsCredentials::resolve(&settings)
                 .ok_or_else(|| Error::Transport("Amazon Bedrock needs AWS credentials".into()))?,
@@ -1013,8 +1033,9 @@ pub async fn stream(
         None
     };
     let region = bedrock.then(|| crate::transport::bedrock_region(&settings));
-    let auth = match (credentials, region) {
-        (Some(credentials), Some(region)) => Auth::Aws { credentials, region, service: "bedrock" },
+    let auth = match (bearer, credentials, region) {
+        (Some(token), _, _) => Auth::Bearer(token),
+        (_, Some(credentials), Some(region)) => Auth::Aws { credentials, region, service: "bedrock" },
         _ if style == Kind::Vertex => match crate::vertex::api_key(&settings) {
             Some(key) => Auth::Key(std::borrow::Cow::Owned(key), Kind::Vertex),
             None => Auth::Bearer(crate::vertex::access_token(http, &settings).await.map_err(Error::Transport)?),
@@ -1465,6 +1486,54 @@ mod tests {
         task.abort();
     }
     #[tokio::test]
+    async fn bedrock_bearer_requests_need_no_aws_credentials_or_signature() {
+        use axum::routing::post;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+        let record = seen.clone();
+        let (base, task) = serve(axum::Router::new().route(
+            "/model/m/converse-stream",
+            post(move |headers: axum::http::HeaderMap| {
+                let record = record.clone();
+                async move {
+                    record.lock().unwrap().push((
+                        headers.get("authorization").unwrap().to_str().unwrap().to_string(),
+                        headers.contains_key("x-amz-date") || headers.contains_key("x-amz-security-token"),
+                    ));
+                    let frames = [
+                        crate::bedrock::frame(
+                            &[(":event-type", "contentBlockDelta")],
+                            br#"{"contentBlockIndex":0,"delta":{"text":"bearer"}}"#,
+                        ),
+                        crate::bedrock::frame(&[(":event-type", "messageStop")], br#"{"stopReason":"end_turn"}"#),
+                    ];
+                    axum::response::Response::builder()
+                        .header("content-type", "application/vnd.amazon.eventstream")
+                        .body(axum::body::Body::from(frames.concat()))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+        for mode in [None, Some("bearer")] {
+            let mut provider = provider_with(
+                json!({ "baseURL": base, "credentials": { "invalid": true } }),
+                "@opencode/ai/providers/amazon-bedrock",
+                &base,
+            );
+            provider.api_key = Some("bedrock-token".into());
+            if let Some(mode) = mode {
+                provider.settings["auth"] = json!(mode);
+            }
+            let model = provider.models[0].clone();
+            let (_sender, mut cancel) = tokio::sync::watch::channel(false);
+            let streamed = stream(&client(), &provider, &model, &[], None, &mut cancel, |_| {}).await.unwrap();
+            assert_eq!(streamed.text, "bearer");
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![("Bearer bedrock-token".into(), false); 2]);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn bedrock_stream_errors_are_not_successful_partial_turns() {
         use axum::routing::post;
         let text = crate::bedrock::frame(
@@ -1540,6 +1609,27 @@ mod tests {
             assert_eq!(reader.next().await.unwrap().unwrap(), b"response");
             assert!(reader.next().await.is_none());
             assert!(!reader.interrupted);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_survives_the_sender_dropping_during_a_pending_read() {
+        for chunk in [Some(1_000), None] {
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            let mut cancel = Some(cancel);
+            let mut reader = Reader {
+                stream: Box::pin(futures_util::stream::poll_fn(move |_| {
+                    if let Some(cancel) = cancel.take() {
+                        cancel.send(true).unwrap();
+                    }
+                    std::task::Poll::Pending
+                })),
+                cancel: receiver,
+                interrupted: false,
+                chunk,
+            };
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(1), reader.next()).await.unwrap().is_none());
+            assert!(reader.interrupted);
         }
     }
 
@@ -1805,6 +1895,26 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_preserves_every_system_instruction_and_the_empty_override() {
+        let messages = [
+            json!({ "role": "system", "content": SYSTEM }),
+            json!({ "role": "user", "content": "hello" }),
+            json!({ "role": "system", "content": "Session instructions: preserve the source files" }),
+        ];
+        let (system, conversation) = anthropic_messages(&messages);
+        assert_eq!(
+            system,
+            Some(json!([
+                { "type": "text", "text": SYSTEM },
+                { "type": "text", "text": "Session instructions: preserve the source files" },
+            ]))
+        );
+        assert_eq!(conversation.len(), 1);
+        assert_eq!(anthropic_messages(&[]).0, Some(json!([{ "type": "text", "text": SYSTEM }])));
+        assert_eq!(anthropic_messages(&[json!({ "role": "system", "content": "" })]).0, None);
+    }
+
+    #[test]
     fn translates_a_tool_round_trip_for_anthropic() {
         let messages = vec![
             json!({ "role": "system", "content": "be brief" }),
@@ -1817,7 +1927,7 @@ mod tests {
             json!({ "role": "tool", "tool_call_id": "call_1", "content": "again" }),
         ];
         let (system, conversation) = anthropic_messages(&messages);
-        assert_eq!(system, "be brief");
+        assert_eq!(system, Some(json!([{ "type": "text", "text": "be brief" }])));
         assert_eq!(conversation.len(), 3, "system is lifted out and results merge into one user turn");
         assert_eq!(conversation[1]["content"][0]["type"], "tool_use");
         assert_eq!(conversation[1]["content"][0]["input"]["path"], "a.txt");

@@ -799,6 +799,10 @@ impl Run {
                     }
                     let ok = matches!(held.reply, Reply::Json(200, _)) && matches!(op, Op::Release(..));
                     let reply = if ok { held.reply } else if matches!(op, Op::Fail(..)) { Reply::Text(500, "boom".into()) } else { held.reply };
+                    // A failed older-page request leaves the loaded window unchanged.
+                    if !ok && read == Read::Older {
+                        self.grown.remove(&s);
+                    }
                     if ok && read == Read::Head {
                         self.confirmed.insert(s);
                         self.grown.remove(&s);
@@ -1240,7 +1244,6 @@ fn forms_converge_to_the_server() {
 }
 
 #[test]
-#[ignore = "red at 5,000 cases on O10 only (models-6); run with --ignored"]
 fn transcripts_are_a_gapless_suffix_of_the_server() {
     assert_converges(Mix { permissions: false, forms: false, messages: true, shells: false });
 }
@@ -1270,7 +1273,6 @@ fn an_overflowed_shell_read_reads_again() {
 }
 
 #[test]
-#[ignore = "red at 5,000 cases on O10 only (models-6); run with --ignored"]
 fn everything_together() {
     assert_converges(ALL);
 }
@@ -1365,28 +1367,28 @@ fn the_checker_catches_wrong_clients() {
     assert!(missed.is_empty(), "the checker misses {missed:?}");
 }
 
-/// Shrinking a transcript-order failure must not select a shorter sequence that fails only on permissions.
+/// Shrinking a failure in one session must not select a shorter failure in another session.
 #[test]
 fn the_shrinker_keeps_the_failure_class() {
     let ops = [
-        Op::Step(0),
-        Op::Step(0),
-        Op::Model(0),
-        Op::SyncMessages(0),
-        Op::Release(Read::Head, 0),
+        Op::Ask(0),
+        Op::Ask(0),
+        Op::Ask(0),
+        Op::SyncPermissions(0),
+        Op::Release(Read::Permissions, 0),
         Op::Ask(1),
         Op::Ask(1),
         Op::SyncPermissions(1),
         Op::Release(Read::Permissions, 1),
     ];
     let first = run(&ops, Mutant::Reversed).expect("fails");
-    assert_eq!(first.class, "order ses_0");
+    assert_eq!(first.class, "permissions ses_0");
     // The first pilot's shrinker accepted any failure.
     let (any, found) = shrink_any(ops.to_vec(), Mutant::Reversed);
     eprintln!("any failure: {} commands, [{}] {any:?}", any.len(), found.class);
     let (kept, found) = shrink(ops.to_vec(), &|ops| run(ops, Mutant::Reversed));
     eprintln!("same class: {} commands, [{}] {kept:?}", kept.len(), found.class);
-    assert_eq!(found.class, "order ses_0");
+    assert_eq!(found.class, "permissions ses_0");
 }
 
 /// The first pilot's shrinker, which accepted any failure; kept only to show the difference.
@@ -1529,16 +1531,50 @@ const KNOWN: &[(&str, &str, &[Op])] = &[
             Op::Step(0),
         ],
     ),
-];
-
-const OPEN: &[(&str, &str, &[Op])] = &[
     // A delayed `step.started` can arrive after a newer head page that contains no comparable `durable.seq`.
     (
         "late step after the newest page",
         "order ses_0",
         &[Op::Step(0), Op::Step(0), Op::Model(0), Op::SyncMessages(0), Op::Release(Read::Head, 0)],
     ),
+    (
+        "late steps after the newest page",
+        "order ses_1",
+        &[Op::Step(1), Op::Step(1), Op::Step(1), Op::SyncMessages(1), Op::Release(Read::Head, 1)],
+    ),
+    (
+        "older load during a deferred step refresh",
+        "transcript ses_1",
+        &[
+            Op::SyncMessages(1),
+            Op::Release(Read::Head, 1),
+            Op::Reconnect,
+            Op::LoadOlder(1),
+            Op::Step(1),
+            Op::Deliver(1),
+            Op::Release(Read::Older, 1),
+            Op::Step(1),
+            Op::Step(1),
+        ],
+    ),
+    (
+        "late steps during the replacement head read",
+        "order ses_0",
+        &[Op::Step(0), Op::Step(0), Op::Model(0), Op::Step(0), Op::SyncMessages(0), Op::Release(Read::Head, 0)],
+    ),
+    (
+        "a failed older load keeps the current page",
+        "transcript ses_1",
+        &[Op::SyncMessages(1), Op::Release(Read::Head, 1), Op::LoadOlder(1), Op::Fail(Read::Older, 1)],
+    ),
+    (
+        "a reconnect breaks the observed tail sequence",
+        "transcript ses_0",
+        &[Op::Step(0), Op::SyncMessages(0), Op::Deliver(4), Op::Model(0), Op::Reconnect, Op::Step(0), Op::Model(0)],
+    ),
 ];
+
+const OPEN: &[(&str, &str, &[Op])] = &[];
 
 #[test]
 fn known_sequences_pass() {

@@ -123,8 +123,8 @@ impl Held {
             let events = mail.events();
             match remote.try_send(mail) {
                 Ok(()) => {
-                self.events -= events;
-            }
+                    self.events -= events;
+                }
                 Err(Some(mail)) => {
                     self.mail.push_front(mail);
                     return true;

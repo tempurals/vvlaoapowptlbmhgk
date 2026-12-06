@@ -1,5 +1,5 @@
 //! Looks first in `OPENCODE_CHANNEL`, then the client's default channel, then other registrations. Among scanned
-//! services, prefer one owned by the resolved `opencode` binary; otherwise prefer the newest. Discovery never
+//! services, prefer one owned by the resolved native server binary; otherwise prefer the newest. Discovery never
 //! modifies a registration or stops a service.
 
 use std::path::{Path, PathBuf};
@@ -37,9 +37,9 @@ pub struct Missing {
 }
 
 /// Discovers a ready, compatible service. `env_channel` is `OPENCODE_CHANNEL`. Among the scanned
-/// registrations it prefers the service of the TypeScript binary [`TsCommand::from_env`] resolves.
+/// registrations it prefers the service of the native server [`crate::server_command::from_env`] resolves.
 pub async fn discover(transport: &dyn Transport, paths: &Paths, env_channel: Option<&str>) -> Result<Found, Missing> {
-    discover_with(transport, paths, env_channel, &Owner::new(TsCommand::from_env())).await
+    discover_with(transport, paths, env_channel, &Owner::new(crate::server_command::from_env())).await
 }
 
 /// [`discover`], preferring the service `owner` runs among the scanned registrations.

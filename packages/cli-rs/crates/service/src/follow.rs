@@ -194,7 +194,7 @@ mod tests {
                 .replies(OLD, [Reply::json(200, HEALTH), Reply::Refused])
                 .reply(NEW, Reply::json(200, HEALTH)),
         );
-        let env = Env { ts_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
+        let env = Env { server_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
         let options = connect::Options::default();
         let connection = connect::resolve(server.clone(), &paths, &env, &options).await.unwrap();
         let client = client(server.clone(), &connection, &paths, &env).unwrap();
@@ -233,7 +233,7 @@ mod tests {
                 .reply(NEW, Reply::json(200, HEALTH))
                 .reply(NEW_TOKEN, Reply::json(200, r#"{"data":{"ticket":"t1","expires_in":60}}"#)),
         );
-        let env = Env { ts_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
+        let env = Env { server_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
         let connection = connect::resolve(server.clone(), &paths, &env, &Default::default()).await.unwrap();
         let client = client(server.clone(), &connection, &paths, &env).unwrap();
         register(&paths, 5000, "new");
@@ -268,7 +268,7 @@ mod tests {
                 .replies(OLD, [Reply::json(200, HEALTH), Reply::Refused])
                 .reply(NEW, Reply::json(200, HEALTH)),
         );
-        let env = Env { ts_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
+        let env = Env { server_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
         let connection = connect::resolve(server.clone(), &paths, &env, &Default::default()).await.unwrap();
         let client = client(server.clone(), &connection, &paths, &env).unwrap();
         let endpoint = || {

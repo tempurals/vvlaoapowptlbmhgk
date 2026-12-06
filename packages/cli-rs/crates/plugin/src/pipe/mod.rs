@@ -196,13 +196,11 @@ impl Config {
     }
 }
 
-/// The version `binary --version` prints as Bun (with `BUN_BE_BUN=1`, which makes an opencode binary Bun and changes
-/// nothing for Bun), when it prints one version alone within a second: opencode without `BUN_BE_BUN` prints
-/// `opencode v…`, and `mise` its version and platform. It runs as the JS host does, apart from any project: in the
-/// binary's directory, with the allowlisted environment.
+/// Evaluates Bun.version to distinguish a JavaScript runtime from a native server with a numeric version.
+/// The probe runs outside projects with the JS host's allowlisted environment and a one-second deadline.
 fn bun_version(binary: &Path) -> Option<String> {
     let mut child = std::process::Command::new(binary)
-        .arg("--version")
+        .args(["--eval", "process.stdout.write(Bun.version)"])
         .current_dir(binary.parent()?)
         .env_clear()
         .envs(std::env::vars_os().filter(|(name, _)| inherited(name)))
@@ -3330,11 +3328,12 @@ mod tests {
         let opencode = |bun: &str| {
             format!("#!/bin/sh\nif [ \"$BUN_BE_BUN\" = 1 ]; then echo {bun}; else echo opencode v0.0.0-dev; fi\n")
         };
-        let (server, old, tools, shims) =
-            (root.join("server"), root.join("old"), root.join("tools"), root.join("shims"));
+        let (server, old, tools, shims, native) =
+            (root.join("server"), root.join("old"), root.join("tools"), root.join("shims"), root.join("native"));
         let work = root.join("work");
         script(&server.join("opencode"), &opencode("1.4.4"));
         script(&old.join("opencode"), &opencode("1.3.9"));
+        script(&native.join("opencode-server"), "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 2.4.3\n");
         let failing = root.join("failing");
         script(&failing.join("opencode"), "#!/bin/sh\necho 1.4.4\nexit 1\n");
         script(&work.join("bin/opencode"), &opencode("1.4.4"));
@@ -3366,6 +3365,8 @@ mod tests {
         assert_eq!(from(known, &all, None), chosen(&server.join("opencode"), true, "1.4.4"));
         let too_old = Server::Local(Some(old.join("opencode")));
         assert_eq!(from(too_old, &all, None), chosen(&tools.join("bun"), false, "1.4.2"));
+        let rust_server = Server::Local(Some(native.join("opencode-server")));
+        assert_eq!(from(rust_server, &all, None), chosen(&tools.join("bun"), false, "1.4.2"));
         let projects = Server::Local(Some(work.join("bin/opencode")));
         assert_eq!(from(projects, &all, None), chosen(&tools.join("bun"), false, "1.4.2"));
         // It is not: the path's first `opencode` that answers, past the shim, the old one and one that fails.

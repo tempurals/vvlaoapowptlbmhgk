@@ -1,8 +1,8 @@
 //! Connects the way the CLI does and prints the server version from `/api/info`.
 //!
 //! `cargo run -p opencode-service --example connect [-- --print-logs] [--server URL]
-//! [--standalone] [--no-autostart]`. Without a running service it starts the TypeScript one
-//! (`OPENCODE_TS_BIN`, else `opencode`).
+//! [--standalone] [--no-autostart]`. Without a running service it starts the native one
+//! (`OPENCODE_SERVER_BIN`, else sibling/PATH `opencode-server`).
 
 use opencode_api::transport::Reqwest;
 use opencode_local::paths::Paths;

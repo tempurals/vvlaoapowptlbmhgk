@@ -744,6 +744,7 @@ fn a_page_whose_commands_have_no_id_draws_and_settles() {
     let (pipe, log) = probe(config);
     let tui = &pipe.harness.tui;
     tui.keymap.dispatch("v2probe.inline", None);
+    pipe.harness.wait_for("inline page");
     pipe.retired();
     let quiet = opencode_plugin::pipe::crossed();
     std::thread::sleep(Duration::from_millis(400));

@@ -179,7 +179,7 @@ process.exit(0)
             std::fs::write(paths.state.join("service-oc-x.json"), entry).unwrap();
         };
         register(4096);
-        let env = Env { ts_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
+        let env = Env { server_bin: Some("/nonexistent/opencode-server".to_owned()), ..Env::default() };
         let context = Context { server: ServerFlags { standalone: false, server: None }, args: Vec::new() };
         let transport = Arc::new(Restarting::default());
         let server = connect_in(&context, &paths, &env, false, true, transport.clone()).await.unwrap();
@@ -254,7 +254,7 @@ process.exit(0)
             _ => None,
         })
         .unwrap();
-        let env = Env { ts_bin: Some(program.to_string_lossy().into_owned()), ..Env::default() };
+        let env = Env { server_bin: Some(program.to_string_lossy().into_owned()), ..Env::default() };
         let context = Context { server: ServerFlags { standalone: true, server: None }, args: Vec::new() };
         // The commands bind the result as these lines do; `let (_, client)` stopped the server here.
         let server = connect_in(&context, &paths, &env, false, false, Arc::new(Reqwest::default())).await.unwrap();

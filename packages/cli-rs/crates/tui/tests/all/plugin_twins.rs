@@ -62,7 +62,10 @@ impl RecordedHarness {
             if seen {
                 return;
             }
-            assert!(std::time::Instant::now() < deadline, "startup metadata fetches did not reach the server: {paths:?}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup metadata fetches did not reach the server: {paths:?}"
+            );
             self.harness.app.advance(Duration::from_millis(16));
             self.harness.app.render();
         }

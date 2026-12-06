@@ -12,6 +12,7 @@ use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 
 mod builtins;
+mod http_policy;
 mod pty;
 mod rpc_bridge;
 mod vault;
@@ -335,39 +336,152 @@ impl App {
     }
 }
 
-#[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let mut port: u16 = 0;
-    let mut directory = std::env::current_dir()?.to_string_lossy().into_owned();
-    let mut rpc_bridge_socket: Option<std::path::PathBuf> = None;
+fn main() -> std::io::Result<()> {
+    let mut port: Option<u16> = None;
+    let mut hostname = None;
+    let mut directory = None;
+    let mut rpc_bridge_socket = None;
+    let mut cors = Vec::new();
+    let mut service = false;
+    let mut stdio = false;
+    let mut legacy = true;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        let invalid =
+            || std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("Invalid or missing value for {arg}"));
         match arg.as_str() {
-            "--port" => port = args.next().and_then(|value| value.parse().ok()).unwrap_or(0),
-            "--directory" | "-d" => directory = args.next().unwrap_or(directory),
-            "--version" => {
+            "serve" => legacy = false,
+            "--service" => service = true,
+            "--stdio" => stdio = true,
+            "--port" => port = Some(args.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?),
+            "--hostname" => hostname = Some(args.next().ok_or_else(invalid)?),
+            "--directory" | "-d" => directory = Some(args.next().ok_or_else(invalid)?),
+            "--help" | "-h" => {
+                println!(
+                    "Usage: opencode-server [serve] [--service | --stdio] [--hostname HOST] [--port PORT] [--directory DIR] [--rpc-bridge SOCKET]\n       opencode-server --version"
+                );
+                return Ok(());
+            }
+            "--version" | "-v" => {
                 println!("{VERSION}");
                 return Ok(());
             }
             "--pty-daemon" => {
-                let socket = args.next().unwrap_or_default();
+                let socket = args.next().ok_or_else(invalid)?;
                 return vault::serve(std::path::Path::new(&socket));
             }
-            "--rpc-bridge" => rpc_bridge_socket = args.next().map(std::path::PathBuf::from),
-            other => eprintln!("opencode-server: unknown argument {other}"),
+            "--rpc-bridge" => rpc_bridge_socket = Some(std::path::PathBuf::from(args.next().ok_or_else(invalid)?)),
+            "--cors" => cors.push(args.next().ok_or_else(invalid)?),
+            "--log-level" => {
+                args.next().ok_or_else(invalid)?;
+            }
+            "--print-logs" => {}
+            other if other.starts_with("--port=") => port = Some(other[7..].parse().map_err(|_| invalid())?),
+            other if other.starts_with("--hostname=") => hostname = Some(other[11..].to_owned()),
+            other if other.starts_with("--cors=") => cors.push(other[7..].to_owned()),
+            other if other.starts_with("--log-level=") => {}
+            other => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("Unknown argument {other}")));
+            }
         }
     }
-
+    if service && stdio {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "--service and --stdio cannot be combined"));
+    }
+    let directory = directory.unwrap_or(std::env::current_dir()?.to_string_lossy().into_owned());
     let paths = opencode_local::paths::Paths::from_env()?;
-    let store = Store::open(paths.data.join("rust").join("sessions.db"))?;
-    let config = read_config(&paths.config, &paths.data);
-    let mcp = start_mcp(&config).await;
-    println!("mcp: {} tools from {} servers", mcp.entries.len(), mcp.clients.len());
-
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    let address = listener.local_addr()?;
-    let url = format!("http://127.0.0.1:{}", address.port());
-
+    let channel = opencode_local::channel::Channels::from_env().channel;
+    let registration =
+        (service || (legacy && !stdio)).then(|| paths.state.join(opencode_local::channel::filename(&channel)));
+    let service_config = opencode_local::service_config::ServiceConfig::new(&paths, &channel);
+    let saved = if service { service_config.read().map_err(std::io::Error::other)? } else { Default::default() };
+    if cors.is_empty() {
+        cors = saved.cors.clone().unwrap_or_default();
+    }
+    if service && let Some(env) = opencode_local::service_config::process_env(saved.env.as_ref()) {
+        for (name, value) in env {
+            // SAFETY: no runtime, logger or other threads have started yet.
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+    }
+    let inherited_password =
+        std::env::var("OPENCODE_PASSWORD").or_else(|_| std::env::var("OPENCODE_SERVER_PASSWORD")).ok();
+    if stdio {
+        // SAFETY: the runtime, lock heartbeat and all tool/MCP subprocesses start only after this point.
+        unsafe {
+            std::env::remove_var("OPENCODE_PASSWORD");
+            std::env::remove_var("OPENCODE_SERVER_PASSWORD");
+        }
+    }
+    let startup_lock = if service {
+        Some(
+            opencode_local::lock::acquire(
+                &paths.locks(),
+                &registration.as_ref().unwrap().to_string_lossy(),
+                &Default::default(),
+            )
+            .map_err(std::io::Error::other)?,
+        )
+    } else {
+        None
+    };
+    let generated = saved
+        .password
+        .as_deref()
+        .filter(|value| value.is_empty())
+        .map(|_| format!("{}{}", opencode_local::id::v4(), opencode_local::id::v4()));
+    let password = if service {
+        Some(
+            service_config
+                .password(generated.as_deref().or(saved.password.as_deref()))
+                .map_err(std::io::Error::other)?,
+        )
+    } else {
+        inherited_password
+    };
+    let hostname = hostname.or(saved.hostname).unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = port
+        .or(saved.port)
+        .unwrap_or_else(|| if service { opencode_local::channel::default_port(&channel, cfg!(windows)) } else { 0 });
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async move {
+        if service && let Some(info) = opencode_local::registration::read(registration.as_ref().unwrap()) {
+            let client = opencode_api::transport::client_builder().timeout(std::time::Duration::from_secs(2)).build().map_err(std::io::Error::other)?;
+            let mut request = client.get(format!("{}/api/info", info.url.trim_end_matches('/')));
+            if let Some(password) = &info.password { request = request.basic_auth("opencode", Some(password)); }
+            if let Ok(response) = opencode_api::transport::fetch(request).await && response.status().is_success()
+                && let Ok(body) = response.json::<Value>().await
+                && body["pid"].as_u64() == Some(u64::from(info.pid)) && body["version"].is_string() {
+                return Ok(());
+            }
+        }
+        #[cfg(unix)]
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let _lease = if stdio {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buffer = [0; 4096];
+                loop {
+                    match std::io::stdin().read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = shutdown_tx.send(());
+            });
+            None
+        } else { Some(shutdown_tx) };
+        let store = Store::open(paths.data.join("rust").join("sessions.db"))?;
+        let config = read_config(&paths.config, &paths.data);
+        let mcp = start_mcp(&config).await;
+        eprintln!("mcp: {} tools from {} servers", mcp.entries.len(), mcp.clients.len());
+        let listener = tokio::net::TcpListener::bind((hostname.as_str(), port)).await?;
+        let address = listener.local_addr()?;
+        let url = format!("http://{address}");
     let (bus, _) = tokio::sync::broadcast::channel(512);
     let credentials_file = paths.data.join("credentials.json");
     let automations_file = paths.data.join("automations.json");
@@ -469,32 +583,156 @@ async fn main() -> std::io::Result<()> {
         spawn_goal_loop(&app, &session);
     }
 
-    let registration = paths.state.join(opencode_local::channel::filename("latest"));
-    write_registration(&registration, &url)?;
-    println!("opencode-server listening on {url} (registration: {})", registration.display());
-
-    let served = axum::serve(listener, router(app)).with_graceful_shutdown(shutdown());
-    let result = served.await;
-    let _ = std::fs::remove_file(&registration);
+    #[cfg(unix)]
+    if service {
+        // The autostart client's stderr reader ends when that client exits. Keep the daemon's diagnostics on disk
+        // so a later request cannot panic or terminate it by writing to that closed pipe.
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(&paths.log)?;
+        let log = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(paths.log.join("opencode-server.log"))?;
+        // SAFETY: fd 2 is the open standard error descriptor, and ManuallyDrop prevents closing it.
+        let mut stderr = std::mem::ManuallyDrop::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(2) });
+        rustix::io::dup2(&log, &mut stderr)?;
+    }
+    let instance_id = opencode_local::id::v4();
+    if let Some(file) = &registration {
+        write_registration(file, &url, password.as_deref(), &instance_id)?;
+    }
+    drop(startup_lock);
+    if stdio {
+        use std::io::Write;
+        println!("{}", json!({ "url": url }));
+        std::io::stdout().flush()?;
+    } else {
+        eprintln!("opencode-server listening on {url}");
+    }
+    let routes = http_policy::apply(startup_authorization(router(app), password), cors);
+    let watched = registration.clone();
+    let identity = instance_id.clone();
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+    let served = axum::serve(listener, routes).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                #[cfg(unix)]
+                { terminate.recv().await; }
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            } => {}
+            _ = shutdown_rx => {}
+            _ = async {
+                let Some(file) = watched else { return std::future::pending::<()>().await; };
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    if !opencode_local::registration::read(&file).is_some_and(|info| info.id.as_deref() == Some(&identity)) { return; }
+                }
+            } => {}
+        }
+        let _ = stopped_tx.send(());
+    });
+    let served = std::future::IntoFuture::into_future(served);
+    tokio::pin!(served);
+    let result = tokio::select! {
+        result = &mut served => result,
+        _ = async {
+            let _ = stopped_rx.await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        } => Ok(()),
+    };
+    if let Some(file) = registration
+        && opencode_local::registration::read(&file).is_some_and(|info| info.id.as_deref() == Some(&instance_id)) {
+        let _ = std::fs::remove_file(file);
+    }
     result
+    })
 }
 
-async fn shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Ticketed upgrade handlers validate their own single-use credentials; every other API needs Basic auth.
+fn startup_authorization(router: Router, password: Option<String>) -> Router {
+    let Some(password) = password.filter(|password| !password.is_empty()) else {
+        return router;
+    };
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
+    router.layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
+        let token = token.clone();
+        async move {
+            let route =
+                request.extensions().get::<axum::extract::MatchedPath>().map(|path| path.as_str()).unwrap_or_default();
+            let url = opencode_api_types::js::parse_url(&format!("http://localhost{}", request.uri())).ok();
+            let parameter = |name: &str| {
+                url.as_ref()
+                    .and_then(|url| url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned()))
+                    .filter(|value| !value.is_empty())
+            };
+            let upgrade = request.method() == axum::http::Method::GET
+                && request
+                    .headers()
+                    .get("upgrade")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+                && request
+                    .headers()
+                    .get("connection")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case("upgrade")));
+            let ticketed = upgrade
+                && ((matches!(
+                    route,
+                    "/api/pty/{pty}/connect"
+                        | "/api/experimental/persistent-pty/{pty}/connect"
+                        | "/api/experimental/client-mcp"
+                ) && parameter("ticket").is_some())
+                    || (route == "/api/experimental/browser/tunnel"
+                        && request
+                            .headers()
+                            .get("x-opencode-browser-ticket")
+                            .and_then(|value| value.to_str().ok())
+                            .is_some_and(|value| !value.trim().is_empty())));
+            let credential = parameter("auth_token").or_else(|| {
+                let header = request.headers().get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+                let (kind, value) = header.split_once(char::is_whitespace)?;
+                kind.eq_ignore_ascii_case("basic").then(|| value.trim().to_owned())
+            });
+            if ticketed
+                || (request.method() == axum::http::Method::GET && route == "/auth/connect/{code}")
+                || credential.as_deref() == Some(token.as_str())
+            {
+                return next.run(request).await;
+            }
+            let challenge = request.headers().get("sec-fetch-mode").is_none_or(|value| value == "navigate");
+            let mut response = (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "_tag": "UnauthorizedError", "message": "Authentication required" })),
+            )
+                .into_response();
+            if challenge {
+                response.headers_mut().insert(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    axum::http::HeaderValue::from_static("Basic realm=\"Secure Area\""),
+                );
+            }
+            response
+        }
+    }))
 }
 
-/// Writes the service registration the way the TypeScript server does: JSON, mode 0600, replaced through a rename.
-fn write_registration(file: &std::path::Path, url: &str) -> std::io::Result<()> {
+/// Atomic private registration; each contender uses its own temporary file.
+fn write_registration(file: &std::path::Path, url: &str, password: Option<&str>, id: &str) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let body = json!({ "version": VERSION, "url": url, "pid": std::process::id() });
-    let temporary = file.with_extension("json.tmp");
+    let mut body = json!({ "id": id, "version": VERSION, "url": url, "pid": std::process::id() });
+    if let Some(password) = password {
+        body["password"] = json!(password);
+    }
+    let temporary = file.with_extension(format!("{id}.tmp"));
     {
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o600);
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         options.open(&temporary)?.write_all(body.to_string().as_bytes())?;
     }
     std::fs::rename(&temporary, file)
