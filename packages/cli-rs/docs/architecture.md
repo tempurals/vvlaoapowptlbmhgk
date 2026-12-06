@@ -39,8 +39,8 @@ Two tests hold the table to the TypeScript tree: `src/tests/tree.rs` against the
 dumps, and `src/tests/output.rs` byte for byte against the help and usage errors that `script/gen/cli-output.ts`
 records.
 
-`uninstall` and `plugin list/add/update` and package `plugin check` still delegate to TypeScript
-(`crates/service/src/delegate.rs`). Server startup, `plugin remove`, `plugin types`, and local script
+`uninstall` and `plugin add/update` and package `plugin check` still delegate to TypeScript
+(`crates/service/src/delegate.rs`). Server startup, `plugin list`, `plugin remove`, `plugin types`, and local script
 `plugin check` run natively ([`plugins.md`](plugins.md#types)).
 
 ## Talking to the server

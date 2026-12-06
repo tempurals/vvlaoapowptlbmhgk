@@ -1,0 +1,552 @@
+{
+  "upstream": "fc18f0a280e3dc94f1d183a05154d8f54cf2cd4f",
+  "environment": {
+    "host": "instabox",
+    "profile": "release",
+    "OPENCODE_RS_REQUIRE_TS": "1",
+    "OPENCODE_RS_REQUIRE_NATIVE_SERVER": "1"
+  },
+  "gates": {
+    "fmt": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "clippy": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "clippy",
+        "--release",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "deps": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-cli",
+        "--test",
+        "deps"
+      ],
+      "exit": 0,
+      "suites": 1,
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0
+    },
+    "workspace": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "--workspace",
+        "--no-fail-fast"
+      ],
+      "exit": 0,
+      "suites": 60,
+      "passed": 2539,
+      "failed": 0,
+      "ignored": 29
+    },
+    "build": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-server",
+        "-p",
+        "opencode-cli",
+        "--bin",
+        "opencode-server",
+        "--bin",
+        "opencode-native"
+      ],
+      "exit": 0,
+      "suites": 0,
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "opencode-server": {
+      "sha256": "16c387b6a07632214b65e13f523bff10d05b52b6ca1d77167fa2da6db2a22d1e",
+      "bytes": 32923440
+    },
+    "opencode-native": {
+      "sha256": "97bb4aca02d9e8d6546cd376a58edba81aad968db9fb5c02d5f4a67ac9551852",
+      "bytes": 145564280
+    }
+  },
+  "parity": {
+    "parity": {
+      "command": [
+        "python3",
+        "scripts/parity.py"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "session.message                      200   200  ok",
+        "session.context                      200   200  ok",
+        "session.diff                         200   200  ok",
+        "session.form                         200   200  ok",
+        "session.inbox                        200   200  ok",
+        "session.permission                   200   200  ok"
+      ]
+    },
+    "media-parity": {
+      "command": [
+        "python3",
+        "scripts/media_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/plugin-list"
+      ],
+      "exit": 0,
+      "passes": 12,
+      "tail": [
+        "unknown-variant              rust=400 ts=400 PASS",
+        "zero-count                   rust=400 ts=400 PASS",
+        "invalid-aspect               rust=400 ts=400 PASS",
+        "rate-limit                   rust=502 ts=502 PASS",
+        "empty-provider-result        rust=502 ts=502 PASS",
+        "12/12 controlled image cases passed; success bodies and provider requests compared exactly"
+      ]
+    },
+    "image-protocol-parity": {
+      "command": [
+        "python3",
+        "scripts/image_protocol_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/plugin-list"
+      ],
+      "exit": 0,
+      "passes": 22,
+      "tail": [
+        "minimax-images       rust=400 ts=400 fields=same PASS",
+        "minimax-aspect       rust=400 ts=400 fields=same PASS",
+        "cloudflare-n         rust=400 ts=400 fields=same PASS",
+        "google-filtered      rust=502 ts=502 fields=same PASS",
+        "minimax-filtered     rust=502 ts=502 fields=same PASS",
+        "alibaba-empty        rust=502 ts=502 fields=same PASS"
+      ]
+    },
+    "video-parity": {
+      "command": [
+        "python3",
+        "scripts/video_parity.py",
+        "--source-root",
+        "/data/work/upstream",
+        "--rust-bin",
+        "/data/work/upstream/packages/cli-rs/target/release/opencode-server",
+        "--log-dir",
+        "/data/verification/plugin-list"
+      ],
+      "exit": 0,
+      "passes": 7,
+      "tail": [
+        "xai              rust=200 ts=200 submit=same polls=same PASS",
+        "openrouter       rust=200 ts=200 submit=same polls=same PASS",
+        "minimax-h3       rust=200 ts=200 submit=same polls=same PASS",
+        "minimax-hailuo   rust=200 ts=200 submit=same polls=same PASS",
+        "google           rust=200 ts=200 submit=same polls=same PASS",
+        "seedance         rust=200 ts=200 submit=same polls=same PASS"
+      ]
+    },
+    "http-policy-parity": {
+      "command": [
+        "python3",
+        "/data/verification/plugin-list/http_policy_parity.py"
+      ],
+      "exit": 0,
+      "passes": 14,
+      "tail": [
+        "preflight                    rust=204 ts=204 PASS",
+        "foreign-preflight            rust=204 ts=204 PASS",
+        "terminal-token-preflight     rust=204 ts=204 PASS",
+        "terminal-token-header        rust=403 ts=403 PASS",
+        "terminal-token-origin        rust=403 ts=403 PASS",
+        "mcp-token-origin             rust=403 ts=403 PASS"
+      ]
+    },
+    "custom-cors": {
+      "command": [
+        "python3",
+        "/data/verification/plugin-list/custom_cors_check.py"
+      ],
+      "exit": 0,
+      "passes": 2,
+      "tail": [
+        "stdio custom origin allowed, reflected, and authenticated PASS",
+        "service custom origin allowed, reflected, and authenticated PASS"
+      ]
+    },
+    "python-tests": {
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts",
+        "-p",
+        "test_*.py"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "....",
+        "----------------------------------------------------------------------",
+        "Ran 4 tests in 0.000s",
+        "",
+        "OK"
+      ]
+    },
+    "core-benchmarks": {
+      "command": [
+        "bun",
+        "run",
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "opencode-core",
+        "--",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit": 0,
+      "passes": 0,
+      "tail": [
+        "   Doc-tests opencode_core",
+        "",
+        "running 0 tests",
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        ""
+      ]
+    }
+  },
+  "additional_checks": {
+    "drift": {
+      "exit": 0,
+      "log": "/data/verification/plugin-list/drift.log"
+    },
+    "plugin-machines": {
+      "exit": 0,
+      "log": "/data/verification/plugin-list/plugin-machines.log"
+    },
+    "metadata-regression": {
+      "exit": 0,
+      "log": "/data/verification/plugin-list/metadata-regression.log"
+    },
+    "entrypoint-oracle": {
+      "exit": 0,
+      "log": "/data/verification/plugin-list/entrypoint-oracle.log"
+    },
+    "entrypoint-regression": {
+      "exit": 0,
+      "log": "/data/verification/plugin-list/entrypoint-regression.log"
+    }
+  },
+  "entrypoint_oracle": {
+    "cases": 288,
+    "sha256": "62604a25dbd6a405eda1360026ca0fda09422e7dd2c69807668c0d5e879fa522",
+    "log": "/data/verification/plugin-list/entrypoint-oracle.log"
+  },
+  "regression": {
+    "test": "lists_server_plugins_natively_and_filters_builtin_rows",
+    "before_exit": 101,
+    "after_exit": 0,
+    "review_before_exit": 101,
+    "review_fixes": [
+      "invalid file URLs fail",
+      "filesystem discovery errors propagate",
+      "invalid Git lockfiles fall back"
+    ],
+    "typescript_oracle": [
+      {
+        "case": "empty",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "No plugins found\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "builtin-hidden",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "No plugins found\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "builtin-visible",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "ID             VERSION  SOURCE\nalpha          0123456  fixture-plugin\nopencode.core  -        builtin\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "server-sorting",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "ID         VERSION  SOURCE\n-          -        sdk\nalpha      -        a-plugin\nalpha      0123456  fixture-plugin\nunicode\ud83d\ude00  1234567  unicode\nZeta       local    /work/zeta\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "local-discovery",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "ID  VERSION  SOURCE\n-   local    <root>/home/.config/opencode/manual\n-   local    <root>/home/.config/opencode/plugins/global\n-   local    <root>/work/.opencode/plugins/project\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "local-exports",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "ID  VERSION  SOURCE\n-   local    <root>/home/.config/opencode/conventional\n-   local    <root>/home/.config/opencode/file-url\n-   local    <root>/home/.config/opencode/mapped\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "cached-packages",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "ID  VERSION  SOURCE\n-   2.0.0    @scope/package@^1\n-   1.0.0    fixture-plugin\n-   0123456  github:fixture/plugin\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "shared-package",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "ID     VERSION  SOURCE\nalpha  0123456  fixture-plugin\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "overlay",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "ID  VERSION  SOURCE\n-   local    <root>/home/.config/opencode/overlay\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "symlink-discovery",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "ID  VERSION  SOURCE\n-   local    <root>/home/.config/opencode/plugins/link\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "invalid-lockfile",
+        "exit": 0,
+        "comparison": "exact",
+        "record": {
+          "exit": 0,
+          "stdout": "ID  VERSION  SOURCE\n-   bbbbbbb  github:fixture/plugin\n",
+          "stderr": "",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "remote-file-url",
+        "exit": 0,
+        "comparison": "exit, stdout, requests, and nonempty stderr; diagnostic wording differs",
+        "record": {
+          "exit": 1,
+          "stdout": "",
+          "stderr": "Error: File URL host must be \"localhost\" or empty on linux\n",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "encoded-file-separator",
+        "exit": 0,
+        "comparison": "exit, stdout, requests, and nonempty stderr; diagnostic wording differs",
+        "record": {
+          "exit": 1,
+          "stdout": "",
+          "stderr": "Error: File URL path must not include encoded / characters\n",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      },
+      {
+        "case": "project-filesystem-error",
+        "exit": 0,
+        "comparison": "exit, stdout, requests, and nonempty stderr; diagnostic wording differs",
+        "record": {
+          "exit": 1,
+          "stdout": "",
+          "stderr": "Error: Too many levels of symbolic links (os error 40)\n",
+          "requests": {
+            "reads": [
+              "GET /api/info",
+              "GET /api/plugin?location[directory]=<root>/work"
+            ],
+            "writes": []
+          }
+        }
+      }
+    ]
+  },
+  "logs": "/data/verification/plugin-list",
+  "limits": "Full Rust parity remains incomplete; see packages/cli-rs/docs/port-status.md."
+}

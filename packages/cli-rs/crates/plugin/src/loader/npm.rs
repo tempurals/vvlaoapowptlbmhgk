@@ -44,6 +44,56 @@ pub fn name(spec: &str) -> Option<String> {
     parse(spec)?.name
 }
 
+pub fn version(spec: &str, cache: &Path) -> Option<String> {
+    let target = parse(spec)?;
+    let base = cache.join("npm").join(key(spec, Some(&target)));
+    let base = generation(&base).unwrap_or(base);
+    let name = target.name.or_else(|| first_dependency(&base))?;
+    if !valid_name(&name) {
+        return None;
+    }
+    if target.kind == Kind::Git {
+        for lock in [base.join("package-lock.json"), base.join("node_modules/.package-lock.json")] {
+            let Some(lock) = read_json(&lock) else { continue };
+            let Some(packages) = lock.get("packages").and_then(serde_json::Value::as_object) else { continue };
+            if !packages.values().all(|package| {
+                package
+                    .as_object()
+                    .is_some_and(|package| package.get("resolved").is_none_or(serde_json::Value::is_string))
+            }) {
+                continue;
+            }
+            let Some(resolved) = packages
+                .get(&format!("node_modules/{name}"))
+                .and_then(|package| package.get("resolved"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            if let Some(revision) = resolved
+                .split_once('#')
+                .map(|(_, fragment)| fragment.split("::").next().unwrap_or_default())
+                .filter(|revision| {
+                    matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            {
+                return Some(revision.to_owned());
+            }
+        }
+    }
+    let manifest = read_json(&base.join("node_modules").join(name).join("package.json"))?;
+    if manifest.get("dependencies").is_some_and(|dependencies| {
+        !dependencies.as_object().is_some_and(|dependencies| dependencies.values().all(serde_json::Value::is_string))
+    }) {
+        return None;
+    }
+    manifest.get("version")?.as_str().filter(|version| !version.is_empty()).map(str::to_owned)
+}
+
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
 /// What `npm-package-arg` makes of a spec, as far as the key and the name go.
 #[derive(Debug, PartialEq, Eq)]
 struct Target {
@@ -614,7 +664,7 @@ mod tests {
     #[test]
     fn rejected_generations_are_never_resolved() {
         let temp = opencode_util::temp::tempdir().unwrap();
-        let cache = std::fs::canonicalize(temp.path()).unwrap();
+        let cache = super::super::real(temp.path()).unwrap();
         let root = cache.join("npm/fixture-plugin@latest");
         for generation in ["100", "200", "300"] {
             std::fs::create_dir_all(root.join(generation).join("node_modules/fixture-plugin")).unwrap();
@@ -627,6 +677,41 @@ mod tests {
                 expected.map(|generation| root.join(generation).join("node_modules/fixture-plugin"))
             );
         }
+    }
+
+    #[test]
+    fn package_versions_follow_the_accepted_generation_and_git_lock_revision() {
+        let temp = opencode_util::temp::tempdir().unwrap();
+        let cache = temp.path();
+        for (generation, version) in [("100", "1.0.0"), ("200", "2.0.0")] {
+            let directory =
+                cache.join("npm/@scope/fixture@latest").join(generation).join("node_modules/@scope/fixture");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("package.json"), serde_json::json!({ "version": version }).to_string())
+                .unwrap();
+        }
+        assert_eq!(version("@scope/fixture", cache).as_deref(), Some("2.0.0"));
+        std::fs::write(cache.join("npm/@scope/fixture@latest/200.rejected"), "").unwrap();
+        assert_eq!(version("@scope/fixture", cache).as_deref(), Some("1.0.0"));
+        std::fs::write(
+            cache.join("npm/@scope/fixture@latest/100/node_modules/@scope/fixture/package.json"),
+            r#"{"version":"1.0.0","dependencies":{"invalid":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(version("@scope/fixture", cache), None);
+        let spec = "github:fixture/plugin";
+        let root = cache.join("npm").join(cache_key(spec)).join("100");
+        std::fs::create_dir_all(root.join("node_modules/plugin")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"dependencies":{"plugin":"*"}}"#).unwrap();
+        std::fs::write(root.join("node_modules/plugin/package.json"), r#"{"version":"3.0.0"}"#).unwrap();
+        assert_eq!(version(spec, cache).as_deref(), Some("3.0.0"));
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let lock = serde_json::json!({ "packages": { "node_modules/plugin": { "resolved": format!("git+https://example.test/plugin.git#{revision}::path:plugin") } } });
+        std::fs::write(root.join("node_modules/.package-lock.json"), lock.to_string()).unwrap();
+        assert_eq!(version(spec, cache).as_deref(), Some(revision));
+        std::fs::write(root.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(version(spec, cache).as_deref(), Some(revision));
+        assert_eq!(version("missing", cache), None);
     }
 
     #[cfg(unix)]

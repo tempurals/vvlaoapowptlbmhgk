@@ -792,7 +792,7 @@ pub struct PluginArgs {
 
 #[derive(Debug)]
 pub enum PluginCommand {
-    List,
+    List { builtin: bool },
     Add,
     Check { target: Option<String> },
     Update,
@@ -1062,7 +1062,7 @@ fn command(path: &[&str], v: &mut Values) -> Option<Command> {
         ["plugin", rest @ ..] => Command::Plugin(PluginArgs {
             command: match rest {
                 [] => None,
-                ["list"] => Some(PluginCommand::List),
+                ["list"] => Some(PluginCommand::List { builtin: v.flag("builtin") }),
                 ["add"] => Some(PluginCommand::Add),
                 ["check"] => Some(PluginCommand::Check { target: v.string("target") }),
                 ["update"] => Some(PluginCommand::Update),

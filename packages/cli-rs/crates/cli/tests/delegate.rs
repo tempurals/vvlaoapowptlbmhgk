@@ -58,7 +58,6 @@ fn every_delegated_command_gets_the_arguments_as_typed() {
     let cases: &[&[&str]] = &[
         &["uninstall", "--dry-run", "-f"],
         &["serve", "--port", "4096", "--cors", "a", "--cors", "b", "--service"],
-        &["--log-level", "debug", "plugin", "list", "--builtin"],
         &["plugin", "add", "@scope/pkg@1"],
         &["plugin", "check", "pkg", "--server", "http://127.0.0.1:1"],
         &["plugin", "update"],
@@ -74,7 +73,7 @@ fn every_delegated_command_gets_the_arguments_as_typed() {
 #[test]
 fn the_child_keeps_the_process_stdio_and_exit_code() {
     let fake = Fake::new();
-    let (output, pid) = fake.run(&["--print-logs", "plugin", "list"], "piped input\n", 7);
+    let (output, pid) = fake.run(&["--print-logs", "plugin", "update"], "piped input\n", 7);
     assert_eq!(output.status.code(), Some(7));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "piped input\n");
     // `--print-logs` prints this process's "cli starting" line before the TypeScript binary takes over.

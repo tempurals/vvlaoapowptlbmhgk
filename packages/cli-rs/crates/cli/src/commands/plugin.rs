@@ -15,10 +15,14 @@ use super::Context;
 use crate::args::{PluginArgs, PluginCommand};
 use crate::output::Exit;
 
-pub fn run(_context: &Context, args: &PluginArgs) -> error::Result<()> {
+mod list;
+mod tui_entry;
+
+pub fn run(context: &Context, args: &PluginArgs) -> error::Result<()> {
     // The TypeScript binary replaces this process, or runs beside it, so this process's queued records go first.
     match &args.command {
         None => crate::help::print(&["plugin"]),
+        Some(PluginCommand::List { builtin }) => list::run(context, *builtin),
         Some(PluginCommand::Types { dir }) => types(dir.as_deref()),
         Some(PluginCommand::Check { target: Some(target) }) if is_local_plugin(target) => check(Path::new(target)),
         Some(PluginCommand::Add) => {
