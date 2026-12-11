@@ -24,6 +24,8 @@ The client selects `OPENCODE_SERVER_BIN`, then an `opencode-server` beside its o
 then `opencode-server` on `PATH`. `OPENCODE_TS_BIN` does not select the server. Sessions, the
 background service and `cli.json` use the same paths as the TypeScript client.
 
+Remote access setup and managed-server tunnel attachment run in Rust. Validation uses loopback fixtures and synthetic certificates; see [port status](docs/port-status.md) for public-service, platform and storage limits.
+
 ## Editor
 
 rust-analyzer finds no project at the repository root. Open `packages/cli-rs`, or set

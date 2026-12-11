@@ -14,6 +14,7 @@ Crate `opencode-<name>` is in `crates/<name>`. A crate depends only on crates ab
 - `api-types`: the generated API types and request builders, with no transport. The plugin SDK uses it too.
 - `api`: the HTTP client: the generated methods, transports, the event stream, sockets.
 - `local`: the client-local files shared with the TypeScript client.
+- `tunnel`: native remote identity, issuance, TLS bridge and proxy transport.
 - `service`: finding, probing, starting and stopping the server.
 - `store`: the client's copy of the server's state, fed by the event stream.
 - `plugin-abi`: the plugin contract, its schema, and the Rust SDK of the built-in plugins.
@@ -41,10 +42,22 @@ Two tests hold the table to the TypeScript tree: `src/tests/tree.rs` against the
 dumps, and `src/tests/output.rs` byte for byte against the help and usage errors that `script/gen/cli-output.ts`
 records.
 
-`plugin add/update`, package `plugin check` and remote tunnel setup still delegate to TypeScript
+`plugin add/update` and package `plugin check` still delegate to TypeScript
 (`crates/service/src/delegate.rs`). Server startup, uninstall, `plugin list`, `plugin remove`, `plugin types`, and
 local script `plugin check` run natively ([`plugins.md`](plugins.md#types)). Uninstall previews its plan, stops all
 registered channels before cache removal, preserves data/config/state and runs supported package removals.
+
+## Native remote access
+
+`service set remote true` provisions before stopping the service or changing its configuration; `pair --remote` uses native setup and cached identity discovery. The managed server attaches the bridge and publishes its URL only after accepting a route, retaining it through reconnects and clearing it on shutdown.
+
+Native differences include synced private temporary files and metadata-last publication, pending-CSR precedence during interrupted provisioning, explicit byte/message bounds, consistent ALL_PROXY handling, a five-minute ensure deadline for every caller, visitor SNI validation and handshake/connect deadlines.
+
+Verification uses Linux loopback fixtures, synthetic certificates, cached identities and invalid proxies rejected before DNS. No real public tunnel service or Windows validation was run. The production API remains https://opentunnel.xyz with no production endpoint override. SDK-wide multi-profile management, dynamic route replacement and PROXY-protocol v1/v2 target preambles are outside the exposed service call surface. Storage has no cross-process writer exclusion or directory-descriptor confinement; endpoint symlink checks do not prevent concurrent path substitution or symlinked ancestors. Cancellation can leave private temporary files, and metadata-last per-file renames are not a multi-file crash transaction. Aborted queued frames are invalidated, but an in-progress WebSocket send cannot be recalled. Visitor HTTP authorization uses the managed server password middleware, not visitor client certificates. Fixture coverage does not establish full Rust parity.
+
+## Native key and environment integrations
+
+Native integration discovery covers 17 integrations and 26 key/environment methods; 14 builtin OAuth/external methods remain unimplemented and unadvertised. Selected stored keys take precedence over environment and configured keys, and supported provider metadata resolves request endpoints. Credential saving and rollback after failed saves are serialized within one App. Coordination across Apps or processes remains unverified. Fixture coverage does not establish full integration or Rust parity.
 
 ## Talking to the server
 

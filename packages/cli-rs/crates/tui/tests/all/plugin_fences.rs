@@ -214,12 +214,19 @@ fn what_a_renderer_asks_for_as_it_draws_is_dropped() {
 #[test]
 fn three_hundred_fences_mounted_at_once_all_fill_in() {
     let Some(mut config) = config() else { return };
-    // A queue to the JS host that takes a few parts at a time: the answer's 300 parts back it up.
+    // Hold the small queue full until the answer's 300 parts back it up, however fast the JS host reads.
     config.limits.queued = 4 << 10;
     let fences = Fences::open(config, None);
+    let scripts = fences.pipe.scripts();
+    scripts.hold_input(true);
     let before = opencode_plugin::pipe::crossed();
     let text: String = (0..300).map(|index| format!("```probe\nfence {index}\n```\n\n")).collect();
     fences.answer(&text);
+    fences.pipe.harness.wait("a part waited for the queue", || {
+        fences.now();
+        opencode_plugin::pipe::crossed().deferred_parts > before.deferred_parts
+    });
+    scripts.hold_input(false);
     fences.settled();
     let shown = mounted();
     assert_eq!((shown.len(), drawn()), (300, 300), "{shown:?}");

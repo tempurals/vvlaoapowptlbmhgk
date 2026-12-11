@@ -168,6 +168,15 @@ impl Config {
     /// Adds catalog providers the client can use: opencode's public free models and any provider whose env key is
     /// set, plus configured providers keep their explicit models. The catalog never overrides a config entry.
     pub fn merge_catalog(&mut self, catalog: &Catalog, env: impl Fn(&str) -> Option<String>) {
+        self.merge_catalog_with_keys(catalog, |provider| provider.env.iter().find_map(|name| env(name)));
+    }
+
+    /// Stored integration selections can enable a catalog provider before it has an explicit config entry.
+    pub fn merge_catalog_with_keys(
+        &mut self,
+        catalog: &Catalog,
+        key: impl Fn(&crate::catalog::Provider) -> Option<String>,
+    ) {
         for provider in &catalog.providers {
             if let Some(configured) = self.providers.iter_mut().find(|configured| configured.id == provider.id) {
                 if configured.models.is_empty() {
@@ -192,7 +201,7 @@ impl Config {
                 }
                 continue;
             }
-            let configured_key = provider.env.iter().find_map(|name| env(name));
+            let configured_key = key(provider);
             let public = provider.id == "opencode";
             if !public && configured_key.is_none() {
                 continue;

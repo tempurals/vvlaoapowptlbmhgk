@@ -56,6 +56,15 @@ pub fn kind(provider: &Provider) -> Kind {
 
 /// Routes a model whose own package may override the provider's.
 pub fn kind_for(provider: &Provider, model: &Model) -> Kind {
+    if model.package == "@opencode/ai/providers/cloudflare-ai-gateway" {
+        return if model.id.starts_with("openai/") {
+            Kind::Responses
+        } else if model.id.starts_with("anthropic/") {
+            Kind::Anthropic
+        } else {
+            Kind::OpenAi
+        };
+    }
     kind_of(&model.package, provider)
 }
 
@@ -68,7 +77,11 @@ fn kind_of(package: &str, provider: &Provider) -> Kind {
         return Kind::BedrockConverse;
     }
     if crate::transport::is_azure(provider) {
-        let anthropic = haystack.contains("anthropic") || haystack.contains("claude");
+        let anthropic = if package.starts_with("@opencode/ai/providers/") {
+            package.contains("anthropic") || package.ends_with("/messages")
+        } else {
+            haystack.contains("anthropic") || haystack.contains("claude")
+        };
         return if anthropic {
             Kind::AzureAnthropic
         } else if package.trim_end_matches('/').ends_with("/responses") {
@@ -829,6 +842,7 @@ enum Auth<'a> {
     Key(std::borrow::Cow<'a, str>, Kind),
     /// An OAuth bearer token minted for this request.
     Bearer(String),
+    Gateway(String),
     Aws {
         credentials: crate::transport::AwsCredentials,
         region: String,
@@ -860,12 +874,15 @@ async fn send(
         Auth::Key(key, Kind::Anthropic) => {
             request = request.header("x-api-key", key.as_ref()).header("anthropic-version", "2023-06-01");
         }
-        Auth::Key(key, Kind::AzureAnthropic) => request = request.header("x-api-key", key.as_ref()),
+        Auth::Key(key, Kind::AzureAnthropic) => {
+            request = request.header("x-api-key", key.as_ref()).header("anthropic-version", "2023-06-01");
+        }
         Auth::Key(key, Kind::Azure | Kind::AzureResponses) => request = request.header("api-key", key.as_ref()),
         Auth::Key(_, Kind::Gemini | Kind::BedrockConverse) => {}
         Auth::Key(key, Kind::Vertex) => request = request.header("x-goog-api-key", key.as_ref()),
         Auth::Key(key, Kind::OpenAi | Kind::Responses) => request = request.bearer_auth(key.as_ref()),
         Auth::Bearer(token) => request = request.bearer_auth(token),
+        Auth::Gateway(token) => request = request.header("cf-aig-authorization", format!("Bearer {token}")),
         Auth::Aws { credentials, region, service } => {
             let signed = crate::transport::sigv4_headers(
                 "POST",
@@ -914,6 +931,12 @@ pub async fn stream(
         return Err(Error::MissingKey);
     }
     let azure_base = match style {
+        // Compatible packages receive an exact catalog/model endpoint; only Azure packages construct /v1.
+        Kind::Azure | Kind::AzureResponses | Kind::AzureAnthropic
+            if !model.package.starts_with("@opencode/ai/providers/azure") =>
+        {
+            settings.get("baseURL").and_then(Value::as_str).map(str::to_owned)
+        }
         Kind::Azure | Kind::AzureResponses => crate::transport::azure_endpoint(provider, model, &settings),
         Kind::AzureAnthropic => crate::transport::azure_messages_endpoint(provider, &settings),
         _ => None,
@@ -924,6 +947,36 @@ pub async fn stream(
     let vertex_base = (style == Kind::Vertex)
         .then(|| crate::vertex::endpoint(&settings, &model.id, crate::vertex::api_key(&settings).is_some()))
         .flatten();
+    let gateway = model.package == "@opencode/ai/providers/cloudflare-ai-gateway";
+    let native_gateway = gateway && settings.get("baseURL").is_none();
+    let gateway_id = settings
+        .get("gatewayId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("default");
+    let gateway_base = if native_gateway {
+        let account = settings
+            .get("accountId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| Error::Transport("Cloudflare AI Gateway needs accountId or baseURL".into()))?;
+        let account = opencode_api_types::js::encode_component(account);
+        Some(match style {
+            Kind::Responses | Kind::Anthropic => format!(
+                "https://gateway.ai.cloudflare.com/v1/{account}/{}/{}",
+                opencode_api_types::js::encode_component(gateway_id),
+                if style == Kind::Responses { "openai" } else { "anthropic/v1" }
+            ),
+            _ => format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1"),
+        })
+    } else {
+        None
+    };
+    let base = gateway_base
+        .as_deref()
+        .or_else(|| settings.get("baseURL").and_then(Value::as_str))
+        .unwrap_or(&provider.base_url);
 
     let (url, mut body, parse): ProviderRequest = match style {
         Kind::OpenAi | Kind::Azure => {
@@ -932,7 +985,7 @@ pub async fn stream(
                 body["tools"] = tools.clone();
                 body["tool_choice"] = json!("auto");
             }
-            let base = azure_base.as_deref().unwrap_or(&provider.base_url);
+            let base = azure_base.as_deref().unwrap_or(base);
             (crate::transport::with_path(base, "/chat/completions"), body, openai_chunks)
         }
         Kind::Responses | Kind::AzureResponses => {
@@ -947,7 +1000,7 @@ pub async fn stream(
                 body["tools"] = responses_tools(tools);
                 body["tool_choice"] = json!("auto");
             }
-            let base = azure_base.as_deref().unwrap_or(&provider.base_url);
+            let base = azure_base.as_deref().unwrap_or(base);
             (crate::transport::with_path(base, "/responses"), body, responses_chunks)
         }
         Kind::Anthropic | Kind::AzureAnthropic => {
@@ -964,7 +1017,7 @@ pub async fn stream(
             if let Some(declarations) = tools.and_then(anthropic_tools) {
                 body["tools"] = declarations;
             }
-            let base = azure_base.as_deref().unwrap_or(&provider.base_url);
+            let base = azure_base.as_deref().unwrap_or(base);
             (crate::transport::with_path(base, "/messages"), body, anthropic_chunks)
         }
         Kind::Gemini => {
@@ -1007,9 +1060,29 @@ pub async fn stream(
         }
     };
 
+    if gateway {
+        let model_id = if native_gateway && style == Kind::Responses {
+            model.id.strip_prefix("openai/").unwrap_or(&model.id).to_owned()
+        } else if native_gateway && style == Kind::Anthropic {
+            model.id.strip_prefix("anthropic/").unwrap_or(&model.id).replace('.', "-")
+        } else if style == Kind::OpenAi {
+            model.id.strip_prefix("workers-ai/").unwrap_or(&model.id).to_owned()
+        } else {
+            model.id.clone()
+        };
+        body["model"] = json!(model_id);
+    }
     apply_body(&mut body, &model.body);
     apply_variant(model, style, &mut body);
     let mut headers = model.headers.clone();
+    if gateway {
+        if !native_gateway || style == Kind::OpenAi {
+            headers.push(("cf-aig-gateway-id".into(), gateway_id.into()));
+        }
+        if style == Kind::Anthropic {
+            headers.push(("anthropic-version".into(), "2023-06-01".into()));
+        }
+    }
     if let Some(variant) = &model.variant {
         headers.extend(variant.headers.iter().cloned());
     }
@@ -1037,6 +1110,14 @@ pub async fn stream(
     };
     let region = bedrock.then(|| crate::transport::bedrock_region(&settings));
     let auth = match (bearer, credentials, region) {
+        _ if gateway => {
+            let key = settings.get("gatewayApiKey").and_then(Value::as_str).unwrap_or(key).to_owned();
+            if native_gateway && matches!(style, Kind::Responses | Kind::Anthropic) {
+                Auth::Gateway(key)
+            } else {
+                Auth::Bearer(key)
+            }
+        }
         (Some(token), _, _) => Auth::Bearer(token),
         (_, Some(credentials), Some(region)) => Auth::Aws { credentials, region, service: "bedrock" },
         _ if style == Kind::Vertex => match crate::vertex::api_key(&settings) {
@@ -1208,7 +1289,6 @@ mod tests {
         provider
     }
 
-    /// Azure takes the key as `api-key`, appends the `api-version` query and sends the deployment path.
     #[tokio::test]
     async fn azure_requests_use_the_resource_url_and_api_key_header() {
         use axum::routing::post;
@@ -1239,18 +1319,22 @@ mod tests {
             }),
         ))
         .await;
-        let provider = provider_with(
-            json!({ "baseURL": base, "apiKey": "secret", "apiVersion": "2024-10-21" }),
-            "@opencode/ai/providers/azure",
-            &base,
-        );
-        let model = provider.models[0].clone();
-        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
-        stream(&crate::provider::client(), &provider, &model, &[], None, &mut cancel, |_| {}).await.unwrap();
-        let (key, bearer, query) = seen.lock().unwrap().clone().unwrap();
-        assert_eq!(key, "secret");
-        assert_eq!(bearer, "");
-        assert_eq!(query, "api-version=2024-10-21");
+        for (query_params, expected_query) in
+            [(json!({}), ""), (json!({"api-version":"2024-10-21"}), "api-version=2024-10-21")]
+        {
+            let provider = provider_with(
+                json!({ "baseURL": base, "apiKey": "secret", "apiVersion": "2024-10-21", "queryParams": query_params }),
+                "@opencode/ai/providers/azure",
+                &base,
+            );
+            let model = provider.models[0].clone();
+            let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+            stream(&crate::provider::client(), &provider, &model, &[], None, &mut cancel, |_| {}).await.unwrap();
+            let (key, bearer, query) = seen.lock().unwrap().clone().unwrap();
+            assert_eq!(key, "secret");
+            assert_eq!(bearer, "");
+            assert_eq!(query, expected_query);
+        }
         task.abort();
     }
 
@@ -1258,11 +1342,11 @@ mod tests {
     #[tokio::test]
     async fn a_gzip_encoding_setting_compresses_the_wire_body() {
         use axum::routing::post;
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, Vec<u8>)>));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String, Vec<u8>)>));
         let record = seen.clone();
         let (base, task) = serve(axum::Router::new().route(
-            "/chat/completions",
-            post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            "/v1/chat/completions",
+            post(move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
                 let record = record.clone();
                 async move {
                     let encoding = headers
@@ -1270,7 +1354,7 @@ mod tests {
                         .and_then(|value| value.to_str().ok())
                         .unwrap_or_default()
                         .to_string();
-                    *record.lock().unwrap() = Some((encoding, body.to_vec()));
+                    *record.lock().unwrap() = Some((uri.path().to_owned(), encoding, body.to_vec()));
                     axum::response::Response::builder()
                         .header("content-type", "text/event-stream")
                         .body(axum::body::Body::from("data: [DONE]\n\n"))
@@ -1297,7 +1381,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let (encoding, body) = seen.lock().unwrap().clone().unwrap();
+        let (path, encoding, body) = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(path, "/v1/chat/completions");
         assert_eq!(encoding, "gzip");
         assert_eq!(&body[..2], &[0x1f, 0x8b], "gzip's magic number");
         let mut decoder = flate2::read::GzDecoder::new(&body[..]);

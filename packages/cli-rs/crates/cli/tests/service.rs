@@ -55,24 +55,12 @@ impl Sandbox {
 echo "$*" >> '{log}'
 case "$*" in
   "serve --service") exec bun '{service}' '{registration}' '{log}' ;;
-  "service set remote true")
-    mkdir -p '{data}/opentunnel/default'
-    printf '{{"hostname":"t1.tunnel.test","id":"t","certificateExpiry":"2099-01-01T00:00:00.000Z"}}' > '{data}/opentunnel/default/tunnel.json'
-    for name in token private-key.pem certificate.pem; do printf x > "{data}/opentunnel/default/$name"; done
-    : > '{data}/opentunnel/default/chain.pem'
-    config='{config}'
-    if [ -f "$config" ]; then body=$(sed 's/}}$//' "$config" | tr -d '\n'); else body='{{'; fi
-    case "$body" in "{{") sep="" ;; *) sep="," ;; esac
-    printf '%s%s"remote":{{"route":"r0ute"}}}}\n' "$body" "$sep" > "$config"
-    ;;
   *) exit 9 ;;
 esac
 "#,
             log = sandbox.path("log").display(),
             service = sandbox.path("service.ts").display(),
             registration = sandbox.path("state/opencode/service-local.json").display(),
-            data = sandbox.path("data").display(),
-            config = sandbox.path("config/opencode/service-local.json").display(),
         );
         write_script(&sandbox.path("opencode-ts"), &script);
         Some(sandbox)
@@ -286,42 +274,96 @@ fn set_stops_the_service_without_ending_terminals() {
 }
 
 #[test]
-fn set_remote_true_runs_the_typescript_command() {
+fn set_remote_true_uses_cached_native_identity_and_stops_the_service() {
     let Some(sandbox) = Sandbox::new() else { return };
-    let set = sandbox.run(&["service", "set", "remote", "true"], &[]);
+    assert!(sandbox.run(&["service", "start"], &[]).status.success());
+    let before = sandbox.registration().unwrap();
+    let root = sandbox.path("data/opentunnel/default");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("tunnel.json"),
+        r#"{"hostname":"t1.tunnel.test","id":"t","certificateExpiry":"2099-01-01T00:00:00.000Z"}"#,
+    )
+    .unwrap();
+    for name in ["token", "private-key.pem", "certificate.pem"] {
+        std::fs::write(root.join(name), "synthetic").unwrap();
+    }
+    std::fs::write(root.join("chain.pem"), "").unwrap();
+    // Ensure currently refreshes before using its cached identity. A loopback port-0 proxy refuses every
+    // bounded refresh retry without resolving or contacting opentunnel.xyz; the unexpired cache is retained.
+    let set = sandbox.run(&["service", "set", "remote", "true"], &[("HTTPS_PROXY", "http://127.0.0.1:0")]);
     assert!(set.status.success(), "{}", text(&set.stderr));
-    assert_eq!(sandbox.log(), "service set remote true\n");
+    assert_eq!(text(&set.stdout), "");
+    assert!(sandbox.registration().is_none());
+    assert_eq!(sandbox.requests(pid(&before)), ["SIGTERM"]);
+    let config = sandbox.config();
+    let route = config["remote"]["route"].as_str().expect("native enable must persist a remote route");
+    assert!(!route.is_empty());
+    assert_eq!(config, serde_json::json!({ "remote": { "route": route } }));
     assert_eq!(text(&sandbox.run(&["service", "get", "remote"], &[]).stdout), "true\n");
-    // A failure of the TS command is the exit code.
-    write_script(&sandbox.path("opencode-ts"), "#!/bin/sh\necho tunnel failed >&2\nexit 4\n");
-    let failed = sandbox.run(&["service", "set", "remote", "true"], &[]);
-    assert_eq!(failed.status.code(), Some(4));
-    assert_eq!(text(&failed.stderr), "tunnel failed\n");
+    assert_eq!(text(&sandbox.run(&["service", "status"], &[]).stdout), "stopped\n");
+    assert_eq!(sandbox.log().matches("serve --service").count(), 1);
+    assert!(!sandbox.log().contains("service set remote true"));
 }
 
 #[test]
-fn pair_remote_enables_remote_access_and_waits_for_the_tunnel() {
+fn set_remote_true_fails_natively_without_stopping_or_editing_the_service() {
     let Some(sandbox) = Sandbox::new() else { return };
-    let pair = sandbox.run(&["pair", "--remote", "--yes"], &[("FAKE_URLS", "https://r0ute.t1.tunnel.test")]);
+    assert!(sandbox.run(&["service", "start"], &[]).status.success());
+    let before = sandbox.registration().unwrap();
+    let config = sandbox.config();
+    // Rejected during proxy validation, before DNS or an API request. No real tunnel can be created.
+    let set = sandbox.run(&["service", "set", "remote", "true"], &[("HTTPS_PROXY", "socks5://fixture.invalid:1")]);
+    assert_eq!(set.status.code(), Some(1));
+    assert!(text(&set.stderr).contains("unsupported proxy scheme"));
+    assert_eq!(sandbox.registration().unwrap(), before);
+    assert_eq!(sandbox.config(), config);
+    assert!(!sandbox.log().contains("service set remote true"));
+    assert!(!sandbox.requests(pid(&before)).iter().any(|line| line == "SIGTERM"));
+}
+
+#[test]
+fn pair_remote_uses_native_enable_and_preserves_consent_after_setup_failure() {
+    let Some(sandbox) = Sandbox::new() else { return };
+    let pair = sandbox.run(&["pair", "--remote", "--yes"], &[("HTTPS_PROXY", "socks5://fixture.invalid:1")]);
+    assert_eq!(pair.status.code(), Some(1));
+    assert!(text(&pair.stderr).contains("unsupported proxy scheme"));
+    assert_eq!(sandbox.config(), serde_json::json!({ "remoteAccepted": true }));
+    assert!(!sandbox.log().contains("service set remote true"));
+    assert!(sandbox.registration().is_none());
+}
+
+#[test]
+fn pair_remote_reads_native_identity_and_waits_for_advertised_url() {
+    let Some(sandbox) = Sandbox::new() else { return };
+    // Pairing only reads the hostname/completeness here; key validation is covered by the Rust TLS fixture.
+    let root = sandbox.path("data/opentunnel/default");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("tunnel.json"),
+        r#"{"hostname":"t1.tunnel.test","id":"t","certificateExpiry":"2099-01-01T00:00:00.000Z"}"#,
+    )
+    .unwrap();
+    for name in ["token", "private-key.pem", "certificate.pem"] {
+        std::fs::write(root.join(name), "synthetic").unwrap();
+    }
+    std::fs::write(root.join("chain.pem"), "").unwrap();
+    std::fs::write(
+        sandbox.path("config/opencode/service-local.json"),
+        r#"{"remoteAccepted":true,"remote":{"route":"r0ute"}}"#,
+    )
+    .unwrap();
+    let pair = sandbox.run(
+        &["pair", "--remote"],
+        &[("FAKE_URLS", "https://r0ute.t1.tunnel.test"), ("HTTPS_PROXY", "socks5://fixture.invalid:1")],
+    );
     assert!(pair.status.success(), "{}", text(&pair.stderr));
     let stdout = text(&pair.stdout);
-    // `--yes` still shows the warning, then the tunnel link with its QR code.
-    assert!(stdout.contains("This will expose your OpenCode server to the internet."), "{stdout}");
     assert!(stdout.contains("expire in 5 minutes."), "{stdout}");
     assert!(stdout.contains("  https://r0ute.t1.tunnel.test/auth/connect/CODE7\n\n  ██"), "{stdout}");
-    assert!(!stdout.contains("127.0.0.1"), "{stdout}");
-    assert_eq!(text(&pair.stderr), "");
-    assert_eq!(
-        // The fake binary's arguments; the service's request lines start with its pid.
-        sandbox.log().lines().filter(|line| !line.starts_with(|c: char| c.is_ascii_digit())).collect::<Vec<_>>(),
-        ["service set remote true", "serve --service"]
-    );
+    assert!(!stdout.contains("127.0.0.1") && !stdout.contains("This will expose"), "{stdout}");
+    assert!(!sandbox.log().contains("service set remote true"));
     assert_eq!(sandbox.config(), serde_json::json!({ "remoteAccepted": true, "remote": { "route": "r0ute" } }));
-    // Accepted once: a second pair does not ask, and remote access is already on.
-    let again = sandbox.run(&["pair", "--remote"], &[("FAKE_URLS", "https://r0ute.t1.tunnel.test")]);
-    assert!(again.status.success(), "{}", text(&again.stderr));
-    assert!(!text(&again.stdout).contains("This will expose"));
-    assert_eq!(sandbox.log().matches("service set remote true").count(), 1);
 }
 
 #[test]

@@ -9,16 +9,14 @@ use opencode_local::paths::Paths;
 use opencode_local::registration;
 use opencode_local::service_config::{Edit, ServiceConfig};
 use opencode_service::connect::{self, Env};
-use opencode_service::delegate;
 use opencode_service::discover::{self, Found};
 use opencode_service::stop::{self, Poll, Pty};
-use opencode_service::ts_command::TsCommand;
 use opencode_util::error;
 
 use super::Context;
 use super::client::block_on;
 use crate::args::{ServiceArgs, ServiceCommand};
-use crate::output::{Exit, print};
+use crate::output::print;
 
 pub fn run(_context: &Context, args: &ServiceArgs) -> error::Result<()> {
     let Some(command) = &args.command else { return crate::help::print(&["service"]) };
@@ -41,15 +39,7 @@ pub fn run(_context: &Context, args: &ServiceArgs) -> error::Result<()> {
         ServiceCommand::Set(set) => {
             let edit = Edit::set(&set.key, &set.value, set.env_value.as_deref())?;
             if edit.needs_tunnel() {
-                local.config().read()?;
-                // The TS command creates the tunnel in the foreground, then stops the service and writes
-                // the route; a tunnel that cannot be created leaves remote access off.
-                let child = delegate::enable_remote(&TsCommand::from_env())?;
-                let status = crate::signals::wait_child("enable remote access", child, false)?;
-                return match delegate::exit_code(status) {
-                    0 => Ok(()),
-                    code => Err(Exit(u8::try_from(code).unwrap_or(1)).into()),
-                };
+                return local.enable_remote();
             }
             local.edit(&edit)
         }
@@ -112,6 +102,24 @@ impl Local {
     async fn restart(&self) -> error::Result<String> {
         self.stop().await?;
         Ok(self.ensure().await?.service.endpoint.url)
+    }
+
+    /// Provision before stopping or editing the service: failed or cancelled issuance leaves remote off.
+    pub fn enable_remote(&self) -> error::Result<()> {
+        self.config().read()?;
+        let options = opencode_tunnel::Options::from_env(&self.paths)?;
+        block_on(async {
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => Err(crate::output::Exit(130).into()),
+                result = opencode_tunnel::ensure(&options) => {
+                    result?;
+                    self.stop().await?;
+                    self.config().apply(&Edit::Remote(true))?;
+                    Ok(())
+                }
+            }
+        })?
     }
 
     /// `ServiceConfig.set` or `unset` for every key but `remote true`: validates the existing config first,

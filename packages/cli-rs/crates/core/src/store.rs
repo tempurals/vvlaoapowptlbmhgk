@@ -593,12 +593,17 @@ impl Store {
                     })
                 }
             };
+            let created = crate::session::now();
             let fork = Session {
                 id: crate::session::id("ses"),
                 parent_id: None,
                 title: original.title.clone().map(|title| format!("{title} (fork)")),
-                created: crate::session::now(),
-                updated: crate::session::now(),
+                created,
+                updated: created,
+                busy: None,
+                idle: None,
+                outcome: None,
+                archived: None,
                 revert: None,
                 fork: Some(serde_json::json!({
                     "sessionID": original.id,
@@ -770,12 +775,26 @@ mod tests {
         for index in 0..3 {
             store.append(&id, Message::user(format!("m{index}"))).await.unwrap();
         }
+        store
+            .update(&id, |session| {
+                session.parent_id = Some("ses_parent".into());
+                session.idle = Some(20.0);
+                session.outcome = Some("succeeded".into());
+            })
+            .await
+            .unwrap()
+            .expect("updated source");
         let second = store.messages(&id).await[1]["id"].as_str().unwrap().to_string();
 
         let fork = store.fork(&id, Some(&second)).await.unwrap().expect("fork");
         let fork_id = fork["id"].as_str().unwrap().to_string();
         assert_eq!(fork["fork"]["sessionID"].as_str(), Some(id.as_str()));
         assert_eq!(fork["fork"]["boundary"]["type"], serde_json::json!("before"));
+        assert!(fork.get("parentID").is_none(), "forks are not children in the session tree");
+        assert!(fork.get("outcome").is_none(), "fork has not executed a turn");
+        assert!(fork["time"].get("idle").is_none(), "fork has no completed turn");
+        assert_eq!(store.get(&id).await.unwrap()["outcome"], serde_json::json!("succeeded"));
+        assert_eq!(store.get(&id).await.unwrap()["time"]["idle"], serde_json::json!(20.0));
         assert_eq!(store.messages(&fork_id).await.len(), 1, "only the messages older than the cut");
         assert_eq!(store.messages(&id).await.len(), 3, "the source is untouched");
 

@@ -138,13 +138,21 @@ pub fn azure_endpoint(provider: &Provider, model: &Model, settings: &Value) -> O
     let resource = settings.get("resourceName").and_then(Value::as_str).filter(|name| valid_resource(name));
     let base = match settings.get("baseURL").and_then(Value::as_str) {
         Some(base) => base.trim_end_matches('/').to_string(),
-        None => format!("https://{}.openai.azure.com/openai", resource?),
+        None => format!("https://{}.openai.azure.com/openai", resource?.trim()),
     };
     let deployment = settings.get("useDeploymentBasedUrls").and_then(Value::as_bool).unwrap_or(false);
     let base = if deployment {
         format!("{base}/deployments/{}", model.id)
     } else if settings.get("baseURL").and_then(Value::as_str).is_some() && !is_azure_host(&base) {
-        base
+        // The pinned Azure package adds no implicit api-version on a custom host.
+        let query: Vec<_> = settings
+            .get("queryParams")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
+            .collect();
+        return Some(with_query(&base, &query));
     } else {
         format!("{base}/v1")
     };
@@ -167,7 +175,7 @@ pub fn azure_messages_endpoint(provider: &Provider, settings: &Value) -> Option<
     let resource = settings.get("resourceName").and_then(Value::as_str).filter(|name| valid_resource(name));
     let base = match settings.get("baseURL").and_then(Value::as_str) {
         Some(base) => base.trim_end_matches('/').to_string(),
-        None => format!("https://{}.services.ai.azure.com/anthropic/v1", resource?),
+        None => format!("https://{}.services.ai.azure.com/anthropic/v1", resource?.trim()),
     };
     let query: Vec<(String, String)> = settings
         .get("queryParams")
@@ -483,7 +491,14 @@ mod tests {
         assert_eq!(endpoint, "https://contoso.openai.azure.com/openai/deployments/gpt-5.1?api-version=2024-10-21");
         let endpoint =
             azure_endpoint(&azure, &model("gpt-5.1"), &json!({ "baseURL": "https://gateway.test/azure" })).unwrap();
-        assert_eq!(endpoint, "https://gateway.test/azure?api-version=v1");
+        assert_eq!(endpoint, "https://gateway.test/azure");
+        let endpoint = azure_endpoint(
+            &azure,
+            &model("gpt-5.1"),
+            &json!({ "baseURL": "https://gateway.test/azure", "queryParams": {"api-version":"2024-10-21"} }),
+        )
+        .unwrap();
+        assert_eq!(endpoint, "https://gateway.test/azure?api-version=2024-10-21");
         assert!(azure_endpoint(&azure, &model("m"), &json!({ "resourceName": "bad name" })).is_none());
         assert_eq!(azure_auth_header(false), "api-key");
         assert_eq!(azure_auth_header(true), "x-api-key");

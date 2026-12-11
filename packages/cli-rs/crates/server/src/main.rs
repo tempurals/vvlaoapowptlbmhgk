@@ -13,6 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 
 mod builtins;
 mod http_policy;
+mod integration_registry;
 mod pty;
 mod rpc_bridge;
 mod vault;
@@ -115,12 +116,15 @@ pub(crate) struct App {
     pub(crate) session_environments: std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
     /// Reloadable: `POST /api/location/reload` replaces it from disk.
     pub(crate) config: std::sync::RwLock<opencode_core::Config>,
+    pub(crate) integration_registry: std::sync::RwLock<integration_registry::Registry>,
     /// Where the config is read from, for the reload.
     pub(crate) config_directory: std::path::PathBuf,
     /// The fields `PATCH /api/project/{id}` changed, kept over the synthesized project.
     pub(crate) project: std::sync::Mutex<Option<Value>>,
     pub(crate) directory: String,
     pub(crate) port: u16,
+    /// Published only after the remote bridge attaches; held through transient reconnects.
+    pub(crate) remote_url: opencode_tunnel::UrlState,
     /// Every event published to `/api/event`. A subscriber that falls behind misses events but never blocks a turn.
     pub(crate) bus: tokio::sync::broadcast::Sender<Value>,
     pub(crate) sequencer: std::sync::Arc<opencode_core::event::Sequencer>,
@@ -334,7 +338,11 @@ pub(crate) type Shared = Arc<App>;
 impl App {
     /// The config as it stands now, cloned so a handler can use it across an await without holding the lock.
     pub(crate) fn config(&self) -> opencode_core::Config {
-        self.config.read().unwrap_or_else(|poison| poison.into_inner()).clone()
+        let mut config = self.config.read().unwrap_or_else(|poison| poison.into_inner()).clone();
+        let registry = self.integration_registry.read().unwrap_or_else(|poison| poison.into_inner());
+        let credentials = self.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+        integration_registry::apply(&mut config, &registry, &credentials);
+        config
     }
 }
 
@@ -478,7 +486,12 @@ fn main() -> std::io::Result<()> {
             None
         } else { Some(shutdown_tx) };
         let store = Store::open(paths.data.join("rust").join("sessions.db"))?;
-        let config = read_config(&paths.config, &paths.data);
+        let config = read_config(&paths.config);
+        let integration_registry = integration_registry::Registry::new(
+            &integration_registry::load_catalog(&paths.data),
+            &integration_registry::load_config(&paths.config),
+            integration_registry::env,
+        );
         let mcp = start_mcp(&config).await;
         eprintln!("mcp: {} tools from {} servers", mcp.entries.len(), mcp.clients.len());
         let listener = tokio::net::TcpListener::bind((hostname.as_str(), port)).await?;
@@ -497,10 +510,12 @@ fn main() -> std::io::Result<()> {
         store,
         session_environments: std::sync::Mutex::new(HashMap::new()),
         config: std::sync::RwLock::new(config),
+        integration_registry: std::sync::RwLock::new(integration_registry),
         config_directory: paths.config.clone(),
         project: std::sync::Mutex::new(None),
         directory,
         port: address.port(),
+        remote_url: Arc::new(std::sync::RwLock::new(None)),
         bus,
         sequencer: std::sync::Arc::new(opencode_core::event::Sequencer::default()),
         turns: std::sync::Mutex::new(HashMap::new()),
@@ -610,7 +625,27 @@ fn main() -> std::io::Result<()> {
     } else {
         eprintln!("opencode-server listening on {url}");
     }
+    let remote_url = app.remote_url.clone();
     let routes = http_policy::apply(startup_authorization(router(app), password), cors);
+    // Only managed service mode claims a persistent remote route. Attach errors must not stop local service.
+    let remote_tunnel = if service {
+        saved.remote.as_ref().and_then(|remote| {
+            let target = if address.ip().is_unspecified() {
+                format!("{}:{}", if address.is_ipv6() { "[::1]" } else { "127.0.0.1" }, address.port())
+            } else {
+                address.to_string()
+            };
+            match opencode_tunnel::Options::from_env(&paths).and_then(|options| {
+                opencode_tunnel::Tunnel::start(options, remote.route.clone(), target, remote_url.clone())
+            }) {
+                Ok(tunnel) => Some(tunnel),
+                Err(error) => {
+                    eprintln!("remote access tunnel stopped; run `opencode service set remote true` to retry: {error}");
+                    None
+                }
+            }
+        })
+    } else { None };
     let watched = registration.clone();
     let identity = instance_id.clone();
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
@@ -632,6 +667,7 @@ fn main() -> std::io::Result<()> {
                 }
             } => {}
         }
+        if let Some(tunnel) = remote_tunnel { tunnel.close().await; }
         let _ = stopped_tx.send(());
     });
     let served = std::future::IntoFuture::into_future(served);
@@ -1023,13 +1059,34 @@ fn router(app: Shared) -> Router {
 }
 
 async fn info(State(app): State<Shared>) -> Json<Value> {
+    let mut urls = vec![format!("http://127.0.0.1:{}", app.port)];
+    if let Some(url) = app.remote_url.read().unwrap_or_else(|poison| poison.into_inner()).clone() {
+        urls.push(url);
+    }
     Json(json!({
         "version": VERSION,
         "pid": std::process::id(),
         "hostname": hostname(),
-        "urls": [format!("http://127.0.0.1:{}", app.port)],
+        "urls": urls,
         "paths": { "tmp": std::env::temp_dir().join("opencode").to_string_lossy().into_owned() },
     }))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn server_info_includes_only_published_remote_urls() {
+    let directory = std::env::temp_dir().join(format!("opencode-remote-info-{}", opencode_core::session::id("test")));
+    std::fs::create_dir_all(&directory).unwrap();
+    let app = fixtures::test_app(&directory);
+    let local = info(State(app.clone())).await.0;
+    assert_eq!(local["urls"], json!(["http://127.0.0.1:0"]));
+    *app.remote_url.write().unwrap() = Some("https://secret.t0.test".into());
+    let attached = info(State(app.clone())).await.0;
+    assert_eq!(attached["urls"], json!(["http://127.0.0.1:0", "https://secret.t0.test"]));
+    *app.remote_url.write().unwrap() = None;
+    assert_eq!(info(State(app.clone())).await.0["urls"], local["urls"]);
+    drop(app);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 fn hostname() -> String {
@@ -1724,8 +1781,14 @@ async fn project_update(State(app): State<Shared>, Path(project): Path<String>, 
 
 /// `POST /api/location/reload`: re-reads the config so new providers and models are served from the next request.
 async fn location_reload(State(app): State<Shared>) -> StatusCode {
-    let config = read_config(&app.config_directory, app.blob_dir.parent().unwrap_or(&app.blob_dir));
+    let config = read_config(&app.config_directory);
+    let registry = integration_registry::Registry::new(
+        &integration_registry::load_catalog(app.blob_dir.parent().unwrap_or(&app.blob_dir)),
+        &integration_registry::load_config(&app.config_directory),
+        integration_registry::env,
+    );
     *app.config.write().unwrap_or_else(|poison| poison.into_inner()) = config;
+    *app.integration_registry.write().unwrap_or_else(|poison| poison.into_inner()) = registry;
     StatusCode::NO_CONTENT
 }
 
@@ -1907,7 +1970,7 @@ async fn vcs(State(app): State<Shared>) -> Json<Value> {
 }
 
 /// Reads `opencode.jsonc` from the client's config directory; a missing file is an empty config.
-fn read_config(directory: &std::path::Path, data: &std::path::Path) -> opencode_core::Config {
+fn read_config(directory: &std::path::Path) -> opencode_core::Config {
     let mut config = opencode_core::Config::default();
     for name in ["opencode.jsonc", "opencode.json"] {
         if let Ok(text) = std::fs::read_to_string(directory.join(name)) {
@@ -1915,9 +1978,6 @@ fn read_config(directory: &std::path::Path, data: &std::path::Path) -> opencode_
             break;
         }
     }
-    config.merge_catalog(&opencode_core::catalog::Catalog::load(data), |name| {
-        std::env::var(name).ok().filter(|value| !value.is_empty())
-    });
     config
 }
 
@@ -3136,10 +3196,19 @@ fn save_credentials(path: &std::path::Path, credentials: &[Value]) -> std::io::R
     std::fs::rename(&temporary, path)
 }
 
-/// Persists the current credential list; a failed write never fails the request that changed it.
-fn persist_credentials(app: &App) {
-    let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
-    let _ = save_credentials(&app.credentials_file, &credentials);
+/// Serializes credential changes and their writes. Publish the candidate only after saving it, so a failed
+/// save leaves the live selection unchanged and no older snapshot can overwrite an acknowledged change.
+fn mutate_credentials<T>(app: &App, mutate: impl FnOnce(&mut Vec<Value>) -> Option<T>) -> std::io::Result<Option<T>> {
+    let mut stored = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut candidate = stored.clone();
+    let Some(result) = mutate(&mut candidate) else { return Ok(None) };
+    save_credentials(&app.credentials_file, &candidate)?;
+    *stored = candidate;
+    Ok(Some(result))
+}
+
+fn credential_persistence_error() -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"credential persistence failed"}))).into_response()
 }
 
 /// Saves a JSON value atomically with owner-only permissions.
@@ -3474,27 +3543,29 @@ async fn credential_create(State(app): State<Shared>, body: Option<Json<Value>>)
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| format!("{integration} {kind}"));
-    let activate = input.get("activate").and_then(Value::as_bool).unwrap_or(true);
-
-    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
-    if activate {
-        for entry in credentials.iter_mut() {
-            if entry["integrationID"] == json!(integration) {
-                entry["active"] = json!(false);
+    match mutate_credentials(&app, |credentials| {
+        let activate = input.get("activate").and_then(Value::as_bool).unwrap_or(true)
+            || !credentials.iter().any(|entry| entry["integrationID"] == integration);
+        if activate {
+            for entry in credentials.iter_mut() {
+                if entry["integrationID"] == json!(integration) {
+                    entry["active"] = json!(false);
+                }
             }
         }
+        let entry = json!({
+            "id": id,
+            "integrationID": integration,
+            "label": label,
+            "active": activate,
+            "value": value,
+        });
+        credentials.push(entry.clone());
+        Some(entry)
+    }) {
+        Ok(Some(entry)) => Json(json!({ "data": entry })).into_response(),
+        _ => credential_persistence_error(),
     }
-    let entry = json!({
-        "id": id,
-        "integrationID": integration,
-        "label": label,
-        "active": activate,
-        "value": value,
-    });
-    credentials.push(entry.clone());
-    drop(credentials);
-    persist_credentials(&app);
-    Json(json!({ "data": entry })).into_response()
 }
 
 /// `PATCH /api/credential/{id}`: renames a credential.
@@ -3505,49 +3576,62 @@ async fn credential_update(
 ) -> Response {
     let label =
         body.map(|Json(value)| value).unwrap_or(Value::Null).get("label").and_then(Value::as_str).map(str::to_string);
-    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
-    let Some(entry) = credentials.iter_mut().find(|entry| entry["id"] == json!(credential)) else {
-        return not_found("credential");
-    };
-    if let Some(label) = label {
-        entry["label"] = json!(label);
+    match mutate_credentials(&app, |credentials| {
+        let entry = credentials.iter_mut().find(|entry| entry["id"] == json!(credential))?;
+        if let Some(label) = label {
+            entry["label"] = json!(label);
+        }
+        Some(())
+    }) {
+        Ok(Some(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found("credential"),
+        Err(_) => credential_persistence_error(),
     }
-    drop(credentials);
-    persist_credentials(&app);
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// `POST /api/credential/{id}/activate`: makes it the integration's active credential.
 async fn credential_activate(State(app): State<Shared>, Path(credential): Path<String>) -> Response {
-    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
-    let Some(integration) = credentials
-        .iter()
-        .find(|entry| entry["id"] == json!(credential))
-        .and_then(|entry| entry["integrationID"].as_str().map(str::to_string))
-    else {
-        return not_found("credential");
-    };
-    for entry in credentials.iter_mut() {
-        let same = entry["integrationID"] == json!(integration);
-        entry["active"] = json!(same && entry["id"] == json!(credential));
+    match mutate_credentials(&app, |credentials| {
+        let integration = credentials
+            .iter()
+            .find(|entry| entry["id"] == json!(credential))
+            .and_then(|entry| entry["integrationID"].as_str().map(str::to_string))?;
+        for entry in credentials.iter_mut() {
+            if entry["integrationID"] == json!(integration) {
+                entry["active"] = json!(entry["id"] == json!(credential));
+            }
+        }
+        Some(())
+    }) {
+        Ok(Some(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found("credential"),
+        Err(_) => credential_persistence_error(),
     }
-    drop(credentials);
-    persist_credentials(&app);
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// `DELETE /api/credential/{id}`.
 async fn credential_remove(State(app): State<Shared>, Path(credential): Path<String>) -> StatusCode {
-    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
-    let before = credentials.len();
-    credentials.retain(|entry| entry["id"] != json!(credential));
-    let removed = credentials.len() != before;
-    drop(credentials);
-    if removed {
-        persist_credentials(&app);
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+    match mutate_credentials(&app, |credentials| {
+        let selected = credentials
+            .iter()
+            .find(|entry| entry["id"] == credential && entry["active"] == true)
+            .and_then(|entry| entry["integrationID"].as_str())
+            .map(str::to_owned);
+        let before = credentials.len();
+        credentials.retain(|entry| entry["id"] != json!(credential));
+        if credentials.len() == before {
+            return None;
+        }
+        if let Some(integration) = selected
+            && let Some(replacement) = credentials.iter_mut().rev().find(|entry| entry["integrationID"] == integration)
+        {
+            replacement["active"] = json!(true);
+        }
+        Some(())
+    }) {
+        Ok(Some(())) => StatusCode::NO_CONTENT,
+        Ok(None) => StatusCode::NOT_FOUND,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -6075,41 +6159,25 @@ fn integration_provider(app: &App, id: &str) -> Option<opencode_core::Provider> 
 }
 
 fn credential_connections(credentials: &[Value], integration_id: &str) -> Vec<Value> {
-    credentials
-        .iter()
-        .filter(|entry| entry["integrationID"] == json!(integration_id))
-        .map(|entry| {
-            let method = entry["value"]["type"].as_str().unwrap_or("key");
-            let mut connection = json!({
-                "type": "credential",
-                "id": entry["id"],
-                "label": entry["label"],
-                "method": method,
-            });
-            if entry["active"] == json!(true) {
-                connection["status"] = json!({ "status": "connected", "message": "" });
-            }
-            connection
-        })
-        .collect()
+    let mut connections =
+        integration_registry::connections(&json!({"id":integration_id}), credentials, integration_registry::env);
+    // Existing MCP/wellknown flows report their established active connection status.
+    for connection in &mut connections {
+        if credentials.iter().any(|credential| credential["id"] == connection["id"] && credential["active"] == true) {
+            connection["status"] = json!({"status":"connected","message":""});
+        }
+    }
+    connections
 }
 
 /// `IntegrationInfo`: configured providers, OAuth-capable remote MCP servers (`mcp_<name>`), and wellknown sources.
 async fn integration_entries(app: &App) -> Vec<Value> {
     let credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
-    let mut entries: Vec<Value> = app
-        .config()
-        .providers
-        .iter()
-        .map(|provider| {
-            json!({
-                "id": provider.id,
-                "name": provider.name,
-                "methods": [{ "type": "key" }],
-                "connections": credential_connections(&credentials, &provider.id),
-            })
-        })
-        .collect();
+    let mut entries = app
+        .integration_registry
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .entries(&credentials, integration_registry::env);
     {
         let mcp = app.mcp.lock().await;
         for (name, server) in &mcp.configured {
@@ -6127,17 +6195,63 @@ async fn integration_entries(app: &App) -> Vec<Value> {
     }
     let wellknown = app.wellknown.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
     for mut entry in wellknown {
-        if let Some(id) = entry["id"].as_str().map(str::to_string) {
-            entry["connections"] = json!(credential_connections(&credentials, &id));
+        if let Some(id) = entry["id"].as_str() {
+            let mut connections = credential_connections(&credentials, id);
+            connections.extend(integration_registry::connections(&entry, &[], integration_registry::env));
+            entry["connections"] = json!(connections);
         }
         entries.push(entry);
     }
+    integration_registry::sort(&mut entries);
     entries
 }
 
 /// `IntegrationListOutput`.
 async fn integration_list(State(app): State<Shared>) -> Json<Value> {
     Json(json!({ "location": { "directory": app.directory }, "data": integration_entries(&app).await }))
+}
+
+#[cfg(test)]
+mod integration_environment_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn amazon_bedrock_advertises_its_registered_environment_method() {
+        let directory =
+            std::env::temp_dir().join(format!("opencode-integration-env-{}", opencode_core::session::id("t"),));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut config = opencode_core::Config::default();
+        config.providers.push(opencode_core::Provider {
+            id: "amazon-bedrock".into(),
+            name: "Amazon Bedrock".into(),
+            package: "fixture".into(),
+            headers: Vec::new(),
+            body: Default::default(),
+            base_url: "https://example.invalid".into(),
+            api_key: None,
+            settings: Value::Null,
+            models: Vec::new(),
+        });
+        let app = crate::fixtures::test_app_with(&directory, config);
+        let entries = integration_entries(&app).await;
+        let bedrock = entries.iter().find(|entry| entry["id"] == json!("amazon-bedrock")).unwrap();
+        let methods = bedrock["methods"].as_array().unwrap();
+        let environment = methods.iter().find(|method| method["type"] == "env");
+        assert_eq!(
+            environment,
+            Some(&json!({
+                "type": "env",
+                "names": ["AWS_BEARER_TOKEN_BEDROCK"],
+            }))
+        );
+        assert!(methods.iter().any(|method| method
+            == &json!({
+                "type": "key",
+                "label": "Bedrock API key",
+            })));
+        drop(app);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 /// `IntegrationGetOutput`.
@@ -6154,16 +6268,34 @@ async fn integration_connect_key(
     Path(integration): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
-    if integration_provider(&app, &integration).is_none() {
-        return not_found("integration");
-    }
+    let entries = integration_entries(&app).await;
+    let Some(entry) = entries.iter().find(|entry| entry["id"] == integration) else { return not_found("integration") };
+    let Some(method) =
+        entry["methods"].as_array().and_then(|methods| methods.iter().find(|method| method["type"] == "key"))
+    else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"this integration has no key method"}))).into_response();
+    };
     let input = body.map(|Json(value)| value).unwrap_or(Value::Null);
     let Some(key) = input.get("key").and_then(Value::as_str).filter(|key| !key.is_empty()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "key is required" }))).into_response();
     };
-    let label =
-        input.get("label").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("{integration} key"));
-    let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+    let answer = input.get("answer").cloned().unwrap_or_else(|| json!({}));
+    if let Err(error) = integration_registry::key_answer(method, &answer) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
+    }
+    let mut stored = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut credentials = stored.clone();
+    let name = entry["name"].as_str().unwrap_or(&integration);
+    let label = input.get("label").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
+        (0..=credentials.len())
+            .map(|index| if index == 0 { name.to_owned() } else { format!("{name} {}", index + 1) })
+            .find(|label| !credentials.iter().any(|c| c["integrationID"] == integration && c["label"] == *label))
+            .unwrap()
+    });
+    let mut value = json!({"type":"key","key":key});
+    if answer.as_object().is_some_and(|answer| !answer.is_empty()) {
+        value["metadata"] = answer;
+    }
     for entry in credentials.iter_mut() {
         if entry["integrationID"] == json!(integration) {
             entry["active"] = json!(false);
@@ -6174,10 +6306,13 @@ async fn integration_connect_key(
         "integrationID": integration,
         "label": label,
         "active": true,
-        "value": { "type": "key", "key": key },
+        "value": value,
     }));
-    drop(credentials);
-    persist_credentials(&app);
+    if save_credentials(&app.credentials_file, &credentials).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"credential persistence failed"})))
+            .into_response();
+    }
+    *stored = credentials;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -6404,8 +6539,7 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
     };
 
     let label = attempt.label.clone().unwrap_or_else(|| format!("{} oauth", attempt.integration));
-    {
-        let mut credentials = app.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+    if mutate_credentials(app, |credentials| {
         for entry in credentials.iter_mut() {
             if entry["integrationID"] == json!(attempt.integration) {
                 entry["active"] = json!(false);
@@ -6424,8 +6558,19 @@ async fn finish_oauth_attempt(app: &Shared, attempt_id: &str, code: &str) -> Res
                 "issuer": attempt.discovery.authorization_server,
             },
         }));
+        Some(())
+    })
+    .is_err()
+    {
+        let error = "credential persistence failed".to_string();
+        if let Some(entry) = app.oauth_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(attempt_id)
+        {
+            entry.status = "failed".to_string();
+            entry.error = Some(error.clone());
+        }
+        persist_oauth_attempts(app);
+        return Err(error);
     }
-    persist_credentials(app);
 
     if let Some(server_name) = &attempt.server_name {
         let updated = {
@@ -6671,8 +6816,7 @@ async fn integration_command_connect(
                     return;
                 }
                 let cred_label = label.unwrap_or_else(|| format!("{integration_bg} command"));
-                {
-                    let mut credentials = app_bg.credentials.lock().unwrap_or_else(|poison| poison.into_inner());
+                if mutate_credentials(&app_bg, |credentials| {
                     for entry in credentials.iter_mut() {
                         if entry["integrationID"] == json!(integration_bg) {
                             entry["active"] = json!(false);
@@ -6685,8 +6829,19 @@ async fn integration_command_connect(
                         "active": true,
                         "value": { "type": "key", "key": token },
                     }));
+                    Some(())
+                })
+                .is_err()
+                {
+                    if let Some(entry) =
+                        app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg)
+                        && entry.status == "pending"
+                    {
+                        entry.status = "failed".to_string();
+                        entry.message = Some("credential persistence failed".to_string());
+                    }
+                    return;
                 }
-                persist_credentials(&app_bg);
                 if let Some(entry) =
                     app_bg.command_attempts.lock().unwrap_or_else(|poison| poison.into_inner()).get_mut(&attempt_bg)
                     && entry.status == "pending"
@@ -9849,14 +10004,26 @@ pub(crate) mod fixtures {
         lsp: Arc<opencode_core::lsp::LspManager>,
     ) -> Shared {
         let (bus, _) = tokio::sync::broadcast::channel(512);
+        let catalog = std::fs::read_to_string(directory.join("catalog.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(|| json!({}));
+        let mut registry = integration_registry::Registry::new(
+            &catalog,
+            &integration_registry::load_config(directory),
+            integration_registry::env,
+        );
+        registry.configured(&config);
         Arc::new(App {
             store: Store::open(directory.join("sessions.db")).expect("store"),
             session_environments: std::sync::Mutex::new(HashMap::new()),
             config: std::sync::RwLock::new(config),
+            integration_registry: std::sync::RwLock::new(registry),
             config_directory: directory.to_path_buf(),
             project: std::sync::Mutex::new(None),
             directory: directory.to_string_lossy().into_owned(),
             port: 0,
+            remote_url: Arc::new(std::sync::RwLock::new(None)),
             bus,
             sequencer: Arc::new(opencode_core::event::Sequencer::default()),
             turns: std::sync::Mutex::new(HashMap::new()),
@@ -9931,6 +10098,14 @@ mod goal_tests;
 
 #[cfg(test)]
 mod credential_tests;
+
+#[cfg(test)]
+mod integration_registry_endpoint_tests;
+#[cfg(test)]
+mod integration_registry_tests;
+
+#[cfg(test)]
+mod integration_registry_persistence_tests;
 
 #[cfg(test)]
 mod automation_tests;

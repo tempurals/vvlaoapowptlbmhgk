@@ -276,7 +276,7 @@ fn a_missing_binary_says_how_to_fix_it() {
 // Ctrl+C reaches the whole foreground group. The CLI waits for the TS command to finish its own teardown
 // before it exits 130, so nothing it prints lands after the shell's prompt.
 #[test]
-fn an_interrupt_waits_for_the_remote_access_command() {
+fn an_interrupt_waits_for_the_delegated_command() {
     use std::os::unix::process::CommandExt;
     let dir = opencode_util::temp::tempdir().unwrap();
     let bin = dir.path().join("opencode");
@@ -285,7 +285,7 @@ fn an_interrupt_waits_for_the_remote_access_command() {
         "#!/bin/sh\ntrap 'sleep 0.5; echo done > \"$DELEGATE_DIR/teardown\"; exit 130' INT\necho > \"$DELEGATE_DIR/started\"\nwhile :; do sleep 0.05; done\n",
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_opencode-native"))
-        .args(["service", "set", "remote", "true"])
+        .args(["plugin", "add", "fixture-signal-plugin"])
         .env("OPENCODE_TS_BIN", &bin)
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("config"))

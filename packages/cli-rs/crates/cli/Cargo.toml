@@ -41,6 +41,7 @@ opencode-mermaid.workspace = true
 opencode-mini.workspace = true
 opencode-plugin.workspace = true
 opencode-service.workspace = true
+opencode-tunnel.workspace = true
 opencode-store.workspace = true
 opencode-tui.workspace = true
 opencode-ui.workspace = true
